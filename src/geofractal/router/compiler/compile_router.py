@@ -170,15 +170,28 @@ class CompiledWideRouter(WideRouter):
         if original_model is not None:
             self.attach('_original', original_model)
 
-        # Store vmap groups
-        self._vmap_groups_compiled = nn.ModuleDict()
+        # Store vmap groups in components via attach() and track keys in a plain dict
+        # (avoiding duplicate nn.Module registration alongside _vmap_groups_compiled)
+        self._vmap_groups_compiled: Dict[str, VMapTowerGroup] = {}
         for sig, group in vmap_groups.items():
-            # Clean signature for valid key
-            clean_sig = sig.replace(':', '_').replace('[', '').replace(']', '').replace(',', '_')
+            clean_sig = self._clean_sig(sig)
             self._vmap_groups_compiled[clean_sig] = group
             # Register as tower for wide_forward
             self.attach(f'vmap_{clean_sig}', group)
             self.register_tower(f'vmap_{clean_sig}')
+
+    @staticmethod
+    def _clean_sig(sig: str) -> str:
+        return (
+            sig.replace(':', '_')
+            .replace('.', '_')
+            .replace('[', '')
+            .replace(']', '')
+            .replace('(', '')
+            .replace(')', '')
+            .replace(',', '_')
+            .replace(' ', '')
+        )
 
     def forward(self, x: Tensor) -> Tensor:
         """
@@ -203,7 +216,7 @@ class CompiledWideRouter(WideRouter):
         Returns:
             Dict mapping module path -> output
         """
-        clean_sig = group_sig.replace(':', '_').replace('[', '').replace(']', '').replace(',', '_')
+        clean_sig = self._clean_sig(group_sig)
         if clean_sig in self._vmap_groups_compiled:
             return self._vmap_groups_compiled[clean_sig](x)
         raise KeyError(f"No vmap group with signature: {group_sig}")
@@ -336,18 +349,31 @@ class ModuleClassifier:
             if module.bias is not None:
                 shape_info += "_bias"
         elif isinstance(module, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
-            shape_info = f"_{module.in_channels}x{module.out_channels}"
-            shape_info += f"_k{module.kernel_size}_s{module.stride}"
+            shape_info = (
+                f"_{module.in_channels}x{module.out_channels}"
+                f"_k{module.kernel_size}_s{module.stride}"
+                f"_p{module.padding}_d{module.dilation}_g{module.groups}"
+            )
+            if module.bias is not None:
+                shape_info += "_bias"
         elif isinstance(module, nn.LayerNorm):
-            shape_info = f"_{list(module.normalized_shape)}"
+            shape_info = f"_{list(module.normalized_shape)}_aff{int(module.elementwise_affine)}"
+            if module.bias is not None:
+                shape_info += "_bias"
         elif isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)):
-            shape_info = f"_{module.num_features}"
+            shape_info = f"_{module.num_features}_aff{int(module.affine)}_trk{int(module.track_running_stats)}"
         elif isinstance(module, nn.Embedding):
             shape_info = f"_{module.num_embeddings}x{module.embedding_dim}"
         elif isinstance(module, nn.MultiheadAttention):
-            shape_info = f"_{module.embed_dim}h{module.num_heads}"
+            shape_info = (
+                f"_{module.embed_dim}h{module.num_heads}"
+                f"_k{module.kdim}_v{module.vdim}_bf{int(module.batch_first)}"
+            )
         elif isinstance(module, (nn.LSTM, nn.GRU, nn.RNN)):
-            shape_info = f"_{module.input_size}x{module.hidden_size}L{module.num_layers}"
+            shape_info = (
+                f"_{module.input_size}x{module.hidden_size}L{module.num_layers}"
+                f"_bi{int(module.bidirectional)}_bf{int(module.batch_first)}"
+            )
 
         return f"{category.name}:{type_name}{shape_info}:{param_count}"
 
@@ -599,7 +625,7 @@ class CompileRouter(BaseRouter):
         if not self.objects['_introspected']:
             self.introspect()
 
-        wrappers = {}
+        wrappers = dict(self._wrappers)
 
         for path, node in self._all_nodes.items():
             if node.is_leaf and not node.is_wrapped:
@@ -759,6 +785,12 @@ class CompileRouter(BaseRouter):
 
         vmap_groups = {}
 
+        # Detect signatures appearing at multiple batchable depths so none are overwritten
+        sig_counts: Dict[str, int] = defaultdict(int)
+        for stage in self._compiled_structure.stages:
+            if stage.can_batch and stage.size >= min_group_size:
+                sig_counts[stage.signature] += 1
+
         for stage in self._compiled_structure.stages:
             if stage.can_batch and stage.size >= min_group_size:
                 # Extract modules and names
@@ -767,7 +799,12 @@ class CompileRouter(BaseRouter):
 
                 # Create VMapTowerGroup
                 group = VMapTowerGroup(modules, names)
-                vmap_groups[stage.signature] = group
+                key = (
+                    f"d{stage.depth}_{stage.signature}"
+                    if sig_counts[stage.signature] > 1
+                    else stage.signature
+                )
+                vmap_groups[key] = group
 
         return vmap_groups
 

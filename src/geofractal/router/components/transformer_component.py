@@ -164,6 +164,14 @@ class TransformerConfig:
     # Depth (for stacked blocks)
     depth: int = 6
 
+    def __post_init__(self):
+        if isinstance(self.variant, str):
+            self.variant = TransformerVariant(self.variant.lower().replace('_', '').replace('-', ''))
+        if isinstance(self.activation, str):
+            self.activation = ActivationType(self.activation.lower())
+        if self.dim % self.num_heads != 0:
+            raise ValueError(f"dim ({self.dim}) must be divisible by num_heads ({self.num_heads})")
+
     @property
     def head_dim(self) -> int:
         return self.dim // self.num_heads
@@ -218,7 +226,8 @@ class StandardAttention(TorchComponent):
         self.v_proj = nn.Linear(config.dim, config.dim, bias=config.qkv_bias)
         self.out_proj = nn.Linear(config.dim, config.dim, bias=config.bias)
 
-        self.attn_dropout = nn.Dropout(config.attention_dropout)
+        attn_drop = config.attention_dropout if config.attention_dropout is not None else config.dropout
+        self.attn_dropout = nn.Dropout(attn_drop)
 
     def forward(
         self,
@@ -250,16 +259,21 @@ class StandardAttention(TorchComponent):
         # Attention scores
         scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
 
-        # Apply mask
+        # Apply mask (guard all-masked query rows against softmax NaN)
+        all_masked = None
         if mask is not None:
             if mask.dim() == 2:
                 mask = mask.unsqueeze(1).unsqueeze(2)
             elif mask.dim() == 3:
                 mask = mask.unsqueeze(1)
-            scores = scores.masked_fill(~mask.bool(), float('-inf'))
+            mask_bool = mask.bool()
+            all_masked = ~mask_bool.any(dim=-1, keepdim=True)
+            scores = scores.masked_fill(~(mask_bool | all_masked), float('-inf'))
 
         # Softmax and dropout
         attn = F.softmax(scores, dim=-1)
+        if all_masked is not None:
+            attn = attn.masked_fill(all_masked, 0.0)
         attn = self.attn_dropout(attn)
 
         # Apply attention to values
@@ -363,12 +377,13 @@ class PreNormBlock(TorchComponent):
                 config=cantor_config,
             )
 
-            # Address for this block
+            # Address for this block (non-learnable so DDP has no unused params)
             position = block_idx / max(1, config.depth - 1)
             self.address = create_cantor_address(
                 name=f'{name}_address',
                 position=position,
                 levels=config.cantor_levels,
+                learnable_alpha=False,
             )
         else:
             self.attn = StandardAttention(f'{name}_attn', config)
@@ -451,7 +466,7 @@ class PostNormBlock(TorchComponent):
 
             position = block_idx / max(1, config.depth - 1)
             self.address = create_cantor_address(
-                f'{name}_address', position=position, levels=config.cantor_levels
+                f'{name}_address', position=position, levels=config.cantor_levels, learnable_alpha=False
             )
         else:
             self.attn = StandardAttention(f'{name}_attn', config)
@@ -531,7 +546,7 @@ class ParallelBlock(TorchComponent):
 
             position = block_idx / max(1, config.depth - 1)
             self.address = create_cantor_address(
-                f'{name}_address', position=position, levels=config.cantor_levels
+                f'{name}_address', position=position, levels=config.cantor_levels, learnable_alpha=False
             )
         else:
             self.attn = StandardAttention(f'{name}_attn', config)
@@ -615,7 +630,7 @@ class SandwichBlock(TorchComponent):
 
             position = block_idx / max(1, config.depth - 1)
             self.address = create_cantor_address(
-                f'{name}_address', position=position, levels=config.cantor_levels
+                f'{name}_address', position=position, levels=config.cantor_levels, learnable_alpha=False
             )
         else:
             self.attn = StandardAttention(f'{name}_attn', config)
@@ -651,6 +666,7 @@ class SandwichBlock(TorchComponent):
             info = attn_info or {}
             if self.address is not None:
                 info['block_address'] = self.address.branch_path_str()
+                info['block_position'] = self.address.position
             return x, info
 
         return x, None

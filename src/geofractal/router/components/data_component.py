@@ -535,6 +535,8 @@ class DataComponent(TorchComponent):
             return {k: self._recursive_apply(v, fn) for k, v in data.items()}
         elif isinstance(data, (list, tuple)):
             result = [self._recursive_apply(v, fn) for v in data]
+            if hasattr(data, '_fields'):
+                return type(data)(*result)
             return type(data)(result)
         else:
             return data
@@ -558,11 +560,14 @@ class DataComponent(TorchComponent):
         """Restore DataComponent configuration from PyTorch extra_state protocol."""
         if not isinstance(state, dict):
             return
-        if state.get('target_device'):
-            self.target_device = torch.device(state['target_device'])
-        if state.get('target_dtype'):
+        if 'target_device' in state:
+            dev = state['target_device']
+            self.target_device = torch.device(dev) if dev else None
+        if 'target_dtype' in state:
             dtype_str = state['target_dtype']
-            self.target_dtype = getattr(torch, dtype_str.replace('torch.', ''))
+            self.target_dtype = (
+                getattr(torch, dtype_str.replace('torch.', '')) if dtype_str else None
+            )
 
     # =========================================================================
     # DUNDER

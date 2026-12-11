@@ -42,13 +42,13 @@ from geofractal.router.base_utility import BaseUtility
 # SAFETY CONSTANTS
 # =============================================================================
 
-ASYMPTOTIC_SAFE: FrozenSet[str] = frozenset({'shiva', 'zeus', 'surge'})
-EXTRAPOLATING: FrozenSet[str] = frozenset({'lerp', 'slerp', 'slip'})
+ASYMPTOTIC_SAFE: FrozenSet[str] = frozenset({'shiva', 'surge'})
+EXTRAPOLATING: FrozenSet[str] = frozenset({'lerp', 'slerp', 'slip', 'zeus'})
 PERIODIC_DANGEROUS: FrozenSet[str] = frozenset({'gilgamesh', 'helios', 'ripple', 'ifrit'})
 
 SAFE_ALPHA_MAX: Dict[str, float] = {
     'shiva': float('inf'),
-    'zeus': float('inf'),
+    'zeus': 2.0,
     'surge': float('inf'),
     'lerp': 2.0,
     'slerp': 1.5,
@@ -68,7 +68,28 @@ SAFE_ALPHA_MAX: Dict[str, float] = {
 def normalize_mask(mask: Tensor, target_shape: tuple, device, dtype) -> Tensor:
     """Expand mask to target shape for broadcasting."""
     mask = mask.to(device=device, dtype=dtype)
-    while mask.dim() < len(target_shape):
+    target_dims = len(target_shape)
+    if mask.shape == target_shape:
+        return mask
+
+    if target_dims == 4:
+        B, S, T, D = target_shape
+        if mask.dim() == 1:
+            return mask.view(-1, 1, 1, 1)
+        elif mask.dim() == 2:
+            if mask.shape[1] == T:
+                return mask.unsqueeze(1).unsqueeze(-1)
+            elif mask.shape[1] == S:
+                return mask.unsqueeze(-1).unsqueeze(-1)
+            return mask.unsqueeze(1).unsqueeze(-1)
+        elif mask.dim() == 3:
+            if mask.shape[1] == T and (mask.shape[2] == 1 or mask.shape[2] == D):
+                return mask.unsqueeze(1)
+            elif mask.shape[1] == S and mask.shape[2] == T:
+                return mask.unsqueeze(-1)
+            return mask.unsqueeze(1)
+
+    while mask.dim() < target_dims:
         mask = mask.unsqueeze(-1)
     return mask
 
@@ -134,9 +155,11 @@ class BlendUtility(BaseUtility):
         Returns:
             Blended tensor [..., D]
         """
-        # Ensure alpha is tensor
+        # Ensure alpha is tensor on matching device & dtype
         if not isinstance(alpha, Tensor):
             alpha = torch.tensor(alpha, device=a.device, dtype=a.dtype)
+        else:
+            alpha = alpha.to(device=a.device, dtype=a.dtype)
 
         result = self._blend_impl(a, b, alpha, delta, context)
 
@@ -171,7 +194,7 @@ class LerpBlend(BlendUtility):
     blend_name = "lerp"
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
         d = delta if delta is not None else (b - a)
         return a + alpha * d
@@ -196,7 +219,7 @@ class SlerpBlend(BlendUtility):
         self.eps = eps
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         # Normalize
@@ -246,7 +269,7 @@ class SlipBlend(BlendUtility):
         self.eps = eps
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         # Lerp the vectors
@@ -272,7 +295,7 @@ class ZeusBlend(BlendUtility):
     Power curve acceleration.
 
     Sharp initial movement, then gradual approach.
-    Asymptotically safe.
+    Extrapolating for alpha > 1.0.
     """
 
     blend_name = "zeus"
@@ -282,11 +305,11 @@ class ZeusBlend(BlendUtility):
         self.power = power
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         power = (context or {}).get('zeus_power', self.power)
-        curved = alpha ** power
+        curved = alpha.clamp(min=0.0) ** power
         d = delta if delta is not None else (b - a)
         return a + curved * d
 
@@ -306,7 +329,7 @@ class HeliosBlend(BlendUtility):
     blend_name = "helios"
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         # Sine ease: (1 - cos(alpha * pi)) / 2
@@ -334,7 +357,7 @@ class SurgeBlend(BlendUtility):
         self.rate = rate
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         rate = (context or {}).get('surge_rate', self.rate)
@@ -364,7 +387,7 @@ class RippleBlend(BlendUtility):
         self.decay = decay
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         freq = (context or {}).get('ripple_freq', self.freq)
@@ -397,25 +420,25 @@ class GilgameshBlend(BlendUtility):
         self.power_high = power_high
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
-        pivot = (context or {}).get('gilgamesh_pivot', self.pivot)
+        pivot = max(1e-6, min(1.0 - 1e-6, float((context or {}).get('gilgamesh_pivot', self.pivot))))
         power_low = (context or {}).get('gilgamesh_power_low', self.power_low)
         power_high = (context or {}).get('gilgamesh_power_high', self.power_high)
 
         # Two different curves joined at pivot
-        low_mask = (alpha < pivot).float()
+        low_mask = (alpha < pivot).to(dtype=alpha.dtype)
 
         # Below pivot: accelerating
         alpha_low = (alpha / pivot).clamp(0, 1)
         curve_low = (alpha_low ** power_low) * pivot
 
         # Above pivot: decelerating
-        alpha_high = ((alpha - pivot) / (1 - pivot)).clamp(0, 1)
-        curve_high = pivot + (alpha_high ** power_high) * (1 - pivot)
+        alpha_high = ((alpha - pivot) / (1.0 - pivot)).clamp(0, 1)
+        curve_high = pivot + (alpha_high ** power_high) * (1.0 - pivot)
 
-        curved = low_mask * curve_low + (1 - low_mask) * curve_high
+        curved = low_mask * curve_low + (1.0 - low_mask) * curve_high
         d = delta if delta is not None else (b - a)
         return a + curved * d
 
@@ -443,7 +466,7 @@ class ShivaBlend(BlendUtility):
         self.decay = decay
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         rate = (context or {}).get('shiva_decay', self.decay)
@@ -472,7 +495,7 @@ class IfritBlend(BlendUtility):
         self.amp = amp
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         freq = (context or {}).get('ifrit_freq', self.freq)
@@ -503,7 +526,7 @@ class MinPBlend(BlendUtility):
         self.eps = eps
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         threshold = (context or {}).get('min_p_threshold', self.threshold)
@@ -513,7 +536,7 @@ class MinPBlend(BlendUtility):
         max_mag = d_mag.max(dim=-1, keepdim=True).values + self.eps
 
         # Gate: only blend where magnitude > threshold * max
-        gate = (d_mag > threshold * max_mag).float()
+        gate = (d_mag > threshold * max_mag).to(dtype=d.dtype)
 
         return a + alpha * d * gate
 

@@ -63,27 +63,97 @@ from typing import Optional, Any, Dict, Callable, Union, Tuple, List, Literal
 from dataclasses import dataclass, field
 from pathlib import Path
 from abc import abstractmethod
-from tqdm.auto import tqdm
+try:
+    from tqdm.auto import tqdm
+except ImportError:
+    def tqdm(iterable=None, *args, **kwargs):
+        return iterable
+
 import hashlib
 import json
 import os
 
-# HuggingFace imports
-from transformers import (
-    AutoModel,
-    AutoTokenizer,
-    AutoProcessor,
-    CLIPTextModel,
-    CLIPTokenizer,
-    CLIPTextModelWithProjection,
-    CLIPVisionModel,
-    CLIPProcessor,
-)
-from safetensors.torch import load_file as load_safetensors, save_file as save_safetensors
-from huggingface_hub import hf_hub_download, HfApi
+# Optional HuggingFace / safetensors imports
+try:
+    import transformers as _transformers
+    from transformers import (
+        AutoModel,
+        AutoTokenizer,
+        AutoProcessor,
+        CLIPTextModel,
+        CLIPTokenizer,
+        CLIPTextModelWithProjection,
+        CLIPVisionModel,
+        CLIPProcessor,
+    )
+    _HAS_TRANSFORMERS = True
+except ImportError:
+    _transformers = None
+    AutoModel = None
+    AutoTokenizer = None
+    AutoProcessor = None
+    CLIPTextModel = None
+    CLIPTokenizer = None
+    CLIPTextModelWithProjection = None
+    CLIPVisionModel = None
+    CLIPProcessor = None
+    _HAS_TRANSFORMERS = False
+
+try:
+    from safetensors.torch import load_file as load_safetensors, save_file as save_safetensors
+    _HAS_SAFETENSORS = True
+except ImportError:
+    load_safetensors = None
+    save_safetensors = None
+    _HAS_SAFETENSORS = False
+
+try:
+    from huggingface_hub import hf_hub_download, HfApi
+    _HAS_HF_HUB = True
+except ImportError:
+    hf_hub_download = None
+    HfApi = None
+    _HAS_HF_HUB = False
 
 # Local imports
 from geofractal.router.components.data_component import DataComponent
+
+
+def _require_transformers() -> None:
+    if not _HAS_TRANSFORMERS:
+        raise ImportError(
+            "transformers is required to load encoder models. "
+            "Install it with: pip install transformers"
+        )
+
+
+def _require_safetensors() -> None:
+    if not _HAS_SAFETENSORS:
+        raise ImportError(
+            "safetensors is required for cache persistence. "
+            "Install it with: pip install safetensors"
+        )
+
+
+def _require_hf_hub() -> None:
+    if not _HAS_HF_HUB:
+        raise ImportError(
+            "huggingface_hub is required to download custom weights. "
+            "Install it with: pip install huggingface_hub"
+        )
+
+
+def _resolve_hf_class(cls_or_name: Any, default_name: str = 'AutoModel') -> Any:
+    """Resolve a HuggingFace model/tokenizer class from a class object or name string."""
+    if cls_or_name is None:
+        return None
+    if not isinstance(cls_or_name, str):
+        return cls_or_name
+    _require_transformers()
+    cls = getattr(_transformers, cls_or_name, None)
+    if cls is None:
+        cls = getattr(_transformers, default_name)
+    return cls
 
 
 # =============================================================================
@@ -143,48 +213,48 @@ MODEL_REGISTRY = {
     'clip_l': {
         'type': 'text',
         'hf_path': 'openai/clip-vit-large-patch14',
-        'model_class': CLIPTextModel,
-        'tokenizer_class': CLIPTokenizer,
+        'model_class': 'CLIPTextModel',
+        'tokenizer_class': 'CLIPTokenizer',
         'dim': 768,
         'max_length': 77,
     },
     'clip_g': {
         'type': 'text',
         'hf_path': 'laion/CLIP-ViT-bigG-14-laion2B-39B-b160k',
-        'model_class': CLIPTextModelWithProjection,
-        'tokenizer_class': CLIPTokenizer,
+        'model_class': 'CLIPTextModelWithProjection',
+        'tokenizer_class': 'CLIPTokenizer',
         'dim': 1280,
         'max_length': 77,
     },
     'clip_h': {
         'type': 'text',
         'hf_path': 'laion/CLIP-ViT-H-14-laion2B-s32B-b79K',
-        'model_class': CLIPTextModelWithProjection,
-        'tokenizer_class': CLIPTokenizer,
+        'model_class': 'CLIPTextModelWithProjection',
+        'tokenizer_class': 'CLIPTokenizer',
         'dim': 1024,
         'max_length': 77,
     },
     'clip_b16': {
         'type': 'text',
         'hf_path': 'openai/clip-vit-base-patch16',
-        'model_class': CLIPTextModel,
-        'tokenizer_class': CLIPTokenizer,
+        'model_class': 'CLIPTextModel',
+        'tokenizer_class': 'CLIPTokenizer',
         'dim': 512,
         'max_length': 77,
     },
     'clip_b32': {
         'type': 'text',
         'hf_path': 'openai/clip-vit-base-patch32',
-        'model_class': CLIPTextModel,
-        'tokenizer_class': CLIPTokenizer,
+        'model_class': 'CLIPTextModel',
+        'tokenizer_class': 'CLIPTokenizer',
         'dim': 512,
         'max_length': 77,
     },
     'clip_l14_336': {
         'type': 'text',
         'hf_path': 'openai/clip-vit-large-patch14-336',
-        'model_class': CLIPTextModel,
-        'tokenizer_class': CLIPTokenizer,
+        'model_class': 'CLIPTextModel',
+        'tokenizer_class': 'CLIPTokenizer',
         'dim': 768,
         'max_length': 77,
     },
@@ -195,8 +265,8 @@ MODEL_REGISTRY = {
         'hf_path': 'openai/clip-vit-large-patch14',
         'weights_repo': 'AbstractPhil/clips',
         'weights_file': 'IllustriousXL20_v20_clip_l.safetensors',
-        'model_class': CLIPTextModel,
-        'tokenizer_class': CLIPTokenizer,
+        'model_class': 'CLIPTextModel',
+        'tokenizer_class': 'CLIPTokenizer',
         'dim': 768,
         'max_length': 77,
     },
@@ -205,8 +275,8 @@ MODEL_REGISTRY = {
         'hf_path': 'laion/CLIP-ViT-bigG-14-laion2B-39B-b160k',
         'weights_repo': 'AbstractPhil/clips',
         'weights_file': 'IllustriousXL20_v20_clip_g.safetensors',
-        'model_class': CLIPTextModelWithProjection,
-        'tokenizer_class': CLIPTokenizer,
+        'model_class': 'CLIPTextModelWithProjection',
+        'tokenizer_class': 'CLIPTokenizer',
         'dim': 1280,
         'max_length': 77,
     },
@@ -215,16 +285,16 @@ MODEL_REGISTRY = {
     'openclip_h': {
         'type': 'text',
         'hf_path': 'laion/CLIP-ViT-H-14-laion2B-s32B-b79K',
-        'model_class': CLIPTextModelWithProjection,
-        'tokenizer_class': CLIPTokenizer,
+        'model_class': 'CLIPTextModelWithProjection',
+        'tokenizer_class': 'CLIPTokenizer',
         'dim': 1024,
         'max_length': 77,
     },
     'openclip_g': {
         'type': 'text',
         'hf_path': 'laion/CLIP-ViT-bigG-14-laion2B-39B-b160k',
-        'model_class': CLIPTextModelWithProjection,
-        'tokenizer_class': CLIPTokenizer,
+        'model_class': 'CLIPTextModelWithProjection',
+        'tokenizer_class': 'CLIPTokenizer',
         'dim': 1280,
         'max_length': 77,
     },
@@ -233,18 +303,21 @@ MODEL_REGISTRY = {
     'siglip_base': {
         'type': 'text',
         'hf_path': 'google/siglip-base-patch16-224',
+        'model_class': 'SiglipTextModel',
         'dim': 768,
         'max_length': 64,
     },
     'siglip_large': {
         'type': 'text',
         'hf_path': 'google/siglip-large-patch16-256',
+        'model_class': 'SiglipTextModel',
         'dim': 1024,
         'max_length': 64,
     },
     'siglip_so400m': {
         'type': 'text',
         'hf_path': 'google/siglip-so400m-patch14-384',
+        'model_class': 'SiglipTextModel',
         'dim': 1152,
         'max_length': 64,
     },
@@ -255,30 +328,35 @@ MODEL_REGISTRY = {
     't5_small': {
         'type': 'text',
         'hf_path': 'google-t5/t5-small',
+        'model_class': 'T5EncoderModel',
         'dim': 512,
         'max_length': 512,
     },
     't5_base': {
         'type': 'text',
         'hf_path': 'google-t5/t5-base',
+        'model_class': 'T5EncoderModel',
         'dim': 768,
         'max_length': 512,
     },
     't5_large': {
         'type': 'text',
         'hf_path': 'google-t5/t5-large',
+        'model_class': 'T5EncoderModel',
         'dim': 1024,
         'max_length': 512,
     },
     't5_xl': {
         'type': 'text',
         'hf_path': 'google-t5/t5-3b',
+        'model_class': 'T5EncoderModel',
         'dim': 2048,
         'max_length': 512,
     },
     't5_xxl': {
         'type': 'text',
         'hf_path': 'google-t5/t5-11b',
+        'model_class': 'T5EncoderModel',
         'dim': 4096,
         'max_length': 512,
     },
@@ -287,30 +365,35 @@ MODEL_REGISTRY = {
     'flan_t5_small': {
         'type': 'text',
         'hf_path': 'google/flan-t5-small',
+        'model_class': 'T5EncoderModel',
         'dim': 512,
         'max_length': 512,
     },
     'flan_t5_base': {
         'type': 'text',
         'hf_path': 'google/flan-t5-base',
+        'model_class': 'T5EncoderModel',
         'dim': 768,
         'max_length': 512,
     },
     'flan_t5_large': {
         'type': 'text',
         'hf_path': 'google/flan-t5-large',
+        'model_class': 'T5EncoderModel',
         'dim': 1024,
         'max_length': 512,
     },
     'flan_t5_xl': {
         'type': 'text',
         'hf_path': 'google/flan-t5-xl',
+        'model_class': 'T5EncoderModel',
         'dim': 2048,
         'max_length': 512,
     },
     'flan_t5_xxl': {
         'type': 'text',
         'hf_path': 'google/flan-t5-xxl',
+        'model_class': 'T5EncoderModel',
         'dim': 4096,
         'max_length': 512,
     },
@@ -572,36 +655,42 @@ MODEL_REGISTRY = {
     'clip_vit_b16': {
         'type': 'vision',
         'hf_path': 'openai/clip-vit-base-patch16',
+        'model_class': 'CLIPVisionModel',
         'dim': 768,
         'patch_size': 16,
     },
     'clip_vit_b32': {
         'type': 'vision',
         'hf_path': 'openai/clip-vit-base-patch32',
+        'model_class': 'CLIPVisionModel',
         'dim': 768,
         'patch_size': 32,
     },
     'clip_vit_large': {
         'type': 'vision',
         'hf_path': 'openai/clip-vit-large-patch14',
+        'model_class': 'CLIPVisionModel',
         'dim': 1024,
         'patch_size': 14,
     },
     'clip_vit_large_336': {
         'type': 'vision',
         'hf_path': 'openai/clip-vit-large-patch14-336',
+        'model_class': 'CLIPVisionModel',
         'dim': 1024,
         'patch_size': 14,
     },
     'clip_vit_h': {
         'type': 'vision',
         'hf_path': 'laion/CLIP-ViT-H-14-laion2B-s32B-b79K',
+        'model_class': 'CLIPVisionModel',
         'dim': 1280,
         'patch_size': 14,
     },
     'clip_vit_g': {
         'type': 'vision',
         'hf_path': 'laion/CLIP-ViT-bigG-14-laion2B-39B-b160k',
+        'model_class': 'CLIPVisionModel',
         'dim': 1664,
         'patch_size': 14,
     },
@@ -612,18 +701,21 @@ MODEL_REGISTRY = {
     'siglip_vit_base': {
         'type': 'vision',
         'hf_path': 'google/siglip-base-patch16-224',
+        'model_class': 'SiglipVisionModel',
         'dim': 768,
         'patch_size': 16,
     },
     'siglip_vit_large': {
         'type': 'vision',
         'hf_path': 'google/siglip-large-patch16-256',
+        'model_class': 'SiglipVisionModel',
         'dim': 1024,
         'patch_size': 16,
     },
     'siglip_vit_so400m': {
         'type': 'vision',
         'hf_path': 'google/siglip-so400m-patch14-384',
+        'model_class': 'SiglipVisionModel',
         'dim': 1152,
         'patch_size': 14,
     },
@@ -849,7 +941,24 @@ class StagedCacheBuilder:
             batch_size = stage['batch_size']
             force_rebuild = stage['force_rebuild']
 
-            num_samples = len(texts) if texts is not None else len(images)
+            # Get encoder config
+            if encoder_name not in MODEL_REGISTRY:
+                raise ValueError(f"Unknown encoder: {encoder_name}")
+
+            config = MODEL_REGISTRY[encoder_name]
+            encoder_type = config['type']
+
+            if encoder_type == 'text':
+                if texts is None:
+                    raise ValueError(f"Text encoder '{encoder_name}' requires 'texts' input")
+                num_samples = len(texts)
+            else:
+                if images is None:
+                    raise ValueError(f"Vision encoder '{encoder_name}' requires 'images' input")
+                num_samples = len(images)
+
+            if num_samples == 0:
+                raise ValueError(f"Stage '{encoder_name}' received empty input (0 samples)")
 
             print(f"\n--- Stage {i+1}/{len(self.stages)}: {encoder_name} ---")
 
@@ -857,13 +966,6 @@ class StagedCacheBuilder:
             if not force_rebuild and self._is_cached(encoder_name, num_samples):
                 print(f"  ✓ Already cached ({num_samples} samples)")
                 continue
-
-            # Get encoder config
-            if encoder_name not in MODEL_REGISTRY:
-                raise ValueError(f"Unknown encoder: {encoder_name}")
-
-            config = MODEL_REGISTRY[encoder_name]
-            encoder_type = config['type']
 
             # Create appropriate encoder
             if encoder_type == 'text':
@@ -888,7 +990,7 @@ class StagedCacheBuilder:
             print(f"  Encoding {num_samples} samples...")
             all_embeddings = []
 
-            if texts is not None:
+            if encoder_type == 'text':
                 iterator = range(0, len(texts), batch_size)
                 if show_progress:
                     iterator = tqdm(iterator, desc=f"  {encoder_name}")
@@ -898,7 +1000,7 @@ class StagedCacheBuilder:
                     emb = encoder.encode(batch)
                     all_embeddings.append(emb.cpu())
 
-            elif images is not None:
+            else:
                 iterator = range(0, len(images), batch_size)
                 if show_progress:
                     iterator = tqdm(iterator, desc=f"  {encoder_name}")
@@ -909,7 +1011,8 @@ class StagedCacheBuilder:
                     all_embeddings.append(emb.cpu())
 
             # Concatenate and save
-            embeddings = torch.cat(all_embeddings, dim=0)
+            _require_safetensors()
+            embeddings = torch.cat(all_embeddings, dim=0).contiguous()
             cache_path = self._get_cache_path(encoder_name)
 
             save_safetensors({'embeddings': embeddings}, str(cache_path))
@@ -929,7 +1032,8 @@ class StagedCacheBuilder:
             # CRITICAL: Unload model to free VRAM
             encoder.unload_all()
             del encoder
-            torch.cuda.empty_cache()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             print(f"  ✓ Unloaded {encoder_name} from VRAM")
 
         print(f"\n{'='*60}")
@@ -1017,6 +1121,7 @@ class CachedEmbeddingDataset(Dataset):
         self.concatenate = concatenate
 
         # Load all cached tensors
+        _require_safetensors()
         self.embeddings: Dict[str, Tensor] = {}
 
         for name in encoder_names:
@@ -1223,6 +1328,24 @@ class EmbeddingCache:
         sample = tensor.flatten()[:8].tolist() if tensor.numel() >= 8 else tensor.flatten().tolist()
         return hashlib.md5(f"{shape_str}_{sample}".encode()).hexdigest()[:16]
 
+    def _store_in_memory(self, ns_key: str, tensor: Tensor) -> Tensor:
+        """Insert a standalone CPU tensor into memory with accurate byte accounting and eviction."""
+        tensor = tensor.detach().cpu().clone()
+        tensor_bytes = tensor.numel() * tensor.element_size()
+
+        if ns_key in self._memory:
+            old = self._memory.pop(ns_key)
+            self._memory_bytes -= old.numel() * old.element_size()
+
+        while self._memory_bytes + tensor_bytes > self.max_memory_bytes and self._memory:
+            evict_key = next(iter(self._memory))
+            evicted = self._memory.pop(evict_key)
+            self._memory_bytes -= evicted.numel() * evicted.element_size()
+
+        self._memory[ns_key] = tensor
+        self._memory_bytes += tensor_bytes
+        return tensor
+
     def get(self, key: str) -> Optional[Tensor]:
         """Get cached embedding by key."""
         ns_key = self._namespaced_key(key)
@@ -1235,10 +1358,10 @@ class EmbeddingCache:
         if self.cache_dir:
             disk_path = self.cache_dir / f"{key}.safetensors"
             if disk_path.exists():
+                _require_safetensors()
                 self._hits += 1
                 tensor = load_safetensors(str(disk_path))['embedding']
-                self._memory[ns_key] = tensor
-                return tensor
+                return self._store_in_memory(ns_key, tensor)
 
         self._misses += 1
         return None
@@ -1246,23 +1369,14 @@ class EmbeddingCache:
     def put(self, key: str, tensor: Tensor, persist: bool = False) -> None:
         """Store embedding in cache."""
         ns_key = self._namespaced_key(key)
-        tensor = tensor.cpu()
-        tensor_bytes = tensor.numel() * tensor.element_size()
-
-        # Evict if needed
-        while self._memory_bytes + tensor_bytes > self.max_memory_bytes and self._memory:
-            evict_key = next(iter(self._memory))
-            evicted = self._memory.pop(evict_key)
-            self._memory_bytes -= evicted.numel() * evicted.element_size()
-
-        self._memory[ns_key] = tensor
-        self._memory_bytes += tensor_bytes
+        stored = self._store_in_memory(ns_key, tensor)
 
         # Persist to disk
         if persist and self.cache_dir:
+            _require_safetensors()
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             disk_path = self.cache_dir / f"{key}.safetensors"
-            save_safetensors({'embedding': tensor}, str(disk_path))
+            save_safetensors({'embedding': stored.contiguous()}, str(disk_path))
 
     def get_batch(self, keys: List[str]) -> Tuple[Dict[str, Tensor], List[str]]:
         """
@@ -1292,6 +1406,7 @@ class EmbeddingCache:
         """Save entire cache to single file."""
         if not self._memory:
             return
+        _require_safetensors()
 
         # Include dataset name in filename
         path = Path(path)
@@ -1303,7 +1418,8 @@ class EmbeddingCache:
             path = path.parent / f"{self.dataset_name}_{path.name}"
 
         path.parent.mkdir(parents=True, exist_ok=True)
-        save_safetensors(self._memory, str(path))
+        tensors = {k: v.detach().cpu().contiguous().clone() for k, v in self._memory.items()}
+        save_safetensors(tensors, str(path))
         print(f"✓ Saved cache [{self.dataset_name}]: {len(self._memory)} embeddings to {path}")
 
     def load(self, path: str) -> None:
@@ -1320,6 +1436,7 @@ class EmbeddingCache:
                 print(f"⚠️  Cache not found: {path}")
                 return
 
+        _require_safetensors()
         loaded = load_safetensors(str(path))
 
         # Verify dataset match (keys should be namespaced)
@@ -1459,6 +1576,7 @@ class EncoderDataComponent(DataComponent):
         self.model_configs[encoder_name] = config
 
         hf_path = hf_repo or config.get('hf_path')
+        model_class = _resolve_hf_class(config.get('model_class', 'AutoModel'))
 
         print(f"  Loading {encoder_name}...")
 
@@ -1466,22 +1584,23 @@ class EncoderDataComponent(DataComponent):
         if local_path and Path(local_path).exists():
             # Load from local path
             if local_path.endswith('.safetensors'):
-                # Load weights into base model
-                model_class = config.get('model_class', AutoModel)
+                _require_safetensors()
+                if not hf_path:
+                    raise ValueError(f"Base hf_path required to load safetensors weights for {encoder_name}")
                 model = model_class.from_pretrained(hf_path)
                 state_dict = load_safetensors(local_path)
                 model.load_state_dict(state_dict, strict=False)
             else:
-                model = AutoModel.from_pretrained(local_path)
+                model = model_class.from_pretrained(local_path)
         elif hf_path:
             # Load from HuggingFace
-            model_class = config.get('model_class', AutoModel)
             model = model_class.from_pretrained(hf_path)
 
             # Apply custom weights if specified
             if weights_path or config.get('weights_repo'):
                 weights_file = weights_path
                 if not weights_file and config.get('weights_repo'):
+                    _require_hf_hub()
                     weights_file = hf_hub_download(
                         repo_id=config['weights_repo'],
                         filename=config.get('weights_file', f'{encoder_name}.safetensors'),
@@ -1489,45 +1608,50 @@ class EncoderDataComponent(DataComponent):
                     )
 
                 if weights_file:
+                    _require_safetensors()
                     state_dict = load_safetensors(weights_file)
-                    # Try direct load, then with remapping
+                    # Try direct load, then with remapping when both missing and unexpected keys occur
                     missing, unexpected = model.load_state_dict(state_dict, strict=False)
-                    if unexpected and not missing:
+                    if unexpected and missing:
                         # Try key remapping
+                        prefix = 'vision_model.' if config.get('type') == 'vision' else 'text_model.'
                         remapped = {}
                         for k, v in state_dict.items():
                             if k.startswith('text_model.') or k.startswith('vision_model.'):
                                 remapped[k] = v
                             else:
-                                remapped[f'text_model.{k}'] = v
+                                remapped[f'{prefix}{k}'] = v
                         model.load_state_dict(remapped, strict=False)
         else:
             raise ValueError(f"No path specified for {encoder_name}")
 
-        # Load tokenizer/processor
-        # For vision models, ALWAYS try to load processor first (critical for proper preprocessing)
+        # Load tokenizer/processor from local directory if provided, else hf_path
         model_type = config.get('type', 'unknown')
-        tokenizer_class = config.get('tokenizer_class')
+        tokenizer_class = _resolve_hf_class(config.get('tokenizer_class'))
+        source_path = local_path if (local_path and Path(local_path).is_dir()) else hf_path
 
-        if model_type == 'vision':
-            # Vision models need processor for correct normalization
-            try:
-                self.processors[encoder_name] = AutoProcessor.from_pretrained(hf_path)
-                print(f"    ✓ Loaded processor for {encoder_name}")
-            except Exception as e:
-                print(f"    ⚠ No processor for {encoder_name}: {e}")
-        elif tokenizer_class:
-            self.tokenizers[encoder_name] = tokenizer_class.from_pretrained(hf_path)
-        else:
-            try:
-                self.tokenizers[encoder_name] = AutoTokenizer.from_pretrained(hf_path)
-            except:
+        if source_path:
+            if model_type == 'vision':
+                # Vision models need processor for correct normalization
                 try:
-                    self.processors[encoder_name] = AutoProcessor.from_pretrained(hf_path)
-                except:
-                    pass
+                    _require_transformers()
+                    self.processors[encoder_name] = AutoProcessor.from_pretrained(source_path)
+                    print(f"    ✓ Loaded processor for {encoder_name}")
+                except Exception as e:
+                    print(f"    ⚠ No processor for {encoder_name}: {e}")
+            elif tokenizer_class:
+                self.tokenizers[encoder_name] = tokenizer_class.from_pretrained(source_path)
+            else:
+                try:
+                    _require_transformers()
+                    self.tokenizers[encoder_name] = AutoTokenizer.from_pretrained(source_path)
+                except Exception:
+                    try:
+                        self.processors[encoder_name] = AutoProcessor.from_pretrained(source_path)
+                    except Exception:
+                        pass
 
-        model.to(self.device).eval()
+        model.to(device=self.device, dtype=self.dtype).eval()
         self.models[encoder_name] = model
 
         params = sum(p.numel() for p in model.parameters())
@@ -1540,14 +1664,16 @@ class EncoderDataComponent(DataComponent):
         """Unload a model to free memory."""
         if encoder_name in self.models:
             del self.models[encoder_name]
-            torch.cuda.empty_cache()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     def unload_all(self) -> None:
         """Unload all models."""
         self.models.clear()
         self.tokenizers.clear()
         self.processors.clear()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     @abstractmethod
     def encode(self, inputs: Any) -> Tensor:
@@ -1736,7 +1862,7 @@ class MultiTextEncode(EncoderDataComponent):
         batch_size: int = 32,
         use_cache: bool = True,
         show_progress: bool = True,
-    ) -> Tensor:
+    ) -> Union[Tensor, Dict[str, Tensor]]:
         """
         Encode batch of texts with caching.
 
@@ -1747,60 +1873,73 @@ class MultiTextEncode(EncoderDataComponent):
             show_progress: Show progress bar
 
         Returns:
-            Tensor [N, seq_len, combined_dim]
+            Tensor [N, seq_len, combined_dim] if concatenate=True else Dict[encoder_name, Tensor]
         """
-        all_embeddings = []
+        if not texts:
+            raise ValueError("texts must be non-empty")
+
+        if not self.concatenate:
+            all_by_enc: Dict[str, List[Tensor]] = {name: [] for name in self.encoder_names}
+            iterator = range(0, len(texts), batch_size)
+            if show_progress:
+                iterator = tqdm(iterator, desc="Encoding")
+            for i in iterator:
+                batch = texts[i:i + batch_size]
+                emb_dict = self.encode(batch)
+                for name, tensor in emb_dict.items():
+                    all_by_enc[name].append(tensor.cpu())
+            return {name: torch.cat(parts, dim=0) for name, parts in all_by_enc.items()}
 
         # Check cache
         if use_cache and self.cache:
             cache_keys = [self.cache.hash_key(t) for t in texts]
             cached, missing_keys = self.cache.get_batch(cache_keys)
 
-            if len(cached) == len(texts):
+            if not missing_keys:
                 # All cached
                 return torch.stack([cached[k] for k in cache_keys])
 
-            # Find texts that need encoding
-            missing_indices = [i for i, k in enumerate(cache_keys) if k not in cached]
-            texts_to_encode = [texts[i] for i in missing_indices]
+            # Find unique texts that need encoding (preserve first occurrence order)
+            seen_missing = set()
+            unique_missing_keys: List[str] = []
+            texts_to_encode: List[str] = []
+            for text_item, key in zip(texts, cache_keys):
+                if key not in cached and key not in seen_missing:
+                    seen_missing.add(key)
+                    unique_missing_keys.append(key)
+                    texts_to_encode.append(text_item)
         else:
-            missing_indices = list(range(len(texts)))
+            unique_missing_keys = []
             texts_to_encode = texts
             cached = {}
-            cache_keys = [self.cache.hash_key(t) for t in texts] if self.cache else []
+            cache_keys = []
 
         # Encode missing texts
+        new_embeddings = None
         if texts_to_encode:
             iterator = range(0, len(texts_to_encode), batch_size)
             if show_progress:
                 iterator = tqdm(iterator, desc="Encoding")
 
-            new_embeddings = []
+            chunks = []
             for i in iterator:
                 batch = texts_to_encode[i:i + batch_size]
                 emb = self.encode(batch)
-                new_embeddings.append(emb.cpu())
+                chunks.append(emb.cpu())
 
-            new_embeddings = torch.cat(new_embeddings, dim=0)
+            new_embeddings = torch.cat(chunks, dim=0)
 
             # Cache new embeddings
             if use_cache and self.cache:
-                for i, idx in enumerate(missing_indices):
-                    self.cache.put(cache_keys[idx], new_embeddings[i])
+                for i, key in enumerate(unique_missing_keys):
+                    emb_i = new_embeddings[i]
+                    self.cache.put(key, emb_i)
+                    cached[key] = emb_i
 
         # Combine cached and new
-        if use_cache and self.cache and cached:
-            result = []
-            new_idx = 0
-            for i, key in enumerate(cache_keys):
-                if key in cached:
-                    result.append(cached[key])
-                else:
-                    result.append(new_embeddings[new_idx])
-                    new_idx += 1
-            return torch.stack(result)
-        else:
-            return new_embeddings if texts_to_encode else torch.stack(list(cached.values()))
+        if use_cache and self.cache:
+            return torch.stack([cached[k] for k in cache_keys])
+        return new_embeddings
 
     @property
     def output_dim(self) -> int:
@@ -1883,16 +2022,16 @@ class MultiVisionEncode(EncoderDataComponent):
         if images.dim() == 3:
             images = images.unsqueeze(0)
 
-        # Resize if needed
-        if images.shape[-1] != self.image_size:
+        # Resize if height or width differs from target image_size
+        if images.shape[-2:] != (self.image_size, self.image_size):
             images = F.interpolate(
-                images,
-                size=self.image_size,
+                images.float(),
+                size=(self.image_size, self.image_size),
                 mode='bilinear',
                 align_corners=False,
             )
 
-        return images.to(self.device, self.dtype)
+        return images.to(device=self.device, dtype=self.dtype)
 
     def _tensor_to_pil(self, images: Tensor) -> List:
         """Convert tensor images to PIL for processor."""
@@ -1905,8 +2044,8 @@ class MultiVisionEncode(EncoderDataComponent):
 
         pil_images = []
         for img in images:
-            # Convert [C, H, W] to [H, W, C] and to numpy
-            img_np = img.cpu().numpy().transpose(1, 2, 0)
+            # Convert [C, H, W] to [H, W, C] via float32 CPU (safe for bfloat16 & autograd)
+            img_np = img.detach().float().cpu().numpy().transpose(1, 2, 0)
             # Clip to [0, 1] and convert to uint8
             img_np = (np.clip(img_np, 0, 1) * 255).astype(np.uint8)
             pil_images.append(Image.fromarray(img_np))
@@ -1937,7 +2076,10 @@ class MultiVisionEncode(EncoderDataComponent):
             # Processor expects PIL images, convert from tensor
             pil_images = self._tensor_to_pil(images)
             inputs = processor(images=pil_images, return_tensors='pt')
-            inputs = {k: v.to(self.device) for k, v in inputs.items()}
+            inputs = {
+                k: v.to(device=self.device, dtype=self.dtype) if v.is_floating_point() else v.to(self.device)
+                for k, v in inputs.items()
+            }
             output = model(**inputs)
         else:
             # No processor - preprocess tensor directly
@@ -2000,7 +2142,10 @@ class MultiVisionEncode(EncoderDataComponent):
 
         if processor:
             inputs = processor(images=pil_images, return_tensors='pt')
-            inputs = {k: v.to(self.device) for k, v in inputs.items()}
+            inputs = {
+                k: v.to(device=self.device, dtype=self.dtype) if v.is_floating_point() else v.to(self.device)
+                for k, v in inputs.items()
+            }
             output = model(**inputs)
         else:
             # Fallback: convert PIL to tensor (may lose quality without proper normalization)
@@ -2043,13 +2188,27 @@ class MultiVisionEncode(EncoderDataComponent):
 
         return embeddings
 
+    @staticmethod
+    def _concat_batch_outputs(
+        outputs: List[Union[Tensor, Dict[str, Tensor]]],
+    ) -> Union[Tensor, Dict[str, Tensor]]:
+        """Concatenate a list of batch tensors or per-encoder dicts along dim=0."""
+        if not outputs:
+            raise ValueError("Cannot concatenate empty batch outputs")
+        if isinstance(outputs[0], dict):
+            return {
+                k: torch.cat([item[k].cpu() for item in outputs], dim=0)
+                for k in outputs[0]
+            }
+        return torch.cat([item.cpu() for item in outputs], dim=0)
+
     @torch.no_grad()
     def encode_pil_batch(
         self,
         pil_images: List,
         batch_size: int = 32,
         show_progress: bool = True,
-    ) -> Tensor:
+    ) -> Union[Tensor, Dict[str, Tensor]]:
         """
         Encode batch of PIL images (preferred for best quality).
 
@@ -2059,8 +2218,11 @@ class MultiVisionEncode(EncoderDataComponent):
             show_progress: Show progress bar
 
         Returns:
-            Tensor [N, combined_dim]
+            Tensor [N, combined_dim] if concatenate=True else Dict[encoder_name, Tensor]
         """
+        if not pil_images:
+            raise ValueError("pil_images must be non-empty")
+
         all_embeddings = []
 
         iterator = range(0, len(pil_images), batch_size)
@@ -2070,9 +2232,9 @@ class MultiVisionEncode(EncoderDataComponent):
         for i in iterator:
             batch = pil_images[i:i + batch_size]
             emb = self.encode_pil(batch)
-            all_embeddings.append(emb.cpu())
+            all_embeddings.append(emb.cpu() if isinstance(emb, Tensor) else {k: v.cpu() for k, v in emb.items()})
 
-        return torch.cat(all_embeddings, dim=0)
+        return self._concat_batch_outputs(all_embeddings)
 
     @staticmethod
     def validate_features(features: Tensor, name: str = "features") -> bool:
@@ -2090,16 +2252,24 @@ class MultiVisionEncode(EncoderDataComponent):
             print(f"⚠ {name}: Expected 2D tensor, got {features.dim()}D")
             return False
 
+        if len(features) <= 1:
+            is_valid = bool(torch.isfinite(features).all().item() and features.numel() > 0)
+            if is_valid:
+                print(f"✓ {name} valid (single sample, finite)")
+            else:
+                print(f"⚠ {name} invalid (empty or non-finite)")
+            return is_valid
+
         # Check inter-sample similarity
         sample_size = min(100, len(features))
-        sample = F.normalize(features[:sample_size], dim=-1)
+        sample = F.normalize(features[:sample_size].float(), dim=-1)
         sim_matrix = sample @ sample.T
         off_diag = sim_matrix[~torch.eye(sample_size, dtype=bool, device=features.device)].mean()
 
         # Check variance
-        per_feat_var = features.var(dim=0).mean()
+        per_feat_var = features.float().var(dim=0).mean()
 
-        is_valid = off_diag < 0.8 and per_feat_var > 0.01
+        is_valid = bool((off_diag < 0.8 and per_feat_var > 0.01).item())
 
         if not is_valid:
             print(f"⚠ {name} COLLAPSED:")
@@ -2116,7 +2286,7 @@ class MultiVisionEncode(EncoderDataComponent):
         images: Tensor,
         batch_size: int = 32,
         show_progress: bool = True,
-    ) -> Tensor:
+    ) -> Union[Tensor, Dict[str, Tensor]]:
         """
         Encode batch of images.
 
@@ -2126,8 +2296,13 @@ class MultiVisionEncode(EncoderDataComponent):
             show_progress: Show progress bar
 
         Returns:
-            Tensor [N, combined_dim]
+            Tensor [N, combined_dim] if concatenate=True else Dict[encoder_name, Tensor]
         """
+        if images.dim() == 3:
+            images = images.unsqueeze(0)
+        if len(images) == 0:
+            raise ValueError("images must be non-empty")
+
         all_embeddings = []
 
         iterator = range(0, len(images), batch_size)
@@ -2137,9 +2312,9 @@ class MultiVisionEncode(EncoderDataComponent):
         for i in iterator:
             batch = images[i:i + batch_size]
             emb = self.encode(batch)
-            all_embeddings.append(emb.cpu())
+            all_embeddings.append(emb.cpu() if isinstance(emb, Tensor) else {k: v.cpu() for k, v in emb.items()})
 
-        return torch.cat(all_embeddings, dim=0)
+        return self._concat_batch_outputs(all_embeddings)
 
     @torch.no_grad()
     def encode_dataset(
@@ -2147,7 +2322,7 @@ class MultiVisionEncode(EncoderDataComponent):
         dataset: Dataset,
         batch_size: int = 64,
         cache_path: Optional[str] = None,
-    ) -> Tensor:
+    ) -> Union[Tensor, Dict[str, Tensor]]:
         """
         Encode entire dataset with caching.
 
@@ -2157,7 +2332,7 @@ class MultiVisionEncode(EncoderDataComponent):
             cache_path: Path to save/load cache (dataset name auto-prepended)
 
         Returns:
-            Tensor [N, combined_dim]
+            Tensor [N, combined_dim] if concatenate=True else Dict[encoder_name, Tensor]
         """
         # Build cache path with dataset name
         if cache_path:
@@ -2181,22 +2356,26 @@ class MultiVisionEncode(EncoderDataComponent):
                 images = batch
 
             features = self.encode(images.to(self.device))
-            all_features.append(features.cpu())
+            all_features.append(
+                features.cpu() if isinstance(features, Tensor) else {k: v.cpu() for k, v in features.items()}
+            )
 
-        features = torch.cat(all_features, dim=0)
+        features = self._concat_batch_outputs(all_features)
 
         # Validate features before saving
-        is_valid = self.validate_features(features, f"{self.dataset_name} features")
-        if not is_valid:
-            print("⚠ WARNING: Features appear collapsed! Cache may be corrupt.")
-            print("  This usually means the processor was not loaded correctly.")
-            print("  Try using encode_pil_batch() with PIL images instead.")
+        if isinstance(features, Tensor):
+            is_valid = self.validate_features(features, f"{self.dataset_name} features")
+            if not is_valid:
+                print("⚠ WARNING: Features appear collapsed! Cache may be corrupt.")
+                print("  This usually means the processor was not loaded correctly.")
+                print("  Try using encode_pil_batch() with PIL images instead.")
 
         # Save cache
         if cache_path:
             Path(cache_path).parent.mkdir(parents=True, exist_ok=True)
             torch.save(features, cache_path)
-            print(f"✓ Cached {len(features)} features [{self.dataset_name}] to {cache_path}")
+            n_items = len(features) if isinstance(features, Tensor) else len(next(iter(features.values())))
+            print(f"✓ Cached {n_items} features [{self.dataset_name}] to {cache_path}")
 
         return features
 
@@ -2206,7 +2385,7 @@ class MultiVisionEncode(EncoderDataComponent):
         dataset: Dataset,
         batch_size: int = 64,
         cache_path: Optional[str] = None,
-    ) -> Tensor:
+    ) -> Union[Tensor, Dict[str, Tensor]]:
         """
         Encode entire dataset using PIL images (preferred for best quality).
 
@@ -2219,7 +2398,7 @@ class MultiVisionEncode(EncoderDataComponent):
             cache_path: Path to save/load cache
 
         Returns:
-            Tensor [N, combined_dim]
+            Tensor [N, combined_dim] if concatenate=True else Dict[encoder_name, Tensor]
         """
         # Build cache path with dataset name
         if cache_path:
@@ -2232,8 +2411,8 @@ class MultiVisionEncode(EncoderDataComponent):
         if cache_path and Path(cache_path).exists():
             print(f"Loading cached features [{self.dataset_name}] from {cache_path}")
             features = torch.load(cache_path, weights_only=True)
-            # Validate loaded features
-            self.validate_features(features, f"{self.dataset_name} (loaded)")
+            if isinstance(features, Tensor):
+                self.validate_features(features, f"{self.dataset_name} (loaded)")
             return features
 
         all_features = []
@@ -2248,23 +2427,27 @@ class MultiVisionEncode(EncoderDataComponent):
                     pil_images.append(item)
 
             features = self.encode_pil(pil_images)
-            all_features.append(features.cpu())
+            all_features.append(
+                features.cpu() if isinstance(features, Tensor) else {k: v.cpu() for k, v in features.items()}
+            )
 
-        features = torch.cat(all_features, dim=0)
+        features = self._concat_batch_outputs(all_features)
 
         # Validate features before saving
-        is_valid = self.validate_features(features, f"{self.dataset_name} features")
-        if not is_valid:
-            raise ValueError(
-                f"Features are collapsed! This indicates a serious preprocessing issue. "
-                f"Check that the processor is loaded correctly for your encoder."
-            )
+        if isinstance(features, Tensor):
+            is_valid = self.validate_features(features, f"{self.dataset_name} features")
+            if not is_valid:
+                raise ValueError(
+                    f"Features are collapsed! This indicates a serious preprocessing issue. "
+                    f"Check that the processor is loaded correctly for your encoder."
+                )
 
         # Save cache
         if cache_path:
             Path(cache_path).parent.mkdir(parents=True, exist_ok=True)
             torch.save(features, cache_path)
-            print(f"✓ Cached {len(features)} features [{self.dataset_name}] to {cache_path}")
+            n_items = len(features) if isinstance(features, Tensor) else len(next(iter(features.values())))
+            print(f"✓ Cached {n_items} features [{self.dataset_name}] to {cache_path}")
 
         return features
 
@@ -2378,7 +2561,7 @@ class MultiEncode(EncoderDataComponent):
         self,
         texts: Union[str, List[str]],
         use_cache: bool = True,
-    ) -> Tensor:
+    ) -> Union[Tensor, Dict[str, Tensor]]:
         """Encode text inputs."""
         if self.text_encoder is None:
             raise ValueError("No text encoders configured")
@@ -2391,12 +2574,12 @@ class MultiEncode(EncoderDataComponent):
         self,
         images: Tensor,
         use_cache: bool = True,
-    ) -> Tensor:
+    ) -> Union[Tensor, Dict[str, Tensor]]:
         """Encode vision inputs."""
         if self.vision_encoder is None:
             raise ValueError("No vision encoders configured")
 
-        if images.shape[0] > 1:
+        if images.dim() == 4 and images.shape[0] > 1:
             return self.vision_encoder.encode_batch(images)
         return self.vision_encoder.encode(images)
 
@@ -2445,12 +2628,46 @@ class MultiEncode(EncoderDataComponent):
             self.vision_encoder.save_cache(str(base / 'vision_cache.safetensors'))
 
     def load_cache(self, path: str) -> None:
-        """Load all caches."""
+        """Load all caches (delegating dataset-prefix resolution to EmbeddingCache.load)."""
         base = Path(path)
-        if self.text_encoder and (base / 'text_cache.safetensors').exists():
+        if self.text_encoder:
             self.text_encoder.load_cache(str(base / 'text_cache.safetensors'))
-        if self.vision_encoder and (base / 'vision_cache.safetensors').exists():
+        if self.vision_encoder:
             self.vision_encoder.load_cache(str(base / 'vision_cache.safetensors'))
+
+    def unload_model(self, encoder_name: str) -> None:
+        """Unload a named model from child encoders."""
+        super().unload_model(encoder_name)
+        if self.text_encoder:
+            self.text_encoder.unload_model(encoder_name)
+        if self.vision_encoder:
+            self.vision_encoder.unload_model(encoder_name)
+
+    def unload_all(self) -> None:
+        """Unload all models across text and vision sub-encoders."""
+        super().unload_all()
+        if self.text_encoder:
+            self.text_encoder.unload_all()
+        if self.vision_encoder:
+            self.vision_encoder.unload_all()
+
+    def clear_cache(self) -> None:
+        """Clear caches across text and vision sub-encoders."""
+        super().clear_cache()
+        if self.text_encoder:
+            self.text_encoder.clear_cache()
+        if self.vision_encoder:
+            self.vision_encoder.clear_cache()
+
+    @property
+    def cache_stats(self) -> Dict:
+        """Get cache statistics for text and vision sub-encoders."""
+        stats: Dict[str, Any] = {}
+        if self.text_encoder:
+            stats['text'] = self.text_encoder.cache_stats
+        if self.vision_encoder:
+            stats['vision'] = self.vision_encoder.cache_stats
+        return stats
 
     @property
     def text_dim(self) -> Optional[int]:
@@ -2505,14 +2722,18 @@ def create_dino_vision_encoder(
 
 
 def create_multimodal_encoder(
-    text_encoders: List[str] = ['clip_l_illustrious', 'clip_g_illustrious'],
-    vision_encoders: List[str] = ['dinov2_base'],
+    text_encoders: Optional[List[str]] = None,
+    vision_encoders: Optional[List[str]] = None,
     dataset_name: str = "default",
     device: str = 'cuda',
     cache_enabled: bool = True,
     cache_dir: str = './encoder_cache',
 ) -> MultiEncode:
     """Create full multimodal encoder."""
+    if text_encoders is None:
+        text_encoders = ['clip_l_illustrious', 'clip_g_illustrious']
+    if vision_encoders is None:
+        vision_encoders = ['dinov2_base']
     return MultiEncode(
         text_encoders=text_encoders,
         vision_encoders=vision_encoders,
@@ -2527,8 +2748,8 @@ def build_staged_cache(
     dataset_name: str,
     texts: Optional[List[str]] = None,
     images: Optional[Tensor] = None,
-    text_encoders: List[str] = ['clip_l_illustrious', 'clip_g_illustrious'],
-    vision_encoders: List[str] = ['dinov2_base'],
+    text_encoders: Optional[List[str]] = None,
+    vision_encoders: Optional[List[str]] = None,
     cache_dir: str = './encoder_cache',
     device: str = 'cuda',
     batch_size: int = 32,
@@ -2557,6 +2778,11 @@ def build_staged_cache(
             # embeddings: [B, 77, 2048] - pure cached tensors
             model(embeddings)
     """
+    if text_encoders is None:
+        text_encoders = ['clip_l_illustrious', 'clip_g_illustrious']
+    if vision_encoders is None:
+        vision_encoders = ['dinov2_base']
+
     builder = StagedCacheBuilder(
         dataset_name=dataset_name,
         cache_dir=cache_dir,

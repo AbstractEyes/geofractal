@@ -161,7 +161,8 @@ class BeatrixStaircase(nn.Module):
             self.register_buffer('_tau', torch.tensor(tau, dtype=torch.float32))
 
         # Precompute scales and weights (vectorized)
-        # scales[k] = 3^(k+1) for k in [0, levels-1]
+        # Keep _scales in float64 computed dynamically (or int64 when <= 38) so .half()
+        # cannot overflow 3^11 > 65504 into inf/NaN
         scales = 3.0 ** torch.arange(1, levels + 1, dtype=torch.float64)
         self.register_buffer('_scales', scales)
 
@@ -180,8 +181,8 @@ class BeatrixStaircase(nn.Module):
 
     @property
     def tau(self) -> float:
-        """Softmax temperature."""
-        return self._tau.item()
+        """Softmax temperature (strictly positive)."""
+        return self._tau.clamp(min=1e-4).item()
 
     def forward(self, x: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
         """
@@ -204,18 +205,31 @@ class BeatrixStaircase(nn.Module):
 
         # Flatten for vectorized computation
         x_flat = x.reshape(-1)  # (N,)
-        N = x_flat.shape[0]
         device = x.device
+
+        # Compute scales/centers/weights in float64 so .half()/.bfloat16() on the module
+        # cannot overflow 3^(k+1) > 65504 into inf/NaN
+        scales = (
+            self._scales.double()
+            if self._scales.dtype == torch.float64 and torch.isfinite(self._scales).all()
+            else (3.0 ** torch.arange(1, self.levels + 1, dtype=torch.float64, device=device))
+        )
+        centers = self.centers.double()
+        weights = (
+            self._weights.double()
+            if self._weights.dtype == torch.float64
+            else (0.5 ** torch.arange(1, self.levels + 1, dtype=torch.float64, device=device))
+        )
 
         # Vectorized across all positions and levels
         # y[n, k] = position within ternary cell at level k
-        y = (x_flat.unsqueeze(-1) * self._scales) % 3  # (N, levels)
+        y = (x_flat.unsqueeze(-1) * scales) % 3  # (N, levels)
 
         # Squared distance to centers: (N, levels, 3)
-        d2 = (y.unsqueeze(-1) - self.centers) ** 2
+        d2 = (y.unsqueeze(-1) - centers) ** 2
 
-        # Soft assignment via softmax
-        tau = self._tau.double()
+        # Soft assignment via softmax with strictly positive tau
+        tau = self._tau.double().clamp(min=1e-4)
         logits = -d2 / tau
         p = F.softmax(logits, dim=-1)  # (N, levels, 3)
 
@@ -229,7 +243,7 @@ class BeatrixStaircase(nn.Module):
         bit_k = p_right + alpha * p_middle  # (N, levels)
 
         # Cantor measure: C(x) = Σ bit_k × 0.5^k
-        cantor_measure = (bit_k * self._weights).sum(dim=-1)  # (N,)
+        cantor_measure = (bit_k * weights).sum(dim=-1)  # (N,)
 
         # PDF proxy (consciousness/entropy measure)
         # Higher when assignment is more certain
@@ -332,8 +346,14 @@ class BeatrixStaircase(nn.Module):
         Returns:
             plateau_id: Encoded plateau ID, shape (...)
         """
+        max_depth = branch_path.shape[-1]
         if depth is None:
-            depth = self.levels
+            depth = max_depth
+        else:
+            depth = max(0, min(int(depth), max_depth))
+
+        if depth == 0:
+            return torch.zeros(branch_path.shape[:-1], dtype=torch.int64, device=branch_path.device)
 
         path = branch_path[..., :depth]  # (..., depth)
 
@@ -450,6 +470,10 @@ class CantorAddressComponent(TorchComponent):
             self._branch_path.copy_(branch_path)
             self._plateau_id.copy_(plateau_id)
 
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
+        self._update_fingerprint()
+
     def forward(self, position: Optional[Tensor] = None) -> Tensor:
         """
         Compute flattened Cantor fingerprint (differentiable when parameters are learnable).
@@ -503,7 +527,7 @@ class CantorAddressComponent(TorchComponent):
 
         WARNING: Use for positional encoding ONLY, not routing decisions.
         """
-        if self._has_learnable_staircase and torch.is_grad_enabled():
+        if self._has_learnable_staircase:
             cm, _, _ = self.staircase(self._position.clamp(0, 1))
             return cm
         return self._cantor_measure
@@ -511,7 +535,7 @@ class CantorAddressComponent(TorchComponent):
     @property
     def features(self) -> Tensor:
         """Per-level features, shape (levels, 2)."""
-        if self._has_learnable_staircase and torch.is_grad_enabled():
+        if self._has_learnable_staircase:
             _, feats, _ = self.staircase(self._position.clamp(0, 1))
             return feats
         return self._features
@@ -519,11 +543,17 @@ class CantorAddressComponent(TorchComponent):
     @property
     def branch_path(self) -> Tensor:
         """Hard branch assignments, shape (levels,)."""
+        if self.config.learnable_position:
+            with torch.no_grad():
+                _, _, bp = self.staircase(self._position.clamp(0, 1))
+                return bp
         return self._branch_path
 
     @property
     def plateau_id_value(self) -> int:
         """Plateau ID as integer."""
+        if self.config.learnable_position:
+            return self.staircase.plateau_id(self.branch_path).item()
         return self._plateau_id.item()
 
     @property
@@ -537,19 +567,21 @@ class CantorAddressComponent(TorchComponent):
 
     def branch_alignment(self, other: 'CantorAddressComponent') -> float:
         """
-        Compute hierarchically-weighted branch path alignment.
+        Compute branch path alignment (hierarchically weighted if configured, else normalized raw).
 
         This is the CORRECT similarity metric for Cantor routing.
         Coarse levels (L/M/R thirds) contribute more than fine structure.
 
         Returns:
-            Alignment score in [0, ~0.96875] for 5 levels
+            Alignment score in [0, 1]
             Higher = more similar routing behavior
         """
-        alignment = self.staircase.hierarchical_alignment(
-            self._branch_path,
-            other._branch_path,
-        )
+        bp_self = self.branch_path
+        bp_other = other.branch_path
+        if self.config.hierarchical_weights:
+            alignment = self.staircase.hierarchical_alignment(bp_self, bp_other)
+        else:
+            alignment = self.staircase.raw_alignment(bp_self, bp_other).float() / max(1, self.levels)
         return alignment.item()
 
     def raw_branch_alignment(self, other: 'CantorAddressComponent') -> int:
@@ -562,8 +594,8 @@ class CantorAddressComponent(TorchComponent):
             Count in [0, levels]
         """
         return self.staircase.raw_alignment(
-            self._branch_path,
-            other._branch_path,
+            self.branch_path,
+            other.branch_path,
         ).item()
 
     def first_divergence(self, other: 'CantorAddressComponent') -> int:
@@ -575,8 +607,8 @@ class CantorAddressComponent(TorchComponent):
             levels = identical paths (same routing everywhere)
         """
         return self.staircase.first_divergence(
-            self._branch_path,
-            other._branch_path,
+            self.branch_path,
+            other.branch_path,
         ).item()
 
     def same_plateau(self, other: 'CantorAddressComponent', depth: Optional[int] = None) -> bool:
@@ -590,14 +622,15 @@ class CantorAddressComponent(TorchComponent):
         Returns:
             True if same plateau (share routing highways)
         """
-        depth = depth or self.levels
-        my_plateau = self.staircase.plateau_id(self._branch_path, depth)
-        other_plateau = self.staircase.plateau_id(other._branch_path, depth)
+        if depth is None:
+            depth = self.levels
+        my_plateau = self.staircase.plateau_id(self.branch_path, depth)
+        other_plateau = self.staircase.plateau_id(other.branch_path, depth)
         return (my_plateau == other_plateau).item()
 
     def plateau_id_at_depth(self, depth: int) -> int:
         """Get plateau ID at specific depth."""
-        return self.staircase.plateau_id(self._branch_path, depth).item()
+        return self.staircase.plateau_id(self.branch_path, depth).item()
 
     def is_routable_to(self, other: 'CantorAddressComponent', min_alignment: float = 0.25) -> bool:
         """
@@ -632,7 +665,7 @@ class CantorAddressComponent(TorchComponent):
     def branch_path_str(self) -> str:
         """Human-readable branch path (L=Left, M=Middle, R=Right)."""
         mapping = {0: 'L', 1: 'M', 2: 'R'}
-        return ''.join(mapping[b.item()] for b in self._branch_path)
+        return ''.join(mapping[b.item()] for b in self.branch_path)
 
     # =========================================================================
     # EUCLIDEAN BRIDGE OPERATIONS (Scalar Projections)
@@ -657,7 +690,7 @@ class CantorAddressComponent(TorchComponent):
         Returns:
             |C(self) - C(other)| in [0, 1]
         """
-        return abs(self._cantor_measure.item() - other._cantor_measure.item())
+        return abs(self.cantor_measure.item() - other.cantor_measure.item())
 
     def cantor_distance(self, other: 'CantorAddressComponent') -> float:
         """
@@ -672,21 +705,21 @@ class CantorAddressComponent(TorchComponent):
     # =========================================================================
 
     def to_dict(self) -> Dict:
-        """Serialize to dictionary."""
+        """Serialize to dictionary (preserving current learned alpha/tau/position)."""
         return {
             'name': self.name,
             'position': self.position,
             'config': {
                 'levels': self.config.levels,
-                'tau': self.config.tau,
-                'alpha': self.config.alpha,
+                'tau': self.tau,
+                'alpha': self.alpha,
                 'base': self.config.base,
                 'learnable_alpha': self.config.learnable_alpha,
                 'learnable_tau': self.config.learnable_tau,
                 'learnable_position': self.config.learnable_position,
                 'hierarchical_weights': self.config.hierarchical_weights,
             },
-            'branch_path': self._branch_path.tolist(),
+            'branch_path': self.branch_path.tolist(),
             'plateau_id': self.plateau_id_value,
         }
 
@@ -730,17 +763,22 @@ class CantorAddressBook:
 
     def __init__(self):
         self._addresses: Dict[str, CantorAddressComponent] = {}
-        self._messages: Dict[str, List[Tensor]] = {}
+        self._outbox: Dict[str, List[Tensor]] = {}
+        self._inbox: Dict[str, List[Tensor]] = {}
+        # Alias for backward compatibility with code inspecting _messages
+        self._messages = self._inbox
 
     def register(self, address: CantorAddressComponent) -> None:
         """Register an address."""
         self._addresses[address.name] = address
-        self._messages[address.name] = []
+        self._outbox.setdefault(address.name, [])
+        self._inbox.setdefault(address.name, [])
 
     def unregister(self, name: str) -> None:
         """Unregister an address."""
         self._addresses.pop(name, None)
-        self._messages.pop(name, None)
+        self._outbox.pop(name, None)
+        self._inbox.pop(name, None)
 
     def get(self, name: str) -> Optional[CantorAddressComponent]:
         """Get address by name."""
@@ -822,7 +860,7 @@ class CantorAddressBook:
 
     def alignment_matrix(self) -> Tuple[List[str], Tensor]:
         """
-        Compute pairwise hierarchical alignment matrix.
+        Compute pairwise alignment matrix.
 
         Returns:
             names: List of address names (row/column order)
@@ -834,17 +872,18 @@ class CantorAddressBook:
         if N == 0:
             return names, torch.zeros(0, 0)
 
-        # Get all branch paths
-        paths = torch.stack([self._addresses[n]._branch_path for n in names])  # (N, levels)
+        # Get all current branch paths
+        paths = torch.stack([self._addresses[n].branch_path for n in names])  # (N, levels)
 
         # Vectorized pairwise alignment
         matches = (paths.unsqueeze(1) == paths.unsqueeze(0))  # (N, N, levels)
 
-        # Get level weights from first address
-        level_weights = self._addresses[names[0]].staircase._level_weights
-
-        # Hierarchical alignment
-        matrix = (matches.float() * level_weights).sum(dim=-1)  # (N, N)
+        first_addr = self._addresses[names[0]]
+        if first_addr.config.hierarchical_weights:
+            level_weights = first_addr.staircase._level_weights
+            matrix = (matches.float() * level_weights).sum(dim=-1)  # (N, N)
+        else:
+            matrix = matches.float().mean(dim=-1)  # (N, N)
 
         return names, matrix
 
@@ -853,60 +892,54 @@ class CantorAddressBook:
     # =========================================================================
 
     def queue_message(self, from_name: str, message: Tensor) -> None:
-        """Queue a message from an address (to be routed)."""
-        if from_name not in self._messages:
-            self._messages[from_name] = []
-        self._messages[from_name].append(message)
+        """Queue an outgoing message from an address (to be routed)."""
+        self._outbox.setdefault(from_name, []).append(message)
 
     def route_messages(self, min_alignment: float = 0.25) -> int:
         """
-        Route all queued messages based on alignment.
+        Route all queued outgoing messages based on alignment.
 
-        Messages are delivered to addresses meeting minimum alignment.
+        Messages are delivered from outbox to target inboxes without re-routing
+        previously delivered inbox messages.
 
         Returns:
             Number of messages delivered
         """
         delivered = 0
-        # Snapshot outgoing messages and clear queues before staging deliveries
         pending = {
             name: list(msgs)
-            for name, msgs in self._messages.items()
+            for name, msgs in self._outbox.items()
             if msgs
         }
         for name in pending:
-            self._messages[name] = []
+            self._outbox[name] = []
 
-        deliveries: Dict[str, List[Tensor]] = {}
         for from_name, messages in pending.items():
             from_addr = self._addresses.get(from_name)
             if from_addr is None:
                 continue
 
-            # Find routable targets
             targets = self.find_routable(from_addr, min_alignment)
-
-            # Stage deliveries without mutating pending queues
             for target_name in targets:
-                deliveries.setdefault(target_name, []).extend(messages)
+                self._inbox.setdefault(target_name, []).extend(messages)
                 delivered += len(messages)
-
-        for target_name, msgs in deliveries.items():
-            self._messages.setdefault(target_name, []).extend(msgs)
 
         return delivered
 
     def get_messages(self, name: str) -> List[Tensor]:
-        """Get received messages for an address."""
-        return self._messages.get(name, [])
+        """Get received inbox messages for an address."""
+        return self._inbox.get(name, [])
 
     def clear_messages(self, name: Optional[str] = None) -> None:
-        """Clear messages for one or all addresses."""
+        """Clear inbox and outbox messages for one or all addresses."""
         if name is not None:
-            self._messages[name] = []
+            self._inbox[name] = []
+            self._outbox[name] = []
         else:
-            for k in self._messages:
-                self._messages[k] = []
+            for k in self._inbox:
+                self._inbox[k] = []
+            for k in self._outbox:
+                self._outbox[k] = []
 
     def __repr__(self) -> str:
         return f"CantorAddressBook(addresses={self.names})"
@@ -927,15 +960,18 @@ def create_cantor_address(
     **kwargs,
 ) -> CantorAddressComponent:
     """Factory function for CantorAddressComponent."""
+    torch_keys = {'uuid', 'strict', 'strict_dtype', 'home_device', 'allowed_devices'}
+    torch_kwargs = {k: v for k, v in kwargs.items() if k in torch_keys}
+    config_kwargs = {k: v for k, v in kwargs.items() if k not in torch_keys}
     config = CantorAddressConfig(
         levels=levels,
         tau=tau,
         alpha=alpha,
         learnable_alpha=learnable_alpha,
         hierarchical_weights=hierarchical_weights,
-        **kwargs,
+        **config_kwargs,
     )
-    return CantorAddressComponent(name, position=position, config=config)
+    return CantorAddressComponent(name, position=position, config=config, **torch_kwargs)
 
 
 # =============================================================================

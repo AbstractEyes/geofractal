@@ -257,6 +257,11 @@ class AttentionFusion(FusionComponent):
     ):
         super().__init__(name, num_inputs, in_features, out_features, **kwargs)
 
+        if in_features % num_heads != 0:
+            raise ValueError(
+                f"in_features ({in_features}) must be divisible by num_heads ({num_heads})"
+            )
+
         self.num_heads = num_heads
         self.head_dim = in_features // num_heads
 
@@ -267,20 +272,25 @@ class AttentionFusion(FusionComponent):
         self.dropout = nn.Dropout(dropout)
 
     def fuse(self, *inputs: Tensor) -> Tensor:
-        # Query from first input
-        q = self.q_proj(inputs[0])  # [B, ..., D]
+        squeeze_seq = inputs[0].dim() == 2
+        if squeeze_seq:
+            inputs_3d = [x.unsqueeze(1) for x in inputs]
+        else:
+            inputs_3d = list(inputs)
 
-        # Keys and values from all inputs concatenated
-        kv_input = torch.cat(inputs, dim=-2)  # [B, ..., N*L, D] or [B, N*L, D]
+        # Query from first input: [B, L, D]
+        q = self.q_proj(inputs_3d[0])
+
+        # Keys and values from all inputs concatenated along sequence dim: [B, N*L, D]
+        kv_input = torch.cat(inputs_3d, dim=-2)
         k = self.k_proj(kv_input)
         v = self.v_proj(kv_input)
 
         # Reshape for multi-head attention
-        # Assuming [B, L, D] input shape
         B = q.shape[0]
-        q = q.view(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
-        k = k.view(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
-        v = v.view(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
+        q = q.reshape(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
+        k = k.reshape(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
+        v = v.reshape(B, -1, self.num_heads, self.head_dim).transpose(1, 2)
 
         # Attention
         scale = self.head_dim ** -0.5
@@ -289,9 +299,13 @@ class AttentionFusion(FusionComponent):
         attn = self.dropout(attn)
 
         out = torch.matmul(attn, v)
-        out = out.transpose(1, 2).contiguous().view(B, -1, self.in_features)
+        out = out.transpose(1, 2).contiguous().reshape(B, -1, self.in_features)
+        out = self.out_proj(out)
 
-        return self.out_proj(out)
+        if squeeze_seq:
+            out = out.squeeze(1)
+
+        return out
 
 
 # =============================================================================
@@ -490,8 +504,8 @@ class SlotFusion(FusionComponent):
             return x.mean(dim=1)
 
         elif self.mode == 'linear':
-            # Flatten and project
-            x = x.view(B, S * D)
+            # Flatten and project (reshape handles non-contiguous inputs)
+            x = x.reshape(B, S * D)
             return self.proj(x)
 
         elif self.mode == 'weighted':
@@ -550,11 +564,16 @@ class GeometricAttentionGate(FusionComponent):
     ):
         super().__init__(name, num_inputs, in_features, out_features, **kwargs)
 
+        if in_features % num_heads != 0:
+            raise ValueError(
+                f"in_features ({in_features}) must be divisible by num_heads ({num_heads})"
+            )
+
         self.num_heads = num_heads
         self.head_dim = in_features // num_heads
         self.use_cayley = use_cayley_attention
         self.use_angular = use_angular_attention
-        self.temperature = nn.Parameter(torch.tensor(temperature))
+        self.temperature = nn.Parameter(torch.tensor(temperature, dtype=torch.float32))
 
         # Query/Key/Value projections
         self.q_proj = nn.Linear(in_features, in_features)
@@ -592,8 +611,9 @@ class GeometricAttentionGate(FusionComponent):
         self.dropout = nn.Dropout(dropout)
 
     def _compute_geometric_attention(self, features: Tensor, input_features: List[Tensor]) -> Tensor:
-        """Compute attention based on angular relationships."""
+        """Compute attention weights based on angular relationships."""
         features_norm = F.normalize(features, dim=-1)
+        temp = self.temperature.abs().clamp(min=1e-6)
 
         geometric_scores = []
         for i, inp_feat in enumerate(input_features):
@@ -601,7 +621,7 @@ class GeometricAttentionGate(FusionComponent):
 
             # Cosine similarity -> angle
             cos_sim = (features_norm * inp_feat_norm).sum(dim=-1, keepdim=True)
-            angles = torch.acos(cos_sim.clamp(-1 + 1e-7, 1 - 1e-7))
+            angles = torch.acos(cos_sim.clamp(-1 + 1e-6, 1 - 1e-6))
 
             # Apply role weight
             if hasattr(self, 'role_weights'):
@@ -610,10 +630,8 @@ class GeometricAttentionGate(FusionComponent):
             geometric_scores.append(angles)
 
         angles_stack = torch.cat(geometric_scores, dim=-1)
-        # Exponential decay from angle
-        attention = torch.exp(-angles_stack / self.temperature.abs())
-
-        return attention
+        # Single softmax over negative scaled angles (avoids double-exponential)
+        return F.softmax(-angles_stack / temp, dim=-1)
 
     def _compute_cayley_attention(self, features: Tensor, input_features: List[Tensor]) -> Tensor:
         """
@@ -622,6 +640,7 @@ class GeometricAttentionGate(FusionComponent):
         Creates a 5-point simplex (pentachoron) from feature pairs
         and uses volume as importance signal.
         """
+        temp = self.temperature.abs().clamp(min=1e-6)
         volume_scores = []
 
         for inp_feat in input_features:
@@ -642,45 +661,41 @@ class GeometricAttentionGate(FusionComponent):
             distsq = (diff * diff).sum(dim=-1)  # [B, 5, 5]
 
             # Volume proxy (mean of squared distances)
-            # Full Cayley-Menger determinant is expensive, this is a fast approximation
             volume_proxy = distsq.mean(dim=(1, 2))
             volume_scores.append(volume_proxy.unsqueeze(1))
 
         volumes = torch.cat(volume_scores, dim=1)  # [B, N]
-        attention = F.softmax(volumes / self.temperature.abs(), dim=-1)
+        attention = F.softmax(volumes / temp, dim=-1)
 
         return attention
 
-    def _compute_multihead_attention(self, features: Tensor, input_features: List[Tensor]) -> Tensor:
-        """Standard multi-head attention over inputs."""
+    def _compute_multihead_attention(self, features: Tensor, input_features: List[Tensor]) -> Tuple[Tensor, Tensor]:
+        """Standard multi-head attention over inputs; returns (attn_avg [B, N], values [B, N, D])."""
         B = features.shape[0]
+        temp = self.temperature.abs().clamp(min=1e-6)
 
-        Q = self.q_proj(features)
-        Q = Q.view(B, self.num_heads, self.head_dim)
+        Q = self.q_proj(features).reshape(B, self.num_heads, self.head_dim)
 
         K_list, V_list = [], []
         for i, inp_feat in enumerate(input_features):
-            # Add input embedding
             inp_feat_emb = inp_feat + self.input_embeddings[i]
-
-            K = self.k_proj(inp_feat_emb).view(B, self.num_heads, self.head_dim)
-            V = self.v_proj(inp_feat_emb).view(B, self.num_heads, self.head_dim)
-
+            K = self.k_proj(inp_feat_emb).reshape(B, self.num_heads, self.head_dim)
+            V = self.v_proj(inp_feat_emb)
             K_list.append(K.unsqueeze(2))
-            V_list.append(V.unsqueeze(2))
+            V_list.append(V.unsqueeze(1))
 
-        K = torch.cat(K_list, dim=2)  # [B, H, N, D]
-        V = torch.cat(V_list, dim=2)  # [B, H, N, D]
+        K = torch.cat(K_list, dim=2)  # [B, H, N, Dh]
+        V = torch.cat(V_list, dim=1)  # [B, N, D]
 
         # Attention scores
         scores = torch.einsum('bhd,bhnd->bhn', Q, K) / math.sqrt(self.head_dim)
-        attn = F.softmax(scores / self.temperature.abs(), dim=-1)
+        attn = F.softmax(scores / temp, dim=-1)
         attn = self.dropout(attn)
 
         # Average over heads
         attn_avg = attn.mean(dim=1)  # [B, N]
 
-        return attn_avg
+        return attn_avg, V
 
     def fuse(self, *inputs: Tensor) -> Tensor:
         """
@@ -690,27 +705,27 @@ class GeometricAttentionGate(FusionComponent):
             *inputs: Input tensors [B, D] or [B, L, D]
 
         Returns:
-            Fused tensor, same shape as inputs
+            Fused tensor, same leading shape as inputs with last dim out_features
         """
-        # Use mean of inputs as query features
-        input_list = list(inputs)
-        features = torch.stack(input_list, dim=0).mean(dim=0)
+        lead_shape = inputs[0].shape[:-1]
+        D = inputs[0].shape[-1]
+        flat_inputs = [x.reshape(-1, D) for x in inputs]
+        features = torch.stack(flat_inputs, dim=0).mean(dim=0)
 
         attention_types = []
 
-        # 1. Standard multi-head attention
-        mha_attention = self._compute_multihead_attention(features, input_list)
+        # 1. Standard multi-head attention (and projected values)
+        mha_attention, values = self._compute_multihead_attention(features, flat_inputs)
         attention_types.append(mha_attention)
 
         # 2. Angular/geometric attention
         if self.use_angular:
-            geo_attention = self._compute_geometric_attention(features, input_list)
-            geo_attention = F.softmax(geo_attention, dim=-1)
+            geo_attention = self._compute_geometric_attention(features, flat_inputs)
             attention_types.append(geo_attention)
 
         # 3. Cayley-Menger volume attention
         if self.use_cayley:
-            cayley_attention = self._compute_cayley_attention(features, input_list)
+            cayley_attention = self._compute_cayley_attention(features, flat_inputs)
             attention_types.append(cayley_attention)
 
         # Combine attention types with learnable weights
@@ -719,17 +734,20 @@ class GeometricAttentionGate(FusionComponent):
             w * attn for w, attn in zip(attn_weights, attention_types)
         )
 
-        # Normalize
-        combined_attention = combined_attention / combined_attention.sum(dim=-1, keepdim=True)
+        # Normalize (guarded against all-zero dropout rows)
+        denom = combined_attention.sum(dim=-1, keepdim=True)
+        combined_attention = torch.where(
+            denom > 1e-8,
+            combined_attention / denom.clamp(min=1e-8),
+            torch.full_like(combined_attention, 1.0 / len(flat_inputs)),
+        )
 
-        # Apply attention to inputs
-        stacked = torch.stack(input_list, dim=1)  # [B, N, D]
-        fused = (stacked * combined_attention.unsqueeze(-1)).sum(dim=1)  # [B, D]
+        # Apply combined attention to projected values
+        fused = (values * combined_attention.unsqueeze(-1)).sum(dim=1)  # [B*, D]
 
-        # Project to output dimension
+        # Project to output dimension and restore leading shape
         fused = self.out_proj(fused)
-
-        return fused
+        return fused.reshape(*lead_shape, self.out_features)
 
     def __repr__(self) -> str:
         return (
@@ -774,11 +792,16 @@ class CantorScaleFusion(FusionComponent):
     ):
         super().__init__(name, num_inputs, in_features, out_features, **kwargs)
 
+        if in_features % num_heads != 0:
+            raise ValueError(
+                f"in_features ({in_features}) must be divisible by num_heads ({num_heads})"
+            )
+
         self.num_heads = num_heads
         self.head_dim = in_features // num_heads
         self.cantor_depth = cantor_depth
         self.local_window = min(local_window, num_inputs)
-        self.temperature = nn.Parameter(torch.tensor(temperature))
+        self.temperature = nn.Parameter(torch.tensor(temperature, dtype=torch.float32))
         self.cantor_weight = cantor_weight
 
         # QKV projections
@@ -880,7 +903,7 @@ class CantorScaleFusion(FusionComponent):
         q_exp = q.unsqueeze(3)  # [B, H, N, 1, D]
         scores = (q_exp * k_gathered).sum(dim=-1) / math.sqrt(D)  # [B, H, N, W]
 
-        attn_weights = F.softmax(scores / self.temperature.abs(), dim=-1)
+        attn_weights = F.softmax(scores / self.temperature.abs().clamp(min=1e-6), dim=-1)
         attn_weights = self.dropout(attn_weights)
 
         # Weighted sum of values
@@ -1019,7 +1042,7 @@ class HierarchicalTreeGating(FusionComponent):
         )
 
         # Learnable combination weight
-        self.combine_weight = nn.Parameter(torch.tensor(combine_weight))
+        self.combine_weight = nn.Parameter(torch.tensor(combine_weight, dtype=torch.float32))
 
         # Output projection if dimensions differ
         if self.out_features != in_features:
@@ -1043,8 +1066,8 @@ class HierarchicalTreeGating(FusionComponent):
         B = features.shape[0]
         device = features.device
 
-        # Traverse tree to get leaf probabilities
-        path_probs = [torch.ones(B, 1, device=device)]
+        # Traverse tree to get leaf probabilities (matching features.dtype for fp16/bf16)
+        path_probs = [torch.ones(B, 1, device=device, dtype=features.dtype)]
 
         for level in range(self.depth):
             next_probs = []
@@ -1076,7 +1099,7 @@ class HierarchicalTreeGating(FusionComponent):
         # Combine tree and direct gates
         alpha = torch.sigmoid(self.combine_weight)
         gates = alpha * tree_gates + (1 - alpha) * direct_gates
-        gates = gates / gates.sum(dim=-1, keepdim=True)
+        gates = gates / gates.sum(dim=-1, keepdim=True).clamp(min=1e-8)
 
         # Apply gates to inputs
         stacked = torch.stack(input_list, dim=1)  # [B, N, D]
@@ -1123,7 +1146,7 @@ class BindingMask(TorchComponent):
         binding_config: Optional[Dict[int, List[int]]] = None,
         **kwargs,
     ):
-        super().__init__(name)
+        super().__init__(name, **kwargs)
 
         self.num_inputs = num_inputs
         self.binding_config = binding_config
@@ -1167,8 +1190,8 @@ class BindingMask(TorchComponent):
         Returns:
             Masked scores with -inf for blocked pairs
         """
-        # Mask is [N, N], broadcasts to [..., N, N]
-        return attention_scores + self.mask.to(attention_scores.device)
+        # Mask is [N, N], broadcasts to [..., N, N] (preserve score dtype)
+        return attention_scores + self.mask.to(device=attention_scores.device, dtype=attention_scores.dtype)
 
     def get_binding_groups(self) -> Dict[int, List[int]]:
         """Get groups of inputs that can attend to each other (connected components)."""
@@ -1188,10 +1211,13 @@ class BindingMask(TorchComponent):
             if px != py:
                 parent[px] = py
 
-        # Union bound pairs
+        # Union bound pairs (bounds-checked)
         for i, allowed in self.binding_config.items():
+            if not (0 <= i < self.num_inputs):
+                continue
             for j in allowed:
-                union(i, j)
+                if 0 <= j < self.num_inputs:
+                    union(i, j)
 
         # Build groups
         groups = {}
@@ -1233,13 +1259,13 @@ class InputVisibilityGate(TorchComponent):
         learnable: bool = True,
         **kwargs,
     ):
-        super().__init__(name)
+        super().__init__(name, **kwargs)
 
         self.num_inputs = num_inputs
         self.in_features = in_features
 
         # Per-input alpha (visibility strength)
-        alpha_tensor = torch.full((num_inputs,), alpha_init)
+        alpha_tensor = torch.full((num_inputs,), alpha_init, dtype=torch.float32)
         if learnable:
             self.alpha = nn.Parameter(alpha_tensor)
         else:
@@ -1319,7 +1345,7 @@ class BindingStrengthController(TorchComponent):
 
         # Per-pair beta (boost strength)
         num_pairs = len(binding_pairs)
-        beta_tensor = torch.full((num_pairs,), beta_init)
+        beta_tensor = torch.full((num_pairs,), beta_init, dtype=torch.float32)
 
         if learnable:
             self.beta = nn.Parameter(beta_tensor)
@@ -1332,22 +1358,25 @@ class BindingStrengthController(TorchComponent):
             torch.tensor(binding_pairs, dtype=torch.long)
         )
 
-    def forward(self, attention_scores: Tensor) -> Tensor:
+    def forward(self, attention_scores: Tensor, has_source_dim: Optional[bool] = None) -> Tensor:
         """
         Apply binding strength boost to attention scores.
 
         Args:
             attention_scores: [..., num_inputs, num_inputs] attention matrix
-                (or [..., num_inputs] target-only scores)
+                (or [B, num_inputs] target-only scores)
+            has_source_dim: Explicit override for whether dim -2 is source input dim.
+                Defaults to True for >=3D tensors with shape[-2] == num_inputs.
 
         Returns:
             Boosted attention scores
         """
         scores = attention_scores.clone()
-        has_source_dim = scores.dim() >= 2 and scores.shape[-2] == self.num_inputs
+        if has_source_dim is None:
+            has_source_dim = scores.dim() >= 3 and scores.shape[-2] == self.num_inputs
 
         for pair_idx, (src, tgt) in enumerate(self.binding_pairs):
-            beta_val = torch.sigmoid(self.beta[pair_idx])
+            beta_val = torch.sigmoid(self.beta[pair_idx]).to(dtype=scores.dtype)
             if has_source_dim:
                 scores[..., src, tgt] = scores[..., src, tgt] + beta_val
             else:
@@ -1398,6 +1427,11 @@ class AdaptiveBindingFusion(FusionComponent):
     ):
         super().__init__(name, num_inputs, in_features, out_features, **kwargs)
 
+        if in_features % num_heads != 0:
+            raise ValueError(
+                f"in_features ({in_features}) must be divisible by num_heads ({num_heads})"
+            )
+
         self.num_heads = num_heads
         self.head_dim = in_features // num_heads
         self.use_cantor = use_cantor
@@ -1432,15 +1466,15 @@ class AdaptiveBindingFusion(FusionComponent):
 
         # Cantor routing (optional)
         if use_cantor:
-            self.register_buffer(
-                'cantor_coords',
-                self._compute_cantor_coords(num_inputs, cantor_depth)
-            )
+            coords = self._compute_cantor_coords(num_inputs, cantor_depth)
+            self.register_buffer('cantor_coords', coords)
+            # Pairwise Cantor proximity bias in [0, 1]
+            self.register_buffer('cantor_bias', 1.0 - (coords.unsqueeze(1) - coords.unsqueeze(0)).abs())
 
         # Output projection
         self.out_proj = nn.Linear(in_features, self.out_features)
         self.dropout = nn.Dropout(dropout)
-        self.temperature = nn.Parameter(torch.tensor(0.07))
+        self.temperature = nn.Parameter(torch.tensor(0.07, dtype=torch.float32))
 
     def _compute_cantor_coords(self, num_inputs: int, depth: int) -> Tensor:
         """Compute Cantor set coordinates for inputs."""
@@ -1475,7 +1509,6 @@ class AdaptiveBindingFusion(FusionComponent):
             Fused tensor [B, out_features]
         """
         B = inputs[0].shape[0]
-        device = inputs[0].device
 
         # Apply visibility gating
         gated_inputs = self.visibility(*inputs)
@@ -1501,7 +1534,11 @@ class AdaptiveBindingFusion(FusionComponent):
 
         # Attention scores: [B, H, N, N]
         scores = torch.matmul(Q, K.transpose(-2, -1)) / math.sqrt(self.head_dim)
-        scores = scores / self.temperature.abs()
+        scores = scores / self.temperature.abs().clamp(min=1e-6)
+
+        # Add Cantor proximity bias when enabled
+        if self.use_cantor:
+            scores = scores + self.cantor_bias.to(device=scores.device, dtype=scores.dtype)
 
         # Apply binding mask (hard isolation)
         # Mask is [N, N], expand to [1, 1, N, N]

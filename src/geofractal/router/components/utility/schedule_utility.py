@@ -165,7 +165,10 @@ class TauSchedule(ScheduleUtility):
         self.tau = tau
 
     def __call__(self, num_steps: int, batch_size: int = 1, device=None) -> Tensor:
-        t = torch.linspace(0, 1, num_steps, device=device)
+        if num_steps <= 2:
+            t = torch.linspace(1.0 / (num_steps + 1), num_steps / (num_steps + 1), num_steps, device=device)
+        else:
+            t = torch.linspace(0, 1, num_steps, device=device)
         tau_scale = 1 - torch.exp(-self.tau * t)
         sigma = torch.sin(math.pi * t)
         return (tau_scale * sigma).clamp(0, 1)
@@ -190,7 +193,10 @@ class WaveSchedule(ScheduleUtility):
         self.freq = freq
 
     def __call__(self, num_steps: int, batch_size: int = 1, device=None) -> Tensor:
-        t = torch.linspace(0, 1, num_steps, device=device)
+        if num_steps <= 2:
+            t = torch.linspace(1.0 / (num_steps + 1), num_steps / (num_steps + 1), num_steps, device=device)
+        else:
+            t = torch.linspace(0, 1, num_steps, device=device)
         return torch.sin(self.freq * math.pi * t).clamp(0, 1)
 
 
@@ -268,7 +274,7 @@ class StepSchedule(ScheduleUtility):
 
     def __init__(self, alphas: Optional[List[float]] = None, step_at: float = 0.5, **kwargs):
         super().__init__(**kwargs)
-        self._alphas = alphas  # Custom sequence
+        self._alphas = list(alphas) if alphas is not None else None  # Copy custom sequence
         self.step_at = step_at  # For binary default
 
     def __call__(self, num_steps: int, batch_size: int = 1, device=None) -> Tensor:

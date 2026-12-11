@@ -57,7 +57,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 from typing import Tuple, Optional, Dict, Set, Union
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 import math
 
 from geofractal.router.components.torch_component import TorchComponent
@@ -79,6 +79,12 @@ class CantorEuclideanConfig:
     dropout: float = 0.1
     use_wormhole_skip: bool = True
     wormhole_strength: float = 0.3
+
+    def __post_init__(self):
+        if self.feature_dim % self.num_heads != 0:
+            raise ValueError(
+                f"feature_dim ({self.feature_dim}) must be divisible by num_heads ({self.num_heads})"
+            )
 
     @property
     def head_dim(self) -> int:
@@ -208,8 +214,8 @@ class WormholeGate(TorchComponent):
     ):
         super().__init__(name, **kwargs)
         # Learnable sharpness and threshold
-        self.sharpness = nn.Parameter(torch.tensor(sharpness))
-        self.threshold = nn.Parameter(torch.tensor(threshold))
+        self.sharpness = nn.Parameter(torch.tensor(sharpness, dtype=torch.float32))
+        self.threshold = nn.Parameter(torch.tensor(threshold, dtype=torch.float32))
 
     def forward(self, alignment: Tensor) -> Tensor:
         """
@@ -312,14 +318,17 @@ class CantorEuclideanAttention(TorchComponent):
         # ═══════════════════════════════════════════════════════════
 
         # Learnable balance between gated content and direct wormhole
+        # Stored in logit space so sigmoid(wormhole_strength) == config.wormhole_strength at init
         if config.use_wormhole_skip:
+            p = min(max(float(config.wormhole_strength), 1e-6), 1.0 - 1e-6)
+            init_logit = math.log(p / (1.0 - p))
             self.wormhole_strength = nn.Parameter(
-                torch.tensor(config.wormhole_strength)
+                torch.tensor(init_logit, dtype=torch.float32)
             )
         else:
             self.register_buffer(
                 'wormhole_strength',
-                torch.tensor(0.0)
+                torch.tensor(0.0, dtype=torch.float32)
             )
 
         # Dropout
@@ -387,21 +396,28 @@ class CantorEuclideanAttention(TorchComponent):
         # Expand gates for heads: (B, S, S) → (B, 1, S, S)
         gates_expanded = wormhole_gates.unsqueeze(1)
 
-        # Additive log-gating (soft topology prior)
-        # Allows some attention through low gates if content is very aligned
-        gate_bias = torch.log(gates_expanded.clamp(min=1e-8))
+        # Additive log-gating (soft topology prior), fp16-safe via logsigmoid
+        gate_bias = F.logsigmoid(
+            self.wormhole_gate.sharpness * (alignment - self.wormhole_gate.threshold)
+        ).unsqueeze(1).to(content_scores.dtype)
         gated_scores = content_scores + gate_bias
 
-        # Apply mask if provided
+        # Apply mask if provided (guarding all-masked query rows against softmax NaN)
+        all_masked = None
         if mask is not None:
             if mask.dim() == 2:  # (B, S) → (B, 1, 1, S)
                 mask = mask.unsqueeze(1).unsqueeze(2)
             elif mask.dim() == 3:  # (B, S, S) → (B, 1, S, S)
                 mask = mask.unsqueeze(1)
-            gated_scores = gated_scores.masked_fill(~mask.bool(), float('-inf'))
+            mask_bool = mask.bool()
+            all_masked = ~mask_bool.any(dim=-1, keepdim=True)
+            safe_mask = mask_bool | all_masked
+            gated_scores = gated_scores.masked_fill(~safe_mask, float('-inf'))
 
         # Softmax over keys
         attention_weights = F.softmax(gated_scores, dim=-1)  # (B, H, S, S)
+        if all_masked is not None:
+            attention_weights = attention_weights.masked_fill(all_masked, 0.0)
         attention_weights = self.dropout(attention_weights)
 
         # ═══════════════════════════════════════════════════════════
@@ -419,7 +435,8 @@ class CantorEuclideanAttention(TorchComponent):
             masked_gates = gates_expanded
             if mask is not None:
                 masked_gates = masked_gates.masked_fill(~mask.bool(), 0.0)
-            wormhole_weights = masked_gates / (masked_gates.sum(dim=-1, keepdim=True) + 1e-8)
+            eps = max(1e-8, float(torch.finfo(masked_gates.dtype).eps))
+            wormhole_weights = masked_gates / (masked_gates.sum(dim=-1, keepdim=True) + eps)
             wormhole_out = torch.matmul(wormhole_weights, v)  # (B, H, S, head_dim)
 
             # Blend
@@ -432,6 +449,11 @@ class CantorEuclideanAttention(TorchComponent):
         output = self.out_proj(attn_out)
 
         if return_info:
+            effective_ws = (
+                torch.sigmoid(self.wormhole_strength).item()
+                if self.config.use_wormhole_skip
+                else 0.0
+            )
             info = {
                 'branch_probs': branch_probs,
                 'alignment': alignment,
@@ -439,7 +461,7 @@ class CantorEuclideanAttention(TorchComponent):
                 'attention_weights': attention_weights,
                 'gate_threshold': self.wormhole_gate.effective_threshold,
                 'gate_sharpness': self.wormhole_gate.effective_sharpness,
-                'wormhole_strength': torch.sigmoid(self.wormhole_strength).item(),
+                'wormhole_strength': effective_ws,
             }
             return output, info
 
@@ -487,14 +509,15 @@ def create_cantor_euclidean_attention(
     **kwargs
 ) -> CantorEuclideanAttention:
     """Factory function for router attachment."""
+    config_fields = {f.name for f in fields(CantorEuclideanConfig)}
     config = CantorEuclideanConfig(
         feature_dim=feature_dim,
         num_heads=num_heads,
         levels=levels,
         dropout=dropout,
-        **{k: v for k, v in kwargs.items() if hasattr(CantorEuclideanConfig, k)}
+        **{k: v for k, v in kwargs.items() if k in config_fields}
     )
-    component_kwargs = {k: v for k, v in kwargs.items() if not hasattr(CantorEuclideanConfig, k)}
+    component_kwargs = {k: v for k, v in kwargs.items() if k not in config_fields}
     return CantorEuclideanAttention(name, config, **component_kwargs)
 
 

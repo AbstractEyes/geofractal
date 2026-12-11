@@ -77,11 +77,18 @@ def normalize_mask(
 
     target_ndim = len(target_shape)
 
+    # Reduce extra leading dimensions if mask has more dims than target
+    while mask.dim() > target_ndim:
+        mask = mask.mean(dim=1)
+
     # Handle 4D target (stepped: [B, S, T, D])
     if target_ndim == 4:
         B, S, T, D = target_shape
 
-        if mask.dim() == 2:
+        if mask.dim() == 1:
+            mask = mask.view(-1, 1, 1, 1)
+
+        elif mask.dim() == 2:
             # [B, T] -> [B, 1, T, 1] -> [B, S, T, D]
             if mask.shape[1] == T:
                 mask = mask.unsqueeze(1).unsqueeze(-1)
@@ -93,11 +100,13 @@ def normalize_mask(
 
         elif mask.dim() == 3:
             # [B, T, 1] or [B, T, D] -> [B, 1, T, ...] -> [B, S, T, D]
-            if mask.shape[1] == T:
+            if mask.shape[1] == T and (mask.shape[2] == 1 or mask.shape[2] == D):
                 mask = mask.unsqueeze(1)
             # [B, S, T] -> [B, S, T, 1] -> [B, S, T, D]
             elif mask.shape[1] == S and mask.shape[2] == T:
                 mask = mask.unsqueeze(-1)
+            elif mask.shape[1] == T:
+                mask = mask.unsqueeze(1)
             else:
                 mask = mask.unsqueeze(1)
 
@@ -109,7 +118,9 @@ def normalize_mask(
     elif target_ndim == 3:
         B, T, D = target_shape
 
-        if mask.dim() == 2:
+        if mask.dim() == 1:
+            mask = mask.view(-1, 1, 1)
+        elif mask.dim() == 2:
             # [B, T] -> [B, T, 1]
             mask = mask.unsqueeze(-1)
         # [B, T, 1] or [B, T, D]: use as-is
@@ -202,6 +213,11 @@ class BlendMode(ABC):
         Returns:
             Blended tensor
         """
+        if not isinstance(alpha, Tensor):
+            alpha = torch.tensor(alpha, device=a.device, dtype=a.dtype)
+        else:
+            alpha = alpha.to(device=a.device, dtype=a.dtype)
+
         result = self._blend_impl(a, b, alpha, delta, context)
 
         if mask is not None:
@@ -218,7 +234,7 @@ class LerpBlend(BlendMode):
     """Linear interpolation: a + alpha * (b - a)"""
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
         d = delta if delta is not None else (b - a)
         return a + alpha * d
@@ -234,7 +250,7 @@ class SlerpBlend(BlendMode):
         self.eps = eps
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         # Normalize for angle computation
@@ -266,7 +282,7 @@ class SlipBlend(BlendMode):
     """
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         d = delta if delta is not None else (b - a)
@@ -288,7 +304,7 @@ class ZeusBlend(BlendMode):
         self.sharpness = sharpness
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         sharpness = (context or {}).get('zeus_sharpness', self.sharpness)
@@ -303,7 +319,7 @@ class HeliosBlend(BlendMode):
     """
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         weight = torch.sin(math.pi * alpha)
@@ -321,7 +337,7 @@ class SurgeBlend(BlendMode):
         self.intensity = intensity
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         intensity = (context or {}).get('surge_intensity', self.intensity)
@@ -340,7 +356,7 @@ class RippleBlend(BlendMode):
         self.freq = freq
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         freq = (context or {}).get('ripple_freq', self.freq)
@@ -359,7 +375,7 @@ class GilgameshBlend(BlendMode):
         self.axes = axes or [0.25, 0.33, 0.5, 0.66, 0.75]
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         axes = (context or {}).get('gilgamesh_axes', self.axes)
@@ -383,7 +399,7 @@ class ShivaBlend(BlendMode):
         self.decay_rate = decay_rate
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         rate = (context or {}).get('shiva_decay', self.decay_rate)
@@ -403,7 +419,7 @@ class IfritBlend(BlendMode):
         self.amp = amp
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         freq = (context or {}).get('ifrit_freq', self.freq)
@@ -439,32 +455,28 @@ class MinPBlend(BlendMode):
         self.per_position = per_position
 
     def _blend_impl(self, a, b, alpha, delta=None, context=None):
-        if alpha.dim() < a.dim():
+        while alpha.dim() < a.dim():
             alpha = alpha.unsqueeze(-1)
 
         d = delta if delta is not None else (b - a)
 
         # Compute delta magnitude
-        delta_mag = d.abs()  # [B, T, D] or [B, S, T, D]
+        delta_mag = d.abs()  # [B, D], [B, T, D], or [B, S, T, D]
 
         min_p = (context or {}).get('min_p', self.min_p)
 
-        if self.per_position:
+        if self.per_position or delta_mag.dim() <= 2:
             # Threshold per position: max over D dimension
             max_mag = delta_mag.max(dim=-1, keepdim=True).values
         else:
             # Global threshold: max over all dimensions except batch
-            if delta_mag.dim() == 3:  # [B, T, D]
-                max_mag = delta_mag.view(delta_mag.shape[0], -1).max(dim=-1).values
-                max_mag = max_mag.view(-1, 1, 1)
-            else:  # [B, S, T, D]
-                max_mag = delta_mag.view(delta_mag.shape[0], -1).max(dim=-1).values
-                max_mag = max_mag.view(-1, 1, 1, 1)
+            max_mag = delta_mag.reshape(delta_mag.shape[0], -1).max(dim=-1).values
+            max_mag = max_mag.reshape(delta_mag.shape[0], *([1] * (delta_mag.dim() - 1)))
 
         threshold = min_p * max_mag
 
         # Gate: 1 where significant, 0 where below threshold
-        gate = (delta_mag >= threshold).float()
+        gate = (delta_mag >= threshold).to(dtype=d.dtype)
 
         return a + gate * alpha * d
 
@@ -739,8 +751,14 @@ class Aggregation(nn.Module):
             step_mask = mask_normalized.mean(dim=(-1, -2))  # [B, S]
             scores = scores * step_mask
 
-        # Normalize weights
-        weights = scores / scores.sum(dim=1, keepdim=True).clamp_min(1e-8)
+        # Normalize weights (fallback to uniform if unmasked scores sum to zero)
+        score_sum = scores.sum(dim=1, keepdim=True)
+        weights = scores / score_sum.clamp_min(1e-8)
+        if mask is None:
+            zero_sum = score_sum <= 1e-8
+            if zero_sum.any():
+                uniform = torch.full_like(weights, 1.0 / max(S, 1))
+                weights = torch.where(zero_sum, uniform, weights)
 
         # Aggregate
         result = self._aggregate_impl(stepped, weights)
@@ -861,12 +879,13 @@ class TopKAggregation(Aggregation):
         elif self.score_mode == 'alpha':
             # Score by alpha value (prefer later steps)
             if alphas is not None:
+                alphas = alphas.to(device=stepped.device, dtype=stepped.dtype)
                 if alphas.dim() == 1:
                     scores = alphas.unsqueeze(0).expand(B, -1)
                 else:
                     scores = alphas
             else:
-                scores = torch.linspace(0, 1, S, device=stepped.device).unsqueeze(0).expand(B, -1)
+                scores = torch.linspace(0, 1, S, device=stepped.device, dtype=stepped.dtype).unsqueeze(0).expand(B, -1)
         else:
             scores = torch.ones(B, S, device=stepped.device, dtype=stepped.dtype)
 
@@ -921,12 +940,13 @@ class BottomKAggregation(Aggregation):
             scores = stepped.var(dim=-1).mean(dim=-1)
         elif self.score_mode == 'alpha':
             if alphas is not None:
+                alphas = alphas.to(device=stepped.device, dtype=stepped.dtype)
                 if alphas.dim() == 1:
                     scores = alphas.unsqueeze(0).expand(B, -1)
                 else:
                     scores = alphas
             else:
-                scores = torch.linspace(0, 1, S, device=stepped.device).unsqueeze(0).expand(B, -1)
+                scores = torch.linspace(0, 1, S, device=stepped.device, dtype=stepped.dtype).unsqueeze(0).expand(B, -1)
         else:
             scores = torch.ones(B, S, device=stepped.device, dtype=stepped.dtype)
 
@@ -994,13 +1014,18 @@ class SoftmaxAggregation(Aggregation):
 
         scores = self._compute_scores(stepped, alphas)
 
+        all_masked = None
         if mask is not None:
             mask_normalized = normalize_mask(mask, stepped.shape, device, dtype)
             step_mask = mask_normalized.mean(dim=(-1, -2))
-            # Masked positions get -inf score
-            scores = scores.masked_fill(step_mask < 0.5, float('-inf'))
+            masked = step_mask < 0.5
+            all_masked = masked.all(dim=1, keepdim=True)
+            # Masked positions get -inf score (unless entire row is masked)
+            scores = scores.masked_fill(masked & ~all_masked, float('-inf'))
 
         weights = F.softmax(scores, dim=1)
+        if all_masked is not None and all_masked.any():
+            weights = weights.masked_fill(all_masked, 0.0)
         weights = weights.unsqueeze(-1).unsqueeze(-1)
 
         result = (stepped * weights).sum(dim=1)
@@ -1041,12 +1066,17 @@ class SoftminAggregation(Aggregation):
 
         scores = self._compute_scores(stepped, alphas)
 
+        all_masked = None
         if mask is not None:
             mask_normalized = normalize_mask(mask, stepped.shape, device, dtype)
             step_mask = mask_normalized.mean(dim=(-1, -2))
-            scores = scores.masked_fill(step_mask < 0.5, float('-inf'))
+            masked = step_mask < 0.5
+            all_masked = masked.all(dim=1, keepdim=True)
+            scores = scores.masked_fill(masked & ~all_masked, float('-inf'))
 
         weights = F.softmax(scores, dim=1)
+        if all_masked is not None and all_masked.any():
+            weights = weights.masked_fill(all_masked, 0.0)
         weights = weights.unsqueeze(-1).unsqueeze(-1)
 
         result = (stepped * weights).sum(dim=1)
@@ -1093,19 +1123,20 @@ class MinPAggregation(Aggregation):
         elif self.score_mode == 'variance':
             scores = stepped.var(dim=-1).mean(dim=-1)
         elif self.score_mode == 'similarity':
-            # Similarity to last step
+            # Similarity to last step, mapped to [0, 1] for non-negative thresholding
             last = stepped[:, -1:]
             stepped_flat = stepped.view(B, S, -1)
             last_flat = last.view(B, 1, -1)
-            scores = F.cosine_similarity(stepped_flat, last_flat, dim=-1)
+            scores = (F.cosine_similarity(stepped_flat, last_flat, dim=-1) + 1.0) * 0.5
         elif self.score_mode == 'alpha':
             if alphas is not None:
+                alphas = alphas.to(device=stepped.device, dtype=stepped.dtype)
                 if alphas.dim() == 1:
                     scores = alphas.unsqueeze(0).expand(B, -1)
                 else:
                     scores = alphas
             else:
-                scores = torch.linspace(0, 1, S, device=stepped.device).unsqueeze(0).expand(B, -1)
+                scores = torch.linspace(0, 1, S, device=stepped.device, dtype=stepped.dtype).unsqueeze(0).expand(B, -1)
         else:
             scores = torch.ones(B, S, device=stepped.device, dtype=stepped.dtype)
 
@@ -1128,7 +1159,7 @@ class MinPAggregation(Aggregation):
         threshold = self.min_p * max_scores
 
         # Create validity mask: keep steps above threshold
-        valid = (scores >= threshold).float()  # [B, S]
+        valid = (scores >= threshold).to(dtype=dtype)  # [B, S]
 
         # Apply validity mask to scores
         masked_scores = scores * valid
@@ -1174,6 +1205,7 @@ class WeightedMeanAggregation(Aggregation):
         if alphas is None:
             return torch.ones(B, S, device=stepped.device, dtype=stepped.dtype)
 
+        alphas = alphas.to(device=stepped.device, dtype=stepped.dtype)
         if alphas.dim() == 1:
             return alphas.unsqueeze(0).expand(B, -1)
         return alphas
@@ -1219,6 +1251,8 @@ class TriangularAggregation(Aggregation):
 
     def _compute_scores(self, stepped, alphas=None):
         B, S, T, D = stepped.shape
+        if S <= 2:
+            return torch.ones(B, S, device=stepped.device, dtype=stepped.dtype)
         positions = torch.linspace(0, 1, S, device=stepped.device, dtype=stepped.dtype)
         weights = torch.minimum(positions, 1 - positions) * 2
         return weights.unsqueeze(0).expand(B, -1)
@@ -1367,10 +1401,10 @@ class SlerpAggregation(Aggregation):
             mask_normalized = normalize_mask(mask, stepped.shape, device, dtype)
             stepped = stepped * mask_normalized
 
-        # Sequential slerp through all steps
+        # Sequential running spherical average through all steps (t = 1/(i+1))
         result = stepped[:, 0]
         for i in range(1, S):
-            t = i / (S - 1) if S > 1 else 1.0
+            t = 1.0 / (i + 1)
             result = self._slerp(result, stepped[:, i], t)
 
         if mask is not None and original is not None:
@@ -1397,13 +1431,15 @@ class AttentionAggregation(Aggregation):
         # Pool each step to [B, S, D]
         stepped_pooled = stepped.mean(dim=2)
 
-        # Build attention mask if provided
+        # Build attention mask if provided (guard all-masked rows against softmax NaN)
         attn_mask = None
+        all_masked = None
         if mask is not None:
             mask_normalized = normalize_mask(mask, stepped.shape, device, dtype)
             step_mask = mask_normalized.mean(dim=(-1, -2))  # [B, S]
-            # Convert to attention mask (True = masked out)
-            attn_mask = step_mask < 0.5
+            raw_mask = step_mask < 0.5
+            all_masked = raw_mask.all(dim=1, keepdim=True)  # [B, 1]
+            attn_mask = raw_mask & ~all_masked
 
         # Attend
         query = self.query.expand(B, -1, -1).to(device=device, dtype=dtype)
@@ -1413,7 +1449,10 @@ class AttentionAggregation(Aggregation):
         )
 
         # Use attention weights to aggregate full stepped tensor
-        weights = weights.squeeze(1).unsqueeze(-1).unsqueeze(-1)
+        weights = weights.squeeze(1)  # [B, S]
+        if all_masked is not None and all_masked.any():
+            weights = weights.masked_fill(all_masked, 0.0)
+        weights = weights.unsqueeze(-1).unsqueeze(-1)
         result = (stepped * weights).sum(dim=1)
 
         if mask is not None and original is not None:
@@ -1479,28 +1518,29 @@ def get_aggregation(
     Returns:
         Aggregation instance
     """
-    agg_cls = AGGREGATIONS.get(name.lower(), MeanAggregation)
+    key = name.lower()
+    agg_cls = AGGREGATIONS.get(key, MeanAggregation)
 
     # Handle parameterized aggregations
-    if name == 'top_k':
+    if key == 'top_k':
         return agg_cls(k=kwargs.get('k', 3), score_mode=kwargs.get('score_mode', 'magnitude'))
-    elif name == 'bottom_k':
+    elif key == 'bottom_k':
         return agg_cls(k=kwargs.get('k', 3), score_mode=kwargs.get('score_mode', 'magnitude'))
-    elif name == 'softmax':
+    elif key == 'softmax':
         return agg_cls(temperature=kwargs.get('temperature', 1.0), score_mode=kwargs.get('score_mode', 'magnitude'))
-    elif name == 'softmin':
+    elif key == 'softmin':
         return agg_cls(temperature=kwargs.get('temperature', 1.0), score_mode=kwargs.get('score_mode', 'magnitude'))
-    elif name == 'min_p':
+    elif key == 'min_p':
         return agg_cls(
             min_p=kwargs.get('min_p', 0.1),
             score_mode=kwargs.get('score_mode', 'magnitude'),
             normalize=kwargs.get('normalize', True),
         )
-    elif name == 'similarity':
+    elif key == 'similarity':
         return agg_cls(reference=kwargs.get('reference', 'last'))
-    elif name == 'attention':
+    elif key == 'attention':
         return agg_cls(features=kwargs.get('features', 256), num_heads=kwargs.get('num_heads', 4))
-    elif name == 'learnable':
+    elif key == 'learnable':
         return agg_cls(num_steps=kwargs.get('num_steps', 8))
     else:
         return agg_cls()
@@ -1616,8 +1656,11 @@ class FieldWalkerFusion(TorchComponent):
         if a.dim() == 2:
             a = a.unsqueeze(1)
             b = b.unsqueeze(1)
-            if mask is not None and mask.dim() == 1:
-                mask = mask.unsqueeze(1)
+            if mask is not None:
+                if mask.dim() == 1:
+                    mask = mask.unsqueeze(1)
+                elif mask.dim() == 2 and mask.shape[1] == a.shape[2]:
+                    mask = mask.unsqueeze(1)
             squeeze_output = True
 
         B, T, D = a.shape

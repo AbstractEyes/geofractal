@@ -390,7 +390,10 @@ class CantorZipperLens(TorchComponent):
             self.alpha = nn.Parameter(alpha)
             self.phase = nn.Parameter(torch.zeros(2))
             self.drift = nn.Parameter(torch.full((2,), init_drift))
-            self.wave_mix = nn.Parameter(torch.tensor([0.5, 0.5]))
+            if gate_mode in ('interference', 'zipper'):
+                self.register_buffer('wave_mix', torch.tensor([0.5, 0.5]))
+            else:
+                self.wave_mix = nn.Parameter(torch.tensor([0.5, 0.5]))
         else:
             self.register_buffer('alpha', alpha)
             self.register_buffer('phase', torch.zeros(2))
@@ -425,11 +428,11 @@ class CantorZipperLens(TorchComponent):
             combined = (gate_left - gate_right).abs()
         elif self.gate_mode == 'soft_xor':
             combined = 2.0 * (w[0] * gate_left + w[1] * gate_right) - 2.0 * gate_left * gate_right
-            combined = combined.abs()
+            combined = combined.abs().clamp(0.0, 1.0)
         else:
-            combined = w[0] * gate_left + w[1] * gate_right
+            combined = (w[0] * gate_left + w[1] * gate_right).clamp(0.0, 1.0)
 
-        final_gate = combined.prod(dim=-2)
+        final_gate = combined.prod(dim=-2).clamp(0.0, 1.0)
 
         if self.invert:
             final_gate = 1.0 - final_gate

@@ -78,6 +78,9 @@ class RoPE(BaseEmbedding):
         uuid: Optional[str] = None,
         **kwargs,
     ):
+        if head_dim % 2 != 0:
+            raise ValueError(f"head_dim must be even, got {head_dim}")
+
         super().__init__(name, head_dim, uuid, **kwargs)
 
         self.head_dim = head_dim
@@ -92,6 +95,11 @@ class RoPE(BaseEmbedding):
         # Pre-compute cache
         self._build_cache(max_seq_len)
 
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
+        cache_len = self._cos.shape[0] if hasattr(self, '_cos') and self._cos is not None else self.max_seq_len
+        self._build_cache(cache_len)
+
     def _compute_inv_freq(
         self,
         head_dim: int,
@@ -99,6 +107,8 @@ class RoPE(BaseEmbedding):
         theta_scale: float,
     ) -> Tensor:
         """Compute inverse frequencies. Override in subclasses for scaling."""
+        if head_dim == 0:
+            return torch.empty(0, dtype=torch.float32)
         inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
         return inv_freq * theta_scale
 
@@ -229,9 +239,11 @@ class ScaledRoPE(RoPE):
     ) -> Tensor:
         """Compute inverse frequencies with optional NTK scaling."""
         if self.scaling_type == 'ntk' and self.scale_factor != 1.0:
-            # NTK-aware: scale the base theta
-            # theta' = theta * scale^(dim/(dim-2))
-            theta = theta * (self.scale_factor ** (head_dim / (head_dim - 2)))
+            # NTK-aware: scale the base theta; guard head_dim == 2 against ZeroDivisionError
+            if head_dim > 2:
+                theta = theta * (self.scale_factor ** (head_dim / (head_dim - 2)))
+            else:
+                theta = theta * self.scale_factor
 
         inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
         return inv_freq
@@ -324,9 +336,6 @@ class YaRNRoPE(RoPE):
             return inv_freq
 
         # Compute interpolation ratios per dimension
-        # Low freq (long wavelength) -> no interpolation
-        # High freq (short wavelength) -> full interpolation
-
         dim_indices = torch.arange(0, head_dim // 2).float()
 
         # Wavelengths for each dimension
@@ -335,16 +344,18 @@ class YaRNRoPE(RoPE):
         # Ratio of original length to wavelength
         ratios = self.original_max_len / wavelengths
 
-        # Smooth ramp between beta_slow and beta_fast
-        ramp = (ratios - self.beta_slow) / (self.beta_fast - self.beta_slow)
-        ramp = torch.clamp(ramp, 0.0, 1.0)
+        # Smooth ramp between beta_slow and beta_fast (guard beta_fast == beta_slow)
+        beta_span = self.beta_fast - self.beta_slow
+        if abs(beta_span) < 1e-8:
+            ramp = (ratios >= self.beta_slow).float()
+        else:
+            ramp = (ratios - self.beta_slow) / beta_span
+            ramp = torch.clamp(ramp, 0.0, 1.0)
 
         # Interpolation factor: 0 = no scaling, 1 = full linear scaling
-        # YaRN uses sqrt for the blend
         interp_factor = 1.0 - torch.sqrt(ramp)
 
         # Apply per-dimension scaling
-        # Scale factor for each frequency: blend between 1.0 and 1/scale_factor
         freq_scale = 1.0 / (1.0 + (self.scale_factor - 1.0) * interp_factor)
 
         return inv_freq * freq_scale
@@ -411,21 +422,26 @@ class PartialRoPE(RoPE):
         **kwargs,
     ):
         self.full_head_dim = head_dim
-        rotary_dim = rotary_dim or head_dim
+        if rotary_dim is None:
+            rotary_dim = head_dim
 
-        if rotary_dim > head_dim:
-            raise ValueError(f"rotary_dim ({rotary_dim}) must be <= head_dim ({head_dim})")
+        if rotary_dim < 0 or rotary_dim > head_dim:
+            raise ValueError(f"rotary_dim ({rotary_dim}) must be in [0, head_dim ({head_dim})]")
         if rotary_dim % 2 != 0:
             raise ValueError(f"rotary_dim must be even, got {rotary_dim}")
 
         self.rotary_dim = rotary_dim
         self.non_rotary_dim = head_dim - rotary_dim
 
-        # Initialize with rotary_dim, not full head_dim
+        # Initialize rotary buffers with rotary_dim, then restore full head_dim metadata
         super().__init__(name, rotary_dim, theta, 1.0, max_seq_len, uuid, **kwargs)
+        self.head_dim = head_dim
+        self._embed_dim = head_dim
 
     def _apply_rope(self, x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
         """Apply rotation to only the rotary dimensions."""
+        if self.rotary_dim == 0:
+            return x
         if self.non_rotary_dim == 0:
             return super()._apply_rope(x, cos, sin)
 
@@ -483,12 +499,15 @@ class DualRoPE(BaseEmbedding):
             head_dim: int,
             theta_primary: float = 10000.0,
             theta_secondary: float = 1000.0,
-            modulation: Literal['multiply', 'complex', 'gate', 'phase_blend'] = 'phase_blend',
+            modulation: Literal['multiply', 'complex', 'gate', 'phase_blend', 'bilinear'] = 'phase_blend',
             augmentation: Literal['add', 'lerp', 'residual'] = 'lerp',
             use_bilinear: bool = False,
             uuid: Optional[str] = None,
             **kwargs,
     ):
+        if head_dim % 2 != 0:
+            raise ValueError(f"head_dim must be even, got {head_dim}")
+
         super().__init__(name, head_dim, uuid, **kwargs)
 
         self.head_dim = head_dim
@@ -496,19 +515,19 @@ class DualRoPE(BaseEmbedding):
         self.theta_secondary = theta_secondary
         self._modulation_mode = modulation
         self._augmentation_mode = augmentation
-        self.use_bilinear = use_bilinear
+        self.use_bilinear = use_bilinear or (modulation == 'bilinear')
 
         # Lerp weight (1 param)
         self._lerp_alpha = nn.Parameter(torch.tensor(0.5))
 
-        # Gate projection only if needed
-        if modulation == 'gate' or use_bilinear:
+        # Gate projection only if modulation == 'gate'
+        if modulation == 'gate':
             self.gate_proj = nn.Linear(head_dim, head_dim)
         else:
             self.gate_proj = None
 
-        # Optional bilinear layer
-        if use_bilinear:
+        # Optional bilinear layer (only if explicitly enabled or modulation == 'bilinear')
+        if self.use_bilinear:
             self.bilinear = nn.Bilinear(head_dim, head_dim, head_dim, bias=False)
         else:
             self.bilinear = None
@@ -555,19 +574,16 @@ class DualRoPE(BaseEmbedding):
         multiply: Element-wise product
         complex: Complex multiplication (rotation composition)
         gate: Sigmoid-gated combination
-        phase_blend: Average phases then recompute
+        bilinear: Bilinear combination on cos and sin
+        phase_blend: Circular mean of phases (wrap-around safe, rotation-preserving)
         """
         if self._modulation_mode == 'multiply':
             return primary * secondary
 
         elif self._modulation_mode == 'complex':
-            # Complex multiplication: (a+bi)(c+di) = (ac-bd) + (ad+bc)i
-            # primary[0]=cos_p, primary[1]=sin_p
-            # secondary[0]=cos_s, secondary[1]=sin_s
             real = primary[0] * secondary[0] - primary[1] * secondary[1]
             imag = primary[0] * secondary[1] + primary[1] * secondary[0]
             return torch.stack([real, imag], dim=0)
-
 
         elif self._modulation_mode == 'gate':
             if self.gate_proj is None:
@@ -575,13 +591,19 @@ class DualRoPE(BaseEmbedding):
             gate = torch.sigmoid(self.gate_proj(primary[0]))
             return primary * gate.unsqueeze(0) + secondary * (1 - gate).unsqueeze(0)
 
+        elif self._modulation_mode == 'bilinear':
+            if self.bilinear is None:
+                raise RuntimeError("bilinear modulation requires use_bilinear=True")
+            cos_out = self.bilinear(primary[0], secondary[0])
+            sin_out = self.bilinear(primary[1], secondary[1])
+            return torch.stack([cos_out, sin_out], dim=0)
+
         elif self._modulation_mode == 'phase_blend':
-            phase_p = torch.atan2(primary[1], primary[0])
-            phase_s = torch.atan2(secondary[1], secondary[0])
-
+            # Circular mean avoids +/-pi wrap-around discontinuity
             alpha = self.lerp_alpha
-            phase_combined = (1 - alpha) * phase_p + alpha * phase_s
-
+            cos_c = (1 - alpha) * primary[0] + alpha * secondary[0]
+            sin_c = (1 - alpha) * primary[1] + alpha * secondary[1]
+            phase_combined = torch.atan2(sin_c, cos_c)
             return torch.stack([phase_combined.cos(), phase_combined.sin()], dim=0)
 
         else:
@@ -624,7 +646,7 @@ class DualRoPE(BaseEmbedding):
             return self.augment(primary, secondary)
         elif mode == 'both':
             modulated = self.modulate(primary, secondary)
-            return self.augment(modulated, modulated)
+            return self.augment(modulated, secondary)
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
@@ -711,6 +733,9 @@ class TriRoPE(BaseEmbedding):
         uuid: Optional[str] = None,
         **kwargs,
     ):
+        if head_dim % 2 != 0:
+            raise ValueError(f"head_dim must be even, got {head_dim}")
+
         super().__init__(name, head_dim, uuid, **kwargs)
 
         self.head_dim = head_dim
@@ -719,7 +744,7 @@ class TriRoPE(BaseEmbedding):
         self.theta_gamma = theta_gamma
         self._modulation_mode = modulation
         self._augmentation_mode = augmentation
-        self.use_bilinear = use_bilinear
+        self.use_bilinear = use_bilinear or (modulation == 'bilinear')
 
         # Barycentric weights (3 params)
         self._bary_logits = nn.Parameter(torch.zeros(3))
@@ -728,7 +753,7 @@ class TriRoPE(BaseEmbedding):
         self.attn_proj = nn.Linear(head_dim, 1)
 
         # Optional bilinear layers (heavy: 2 * D^3 params)
-        if use_bilinear:
+        if self.use_bilinear:
             self.bilinear_ab = nn.Bilinear(head_dim, head_dim, head_dim, bias=False)
             self.bilinear_bc = nn.Bilinear(head_dim, head_dim, head_dim, bias=False)
         else:
@@ -779,7 +804,7 @@ class TriRoPE(BaseEmbedding):
         geometric: Geometric mean (preserves scale)
         hadamard: Triple product (aggressive combination)
         bilinear: Learned bilinear combination (requires use_bilinear=True)
-        phase_blend: Average phases then recompute (rotation-preserving)
+        phase_blend: Circular mean of phases (wrap-around safe, rotation-preserving)
         """
         if self._modulation_mode == 'geometric':
             product = alpha * beta * gamma
@@ -800,13 +825,11 @@ class TriRoPE(BaseEmbedding):
             return torch.stack([cos_out, sin_out], dim=0)
 
         elif self._modulation_mode == 'phase_blend':
-            phase_a = torch.atan2(alpha[1], alpha[0])
-            phase_b = torch.atan2(beta[1], beta[0])
-            phase_g = torch.atan2(gamma[1], gamma[0])
-
+            # Circular mean avoids +/-pi wrap-around discontinuity
             w = self.barycentric_weights
-            phase_combined = w[0] * phase_a + w[1] * phase_b + w[2] * phase_g
-
+            cos_c = w[0] * alpha[0] + w[1] * beta[0] + w[2] * gamma[0]
+            sin_c = w[0] * alpha[1] + w[1] * beta[1] + w[2] * gamma[1]
+            phase_combined = torch.atan2(sin_c, cos_c)
             return torch.stack([phase_combined.cos(), phase_combined.sin()], dim=0)
 
         else:
@@ -853,7 +876,7 @@ class TriRoPE(BaseEmbedding):
             return self.augment(alpha, beta, gamma)
         elif mode == 'both':
             modulated = self.modulate(alpha, beta, gamma)
-            return self.augment(modulated, modulated, modulated)
+            return self.augment(modulated, beta, gamma)
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
@@ -933,13 +956,16 @@ class QuadRoPE(BaseEmbedding):
             theta_x: float = 5000.0,
             theta_y: float = 2500.0,
             theta_z: float = 1000.0,
-            modulation: Literal['quaternion', 'hadamard', 'pairwise', 'phase_blend'] = 'phase_blend',
+            modulation: Literal['quaternion', 'hadamard', 'pairwise', 'phase_blend', 'bilinear'] = 'phase_blend',
             augmentation: Literal['simplex', 'sum', 'hierarchical'] = 'simplex',
             use_bilinear: bool = False,
             normalize_output: bool = True,  # NEW: normalize to unit circle
             uuid: Optional[str] = None,
             **kwargs,
     ):
+        if head_dim % 2 != 0:
+            raise ValueError(f"head_dim must be even, got {head_dim}")
+
         super().__init__(name, head_dim, uuid, **kwargs)
 
         self.head_dim = head_dim
@@ -949,7 +975,7 @@ class QuadRoPE(BaseEmbedding):
         self.theta_z = theta_z
         self._modulation_mode = modulation
         self._augmentation_mode = augmentation
-        self.use_bilinear = use_bilinear
+        self.use_bilinear = use_bilinear or (modulation == 'bilinear')
 
         # Simplex weights (4 params)
         self._simplex_logits = nn.Parameter(torch.zeros(4))
@@ -963,7 +989,7 @@ class QuadRoPE(BaseEmbedding):
         self.normalize_output = normalize_output
 
         # Optional bilinear layers
-        if use_bilinear:
+        if self.use_bilinear:
             self.bilinear_wx = nn.Bilinear(head_dim, head_dim, head_dim, bias=False)
             self.bilinear_yz = nn.Bilinear(head_dim, head_dim, head_dim, bias=False)
             self.bilinear_final = nn.Bilinear(head_dim, head_dim, head_dim, bias=False)
@@ -1020,7 +1046,8 @@ class QuadRoPE(BaseEmbedding):
         quaternion: Hamilton product interpretation
         hadamard: Four-way element product
         pairwise: (w*x) * (y*z)
-        phase_blend: Weighted phase average
+        bilinear: Hierarchical bilinear combination
+        phase_blend: Circular weighted phase average (wrap-around safe)
         """
         if self._modulation_mode == 'quaternion':
             phase_w = torch.atan2(w[1], w[0])
@@ -1039,15 +1066,23 @@ class QuadRoPE(BaseEmbedding):
             yz = y * z
             return wx * yz
 
+        elif self._modulation_mode == 'bilinear':
+            if self.bilinear_wx is None:
+                raise RuntimeError("bilinear modulation requires use_bilinear=True")
+            cos_wx = self.bilinear_wx(w[0], x[0])
+            cos_yz = self.bilinear_yz(y[0], z[0])
+            cos_out = self.bilinear_final(cos_wx, cos_yz)
+            sin_wx = self.bilinear_wx(w[1], x[1])
+            sin_yz = self.bilinear_yz(y[1], z[1])
+            sin_out = self.bilinear_final(sin_wx, sin_yz)
+            return torch.stack([cos_out, sin_out], dim=0)
+
         elif self._modulation_mode == 'phase_blend':
-            phase_w = torch.atan2(w[1], w[0])
-            phase_x = torch.atan2(x[1], x[0])
-            phase_y = torch.atan2(y[1], y[0])
-            phase_z = torch.atan2(z[1], z[0])
-
+            # Circular mean avoids +/-pi wrap-around discontinuity
             s = self.simplex_weights
-            phase_combined = s[0] * phase_w + s[1] * phase_x + s[2] * phase_y + s[3] * phase_z
-
+            cos_c = s[0] * w[0] + s[1] * x[0] + s[2] * y[0] + s[3] * z[0]
+            sin_c = s[0] * w[1] + s[1] * x[1] + s[2] * y[1] + s[3] * z[1]
+            phase_combined = torch.atan2(sin_c, cos_c)
             return torch.stack([phase_combined.cos(), phase_combined.sin()], dim=0)
 
         else:
@@ -1097,7 +1132,7 @@ class QuadRoPE(BaseEmbedding):
             return self.augment(w, x, y, z)
         elif mode == 'both':
             modulated = self.modulate(w, x, y, z)
-            return self.augment(modulated, modulated, modulated, modulated)
+            return self.augment(modulated, x, y, z)
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
@@ -1199,6 +1234,9 @@ class BeatrixRoPE(BaseEmbedding):
         uuid: Optional[str] = None,
         **kwargs,
     ):
+        if head_dim % 2 != 0:
+            raise ValueError(f"head_dim must be even, got {head_dim}")
+
         super().__init__(name, head_dim, uuid, **kwargs)
 
         self.head_dim = head_dim
@@ -1237,6 +1275,10 @@ class BeatrixRoPE(BaseEmbedding):
         # Build cache
         self._build_cache(max_seq_len)
 
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
+        self._build_cache(getattr(self, '_cached_seq_len', self.max_seq_len) or self.max_seq_len)
+
     @property
     def alpha(self) -> float:
         """Middle third weight."""
@@ -1244,12 +1286,27 @@ class BeatrixRoPE(BaseEmbedding):
 
     @property
     def tau(self) -> float:
-        """Softmax temperature."""
-        return self._tau.item()
+        """Softmax temperature (strictly positive)."""
+        return self._tau.clamp(min=1e-4).item()
 
     @property
     def dimension(self) -> int:
         return 1
+
+    def _safe_scales_centers_weights(self, device: torch.device) -> Tuple[Tensor, Tensor, Tensor]:
+        """Return float64 scales/centers/weights safe against .half() overflow (3^11 > 65504)."""
+        scales = (
+            self._scales.double()
+            if self._scales.dtype == torch.float64 and torch.isfinite(self._scales).all()
+            else (3.0 ** torch.arange(1, self.levels + 1, dtype=torch.float64, device=device))
+        )
+        centers = self._centers.double()
+        weights = (
+            self._cantor_weights.double()
+            if self._cantor_weights.dtype == torch.float64
+            else (0.5 ** torch.arange(1, self.levels + 1, dtype=torch.float64, device=device))
+        )
+        return scales, centers, weights
 
     def _compute_cantor_positions(self, seq_len: int) -> Tensor:
         """
@@ -1259,51 +1316,44 @@ class BeatrixRoPE(BaseEmbedding):
             Cantor-warped positions, shape (L,)
         """
         device = self.inv_freq.device
+        scales, centers, weights = self._safe_scales_centers_weights(device)
 
         # Normalize positions to [0, 1]
         positions = torch.linspace(0, 1, seq_len, dtype=torch.float64, device=device)
         positions = positions.clamp(1e-6, 1.0 - 1e-6)
 
         # Vectorized ternary decomposition across all levels
-        # y[pos, level] = position within ternary cell at each level
-        y = (positions.unsqueeze(-1) * self._scales) % 3  # (L, levels)
+        y = (positions.unsqueeze(-1) * scales) % 3  # (L, levels)
 
         # Squared distance to centers: (L, levels, 3)
-        d2 = (y.unsqueeze(-1) - self._centers) ** 2
+        d2 = (y.unsqueeze(-1) - centers) ** 2
 
-        # Soft assignment via softmax
-        tau = self._tau.double()
+        # Soft assignment via softmax with strictly positive tau
+        tau = self._tau.double().clamp(min=1e-4)
         logits = -d2 / tau
         p = F.softmax(logits, dim=-1)  # (L, levels, 3)
 
-        # Extract probabilities
         p_middle = p[..., 1]  # (L, levels)
         p_right = p[..., 2]   # (L, levels)
 
-        # Bit indicator: right + alpha * middle
         alpha = self._alpha.double()
         bit_k = p_right + alpha * p_middle  # (L, levels)
 
-        # Cantor measure: C(x) = Σ bit_k × 0.5^k
-        cantor_positions = (bit_k * self._cantor_weights).sum(dim=-1)  # (L,)
-
-        # Scale back to sequence length for RoPE
-        # Multiply by L so that phase range is comparable to standard RoPE
-        return (cantor_positions * seq_len).float()
+        cantor_positions = (bit_k * weights).sum(dim=-1)  # (L,)
+        return (cantor_positions * seq_len).to(dtype=self.inv_freq.dtype)
 
     def _build_cache(self, seq_len: int) -> None:
         """Pre-compute non-learnable intermediates for dynamic embedding."""
         device = self.inv_freq.device
+        scales, centers, _ = self._safe_scales_centers_weights(device)
 
         # Normalize positions to [0, 1]
         positions = torch.linspace(0, 1, seq_len, dtype=torch.float64, device=device)
         positions = positions.clamp(1e-6, 1.0 - 1e-6)
 
-        # Vectorized ternary decomposition (does NOT depend on learnable params)
-        y = (positions.unsqueeze(-1) * self._scales) % 3  # (L, levels)
-
-        # Squared distance to centers (does NOT depend on learnable params)
-        d2 = (y.unsqueeze(-1) - self._centers) ** 2  # (L, levels, 3)
+        # Vectorized ternary decomposition in float64
+        y = (positions.unsqueeze(-1) * scales) % 3  # (L, levels)
+        d2 = (y.unsqueeze(-1) - centers) ** 2  # (L, levels, 3)
 
         # Store non-learnable intermediate for fresh computation in embed()
         self.register_buffer('_d2_cache', d2, persistent=False)
@@ -1311,17 +1361,23 @@ class BeatrixRoPE(BaseEmbedding):
 
     def embed(self, seq_len: int) -> Tuple[Tensor, Tensor]:
         """Get cos/sin embeddings - recomputes fresh using learnable params."""
-        if not hasattr(self, '_d2_cache') or seq_len != self._cached_seq_len:
+        if (
+            not hasattr(self, '_d2_cache')
+            or seq_len != self._cached_seq_len
+            or self._d2_cache.dtype != torch.float64
+            or not torch.isfinite(self._d2_cache).all()
+        ):
             self._build_cache(seq_len)
 
+        device = self.inv_freq.device
+        _, _, weights = self._safe_scales_centers_weights(device)
         d2 = self._d2_cache  # (L, levels, 3)
 
-        # Compute soft assignment fresh (uses learnable _tau)
-        tau = self._tau.double()
+        # Compute soft assignment fresh (uses learnable _tau, clamped positive)
+        tau = self._tau.double().clamp(min=1e-4)
         logits = -d2 / tau
         p = F.softmax(logits, dim=-1)  # (L, levels, 3)
 
-        # Extract probabilities
         p_middle = p[..., 1]  # (L, levels)
         p_right = p[..., 2]   # (L, levels)
 
@@ -1330,10 +1386,11 @@ class BeatrixRoPE(BaseEmbedding):
         bit_k = p_right + alpha * p_middle  # (L, levels)
 
         # Cantor measure: C(x) = Σ bit_k × 0.5^k
-        cantor_positions = (bit_k * self._cantor_weights).sum(dim=-1)  # (L,)
+        cantor_positions = (bit_k * weights).sum(dim=-1)  # (L,)
 
-        # Scale to sequence length
-        t = (cantor_positions * seq_len).float()
+        # Scale to sequence length preserving module dtype
+        target_dtype = self.inv_freq.dtype
+        t = (cantor_positions * seq_len).to(dtype=target_dtype)
 
         # Compute frequencies fresh
         freqs = torch.outer(t, self.inv_freq)
@@ -1485,6 +1542,9 @@ class CantorRoPE(BaseEmbedding):
     ):
         super().__init__(name, head_dim, uuid, **kwargs)
 
+        if head_dim % 2 != 0:
+            raise ValueError(f"head_dim must be even, got {head_dim}")
+
         self.head_dim = head_dim
         self.theta = theta
         self.levels = levels
@@ -1526,14 +1586,14 @@ class CantorRoPE(BaseEmbedding):
             self.register_buffer('_trend', torch.tensor(trend, dtype=torch.float32))
             self.register_buffer('_deviation', torch.tensor(deviation, dtype=torch.float32))
 
+        # Standard inverse frequencies
+        inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
+        self.register_buffer('inv_freq', inv_freq)
+
         # Per-level theta for hierarchical mode
         # Coarse levels get lower theta (longer wavelength)
         if mode == 'hierarchical':
             self._ensure_hierarchical_buffers()
-
-        # Standard inverse frequencies
-        inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
-        self.register_buffer('inv_freq', inv_freq)
 
         # Build cache
         self._cached_seq_len = 0
@@ -1544,11 +1604,20 @@ class CantorRoPE(BaseEmbedding):
         if hasattr(self, 'inv_freq_level_0'):
             return
         device = self.inv_freq.device if hasattr(self, 'inv_freq') else None
+        dtype = self.inv_freq.dtype if hasattr(self, 'inv_freq') else torch.float32
         level_thetas = self.theta * (2.0 ** torch.arange(self.levels, dtype=torch.float32, device=device))
         dim_idx = torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=device) / self.head_dim
         for k in range(self.levels):
-            inv_freq = 1.0 / (level_thetas[k] ** dim_idx)
-            self.register_buffer(f'inv_freq_level_{k}', inv_freq)
+            inv_freq = (1.0 / (level_thetas[k] ** dim_idx)).to(dtype=dtype)
+            self.register_buffer(f'inv_freq_level_{k}', inv_freq, persistent=False)
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        self._build_cache(self._cached_seq_len or self.max_seq_len)
 
     @property
     def blend_alpha(self) -> float:
@@ -1583,18 +1652,25 @@ class CantorRoPE(BaseEmbedding):
         """
         device = self.inv_freq.device
 
-        # Normalize positions to [0, 1]
+        # Normalize positions to [0, 1] in float64 to avoid fp16/bf16 overflow on 3^k
         positions = torch.linspace(0, 1, seq_len, dtype=torch.float64, device=device)
         positions = positions.clamp(1e-6, 1.0 - 1e-6)
 
+        scales = (
+            self._scales
+            if self._scales.dtype == torch.float64
+            else (3.0 ** torch.arange(1, self.levels + 1, dtype=torch.float64, device=device))
+        )
+        centers = self._centers.to(device=device, dtype=torch.float64)
+
         # Vectorized ternary decomposition
-        y = (positions.unsqueeze(-1) * self._scales) % 3  # (L, levels)
+        y = (positions.unsqueeze(-1) * scales) % 3  # (L, levels)
 
         # Squared distance to centers
-        d2 = (y.unsqueeze(-1) - self._centers) ** 2  # (L, levels, 3)
+        d2 = (y.unsqueeze(-1) - centers) ** 2  # (L, levels, 3)
 
         # Hard assignment
-        tau = self._tau.double()
+        tau = self._tau.to(device=device, dtype=torch.float64).clamp(min=1e-4)
         logits = -d2 / tau
         branch_paths = logits.argmax(dim=-1)  # (L, levels)
 
@@ -1610,16 +1686,23 @@ class CantorRoPE(BaseEmbedding):
         Returns:
             Path-encoded positions, shape (L,)
         """
+        device = self.inv_freq.device
         branch_paths = self._compute_branch_paths(seq_len)  # (L, levels)
 
+        path_powers = (
+            self._path_powers
+            if self._path_powers.dtype == torch.float64
+            else (3.0 ** torch.arange(0, self.levels, dtype=torch.float64, device=device))
+        )
+
         # Encode path as base-3 number: Σ b_k × 3^{k-1}
-        path_encoding = (branch_paths.float() * self._path_powers).sum(dim=-1)  # (L,)
+        path_encoding = (branch_paths.to(torch.float64) * path_powers).sum(dim=-1)  # (L,)
 
         # Normalize to reasonable range for RoPE
-        max_encoding = (3.0 ** self.levels - 1)
+        max_encoding = max(1.0, (3.0 ** self.levels - 1.0))
         path_positions = path_encoding / max_encoding * seq_len
 
-        return path_positions.float()
+        return path_positions.to(dtype=self.inv_freq.dtype)
 
     def _compute_aligned_positions(self, seq_len: int) -> Tensor:
         """
@@ -1634,57 +1717,59 @@ class CantorRoPE(BaseEmbedding):
             Aligned positions, shape (L,)
         """
         device = self.inv_freq.device
+        dtype = self.inv_freq.dtype
 
         # Linear baseline (standard positions)
-        t_linear = torch.arange(seq_len, device=device, dtype=torch.float32)
+        t_linear = torch.arange(seq_len, device=device, dtype=dtype)
 
         # Path-based positions
-        t_path = self._compute_path_positions(seq_len)
+        t_path = self._compute_path_positions(seq_len).to(dtype=dtype)
 
         # Zero-center the path deviations
         path_mean = t_path.mean()
         path_deviation = t_path - path_mean
 
         # Combine: trend × linear + deviation × zero_mean_path
-        aligned = self._trend * t_linear + self._deviation * path_deviation
+        aligned = self._trend.to(dtype=dtype) * t_linear + self._deviation.to(dtype=dtype) * path_deviation
 
         return aligned
 
     def _build_cache(self, seq_len: int) -> None:
         """Pre-compute cos/sin cache based on mode."""
         device = self.inv_freq.device
+        dtype = self.inv_freq.dtype
 
         if self._mode == 'path_encoding':
             # Pure path-based positions (wormhole shortcuts)
-            t = self._compute_path_positions(seq_len)
-            freqs = torch.outer(t, self.inv_freq)
+            t = self._compute_path_positions(seq_len).to(dtype=dtype)
+            freqs = torch.outer(t.float(), self.inv_freq.float())
             freqs = torch.cat([freqs, freqs], dim=-1)
 
-            self.register_buffer('_cos', freqs.cos(), persistent=False)
-            self.register_buffer('_sin', freqs.sin(), persistent=False)
+            self.register_buffer('_cos', freqs.cos().to(dtype=dtype), persistent=False)
+            self.register_buffer('_sin', freqs.sin().to(dtype=dtype), persistent=False)
 
         elif self._mode == 'hybrid':
             # Blend standard and path-based
             t_standard = torch.arange(seq_len, device=device, dtype=torch.float32)
-            t_path = self._compute_path_positions(seq_len)
+            t_path = self._compute_path_positions(seq_len).float()
 
             # Store both for blending at rotation time
-            freqs_std = torch.outer(t_standard, self.inv_freq)
+            freqs_std = torch.outer(t_standard, self.inv_freq.float())
             freqs_std = torch.cat([freqs_std, freqs_std], dim=-1)
 
-            freqs_path = torch.outer(t_path, self.inv_freq)
+            freqs_path = torch.outer(t_path, self.inv_freq.float())
             freqs_path = torch.cat([freqs_path, freqs_path], dim=-1)
 
-            self.register_buffer('_cos_std', freqs_std.cos(), persistent=False)
-            self.register_buffer('_sin_std', freqs_std.sin(), persistent=False)
-            self.register_buffer('_cos_path', freqs_path.cos(), persistent=False)
-            self.register_buffer('_sin_path', freqs_path.sin(), persistent=False)
+            self.register_buffer('_cos_std', freqs_std.cos().to(dtype=dtype), persistent=False)
+            self.register_buffer('_sin_std', freqs_std.sin().to(dtype=dtype), persistent=False)
+            self.register_buffer('_cos_path', freqs_path.cos().to(dtype=dtype), persistent=False)
+            self.register_buffer('_sin_path', freqs_path.sin().to(dtype=dtype), persistent=False)
 
         elif self._mode == 'aligned':
             # Trend-aligned mode: store components for dynamic blending
             # This allows learnable trend/deviation to update positions
-            t_linear = torch.arange(seq_len, device=device, dtype=torch.float32)
-            t_path = self._compute_path_positions(seq_len)
+            t_linear = torch.arange(seq_len, device=device, dtype=dtype)
+            t_path = self._compute_path_positions(seq_len).to(dtype=dtype)
             path_mean = t_path.mean()
             t_path_centered = t_path - path_mean
 
@@ -1698,11 +1783,11 @@ class CantorRoPE(BaseEmbedding):
             branch_paths = self._compute_branch_paths(seq_len)  # (L, levels)
 
             # Compute per-level frequencies and combine with 0.5^k weighting
-            cos_combined = torch.zeros(seq_len, self.head_dim, device=device)
-            sin_combined = torch.zeros(seq_len, self.head_dim, device=device)
+            cos_combined = torch.zeros(seq_len, self.head_dim, device=device, dtype=torch.float32)
+            sin_combined = torch.zeros(seq_len, self.head_dim, device=device, dtype=torch.float32)
 
             for k in range(self.levels):
-                inv_freq_k = getattr(self, f'inv_freq_level_{k}')
+                inv_freq_k = getattr(self, f'inv_freq_level_{k}').float()
 
                 # Position for this level is the branch assignment (0, 1, or 2)
                 # shifted by accumulated path
@@ -1712,14 +1797,14 @@ class CantorRoPE(BaseEmbedding):
                 freqs_k = torch.cat([freqs_k, freqs_k], dim=-1)
 
                 # Weight by 0.5^k (coarse levels matter more)
-                weight = self._level_weights[k]
+                weight = self._level_weights[k].float()
                 cos_combined = cos_combined + weight * freqs_k.cos()
                 sin_combined = sin_combined + weight * freqs_k.sin()
 
             # Normalize to unit circle
             magnitude = torch.sqrt(cos_combined ** 2 + sin_combined ** 2 + 1e-8)
-            cos_combined = cos_combined / magnitude
-            sin_combined = sin_combined / magnitude
+            cos_combined = (cos_combined / magnitude).to(dtype=dtype)
+            sin_combined = (sin_combined / magnitude).to(dtype=dtype)
 
             self.register_buffer('_cos', cos_combined, persistent=False)
             self.register_buffer('_sin', sin_combined, persistent=False)
@@ -1728,34 +1813,35 @@ class CantorRoPE(BaseEmbedding):
 
     def embed(self, seq_len: int) -> Tuple[Tensor, Tensor]:
         """Get cos/sin embeddings for sequence length (normalized over seq_len)."""
+        dtype = self.inv_freq.dtype
         if self._mode == 'aligned':
             # Dynamic computation allows learnable trend/deviation
             if seq_len != self._cached_seq_len or not hasattr(self, '_t_linear'):
                 self._build_cache(seq_len)
 
-            t_linear = self._t_linear
-            t_path_centered = self._t_path_centered
+            t_linear = self._t_linear.float()
+            t_path_centered = self._t_path_centered.float()
 
             # Combine: trend × linear + deviation × centered_path
-            t_aligned = self._trend * t_linear + self._deviation * t_path_centered
+            t_aligned = self._trend.float() * t_linear + self._deviation.float() * t_path_centered
 
-            freqs = torch.outer(t_aligned, self.inv_freq)
+            freqs = torch.outer(t_aligned, self.inv_freq.float())
             freqs = torch.cat([freqs, freqs], dim=-1)
 
-            return freqs.cos(), freqs.sin()
+            return freqs.cos().to(dtype=dtype), freqs.sin().to(dtype=dtype)
 
         elif self._mode == 'hybrid':
             # Blend embeddings
             if seq_len != self._cached_seq_len or not hasattr(self, '_cos_std'):
                 self._build_cache(seq_len)
 
-            alpha = torch.sigmoid(self._blend_alpha)
-            cos = (1 - alpha) * self._cos_std + alpha * self._cos_path
-            sin = (1 - alpha) * self._sin_std + alpha * self._sin_path
+            alpha = torch.sigmoid(self._blend_alpha.float())
+            cos = (1 - alpha) * self._cos_std.float() + alpha * self._cos_path.float()
+            sin = (1 - alpha) * self._sin_std.float() + alpha * self._sin_path.float()
 
             # Renormalize to unit circle
             magnitude = torch.sqrt(cos ** 2 + sin ** 2 + 1e-8)
-            return cos / magnitude, sin / magnitude
+            return (cos / magnitude).to(dtype=dtype), (sin / magnitude).to(dtype=dtype)
         else:
             if seq_len != self._cached_seq_len or not hasattr(self, '_cos'):
                 self._build_cache(seq_len)
@@ -1902,6 +1988,9 @@ class SinusoidalRoPE(BaseEmbedding):
     ):
         super().__init__(name, head_dim, uuid, **kwargs)
 
+        if head_dim % 2 != 0:
+            raise ValueError(f"head_dim must be even, got {head_dim}")
+
         self.head_dim = head_dim
         self.base_freq = base_freq
         self.max_seq_len = max_seq_len
@@ -1932,6 +2021,14 @@ class SinusoidalRoPE(BaseEmbedding):
         # Build initial cache
         self._build_cache(max_seq_len)
 
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        self._build_cache(getattr(self, '_cached_seq_len', self.max_seq_len) or self.max_seq_len)
+
     @property
     def dimension(self) -> int:
         return 1
@@ -1939,21 +2036,22 @@ class SinusoidalRoPE(BaseEmbedding):
     def _build_cache(self, seq_len: int) -> None:
         """Build cos/sin cache for positions."""
         device = self._base_freq_tensor.device
+        dtype = self._base_freq_tensor.dtype
         positions = torch.arange(seq_len, dtype=torch.float32, device=device)
 
         # [seq_len, n_freqs] = [seq_len, 1] * [1, n_freqs] + [1, n_freqs]
-        freq = self._base_freq_tensor.unsqueeze(0)  # [1, n_freqs]
+        freq = self._base_freq_tensor.float().unsqueeze(0)  # [1, n_freqs]
         pos = positions.unsqueeze(1)                 # [seq_len, 1]
 
         # Detach learnable params for cache (will recompute in forward if needed)
-        phase_offset = self.phase.detach().unsqueeze(0)  # [1, n_freqs]
-        amp = self.amplitude.detach().unsqueeze(0)       # [1, n_freqs]
+        phase_offset = self.phase.detach().float().unsqueeze(0)  # [1, n_freqs]
+        amp = self.amplitude.detach().float().unsqueeze(0)       # [1, n_freqs]
 
         angles = pos * freq + phase_offset  # [seq_len, n_freqs]
 
         # Apply amplitude and compute cos/sin
-        cos_vals = amp * torch.cos(angles)  # [seq_len, n_freqs]
-        sin_vals = amp * torch.sin(angles)  # [seq_len, n_freqs]
+        cos_vals = (amp * torch.cos(angles)).to(dtype=dtype)  # [seq_len, n_freqs]
+        sin_vals = (amp * torch.sin(angles)).to(dtype=dtype)  # [seq_len, n_freqs]
 
         # Duplicate to full head_dim: [seq_len, head_dim]
         cos_full = torch.cat([cos_vals, cos_vals], dim=-1)
@@ -1972,11 +2070,15 @@ class SinusoidalRoPE(BaseEmbedding):
         """Get cos/sin embeddings for sequence length (differentiable when learnable)."""
         if isinstance(self.phase, nn.Parameter) or isinstance(self.amplitude, nn.Parameter):
             device = self._base_freq_tensor.device
+            dtype = self._base_freq_tensor.dtype
             positions = torch.arange(seq_len, dtype=torch.float32, device=device)
-            angles = positions.unsqueeze(1) * self._base_freq_tensor.unsqueeze(0) + self.phase.unsqueeze(0)
-            amp = self.amplitude.unsqueeze(0)
-            cos_vals = amp * torch.cos(angles)
-            sin_vals = amp * torch.sin(angles)
+            angles = (
+                positions.unsqueeze(1) * self._base_freq_tensor.float().unsqueeze(0)
+                + self.phase.float().unsqueeze(0)
+            )
+            amp = self.amplitude.float().unsqueeze(0)
+            cos_vals = (amp * torch.cos(angles)).to(dtype=dtype)
+            sin_vals = (amp * torch.sin(angles)).to(dtype=dtype)
             return torch.cat([cos_vals, cos_vals], dim=-1), torch.cat([sin_vals, sin_vals], dim=-1)
 
         self._ensure_cache(seq_len)

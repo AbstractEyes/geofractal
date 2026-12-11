@@ -354,6 +354,9 @@ class SimplexAddressComponent(TorchComponent):
     ):
         super().__init__(name, uuid, **kwargs)
 
+        if not _HAS_GEOVOCAB2:
+            raise ImportError("geovocab2 is required for SimplexAddressComponent")
+
         self.k = k
         self.embed_dim = embed_dim
         self.method = method
@@ -480,17 +483,26 @@ class SphericalAddressComponent(TorchComponent):
         return torch.acos(dot)
 
     def slerp(self, other: 'SphericalAddressComponent', t: float) -> Tensor:
-        """Spherical linear interpolation."""
+        """Spherical linear interpolation (safe for identical and antipodal points)."""
         p0 = self.fingerprint
         p1 = other.fingerprint
 
         dot = torch.clamp(torch.dot(p0, p1), -1.0, 1.0)
         theta = torch.acos(dot)
-
-        if theta.abs() < 1e-6:
-            return p0
-
         sin_theta = torch.sin(theta)
+
+        if sin_theta.abs() < 1e-6:
+            if dot >= 0:
+                return F.normalize((1.0 - t) * p0 + t * p1, dim=0)
+            # Antipodal: pick an arbitrary unit vector orthogonal to p0
+            basis = torch.zeros_like(p0)
+            min_idx = p0.abs().argmin()
+            basis[min_idx] = 1.0
+            ortho = basis - torch.dot(basis, p0) * p0
+            ortho = F.normalize(ortho, dim=0)
+            angle = t * math.pi
+            return math.cos(angle) * p0 + math.sin(angle) * ortho
+
         w0 = torch.sin((1 - t) * theta) / sin_theta
         w1 = torch.sin(t * theta) / sin_theta
 
@@ -599,13 +611,15 @@ class HyperbolicAddressComponent(TorchComponent):
         return -self.distance(other)
 
     def midpoint(self, other: 'HyperbolicAddressComponent') -> Tensor:
-        """Hyperbolic midpoint."""
+        """Exact hyperbolic geodesic midpoint in Poincaré ball."""
+        c = self.curvature
         x = self.fingerprint
         y = other.fingerprint
 
-        neg_x = -x
-        diff = self._mobius_add(neg_x, y)
-        half_diff = diff * 0.5
+        diff = self._mobius_add(-x, y)
+        # Exact Möbius half-scaling: 0.5 ⊗_c u = u / (1 + sqrt(1 - c ||u||^2))
+        gamma = torch.sqrt((1.0 - c * (diff * diff).sum()).clamp(min=1e-10))
+        half_diff = diff / (1.0 + gamma)
 
         return self._mobius_add(x, half_diff)
 
@@ -796,6 +810,9 @@ class FractalAddressComponent(TorchComponent):
     ):
         super().__init__(name, uuid, **kwargs)
 
+        if not _HAS_GEOVOCAB2:
+            raise ImportError("geovocab2 is required for FractalAddressComponent")
+
         if region not in FRACTAL_REGIONS:
             raise ValueError(f"Unknown region: {region}. Valid: {list(FRACTAL_REGIONS.keys())}")
 
@@ -905,6 +922,9 @@ class CantorAddressComponent(TorchComponent):
         **kwargs,
     ):
         super().__init__(name, uuid, **kwargs)
+
+        if not _HAS_GEOVOCAB2:
+            raise ImportError("geovocab2 is required for CantorAddressComponent")
 
         self.k_simplex = k_simplex
         self._fingerprint_dim = fingerprint_dim
@@ -1032,6 +1052,9 @@ class ShapeAddressComponent(TorchComponent):
     ):
         super().__init__(name, uuid, **kwargs)
 
+        if not _HAS_GEOVOCAB2:
+            raise ImportError("geovocab2 is required for ShapeAddressComponent")
+
         self.shape_type = shape_type
         self.resolution = resolution
         self._embed_dim = embed_dim
@@ -1063,7 +1086,7 @@ class ShapeAddressComponent(TorchComponent):
         self.register_buffer('_base_shape', shape_points)
 
         # Theta offset for RoPE
-        self._theta_offset = nn.Parameter(torch.tensor(theta_offset))
+        self._theta_offset = nn.Parameter(torch.tensor(theta_offset, dtype=torch.float32))
 
         # Learnable rotation frequencies (per dimension pair)
         num_pairs = embed_dim // 2

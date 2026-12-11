@@ -73,35 +73,48 @@ def normalize_mask(mask: Tensor, target_shape: tuple, device, dtype) -> Tensor:
     Normalize mask to target shape for broadcasting.
 
     Handles:
-        - Expanding smaller masks to target shape
+        - Expanding smaller masks to target shape (including [B, T, ...] -> [B, S, T, D])
         - Reducing larger masks by averaging extra dimensions
         - Returning mask unchanged if already correct shape
     """
     mask = mask.to(device=device, dtype=dtype)
 
-    # Already correct shape
     if mask.shape == target_shape:
         return mask
 
     target_dims = len(target_shape)
 
-    # Mask is smaller - expand
-    if mask.dim() < target_dims:
+    while mask.dim() > target_dims:
+        mask = mask.mean(dim=1)
+
+    if target_dims == 4:
+        B, S, T, D = target_shape
+        if mask.dim() == 1:
+            mask = mask.view(-1, 1, 1, 1)
+        elif mask.dim() == 2:
+            if mask.shape[1] == T:
+                mask = mask.unsqueeze(1).unsqueeze(-1)
+            elif mask.shape[1] == S:
+                mask = mask.unsqueeze(-1).unsqueeze(-1)
+            else:
+                mask = mask.unsqueeze(1).unsqueeze(-1)
+        elif mask.dim() == 3:
+            if mask.shape[1] == T and (mask.shape[2] == 1 or mask.shape[2] == D):
+                mask = mask.unsqueeze(1)
+            elif mask.shape[1] == S and mask.shape[2] == T:
+                mask = mask.unsqueeze(-1)
+            else:
+                mask = mask.unsqueeze(1)
+    elif target_dims == 3:
+        if mask.dim() == 1:
+            mask = mask.view(-1, 1, 1)
+        elif mask.dim() == 2:
+            mask = mask.unsqueeze(-1)
+    elif mask.dim() < target_dims:
         while mask.dim() < target_dims:
             mask = mask.unsqueeze(-1)
-        return mask.expand(target_shape)
 
-    # Mask is larger - reduce by averaging leading extra dims
-    while mask.dim() > target_dims:
-        mask = mask.mean(dim=1)  # Average over steps dimension
-
-    # Shape mismatch after reduction - try to match
-    if mask.shape != target_shape:
-        # Expand any remaining dimensions that need it
-        if mask.dim() == target_dims:
-            return mask.expand(target_shape)
-
-    return mask
+    return mask.expand(target_shape)
 
 
 def apply_mask_blend(blended: Tensor, original: Tensor, mask: Tensor) -> Tensor:
@@ -196,8 +209,14 @@ class AggregationUtility(BaseUtility):
             step_mask = mask_norm.mean(dim=(-1, -2))  # [B, S]
             scores = scores * step_mask
 
-        # Normalize weights
-        weights = scores / scores.sum(dim=1, keepdim=True).clamp_min(1e-8)
+        # Normalize weights (fallback to uniform if unmasked scores sum to zero)
+        score_sum = scores.sum(dim=1, keepdim=True)
+        weights = scores / score_sum.clamp_min(1e-8)
+        if mask is None:
+            zero_sum = score_sum <= 1e-8
+            if zero_sum.any():
+                uniform = torch.full_like(weights, 1.0 / max(S, 1))
+                weights = torch.where(zero_sum, uniform, weights)
 
         # Aggregate
         result = self._aggregate_impl(stepped, weights)
@@ -359,6 +378,7 @@ class WeightedMeanAggregation(AggregationUtility):
         if alphas is None:
             return torch.ones(B, S, device=stepped.device, dtype=stepped.dtype)
 
+        alphas = alphas.to(device=stepped.device, dtype=stepped.dtype)
         if alphas.dim() == 1:
             return alphas.unsqueeze(0).expand(B, -1)
         return alphas
@@ -379,6 +399,8 @@ class TriangularAggregation(AggregationUtility):
 
     def _compute_scores(self, stepped, alphas=None):
         B, S, T, D = stepped.shape
+        if S <= 2:
+            return torch.ones(B, S, device=stepped.device, dtype=stepped.dtype)
         positions = torch.linspace(0, 1, S, device=stepped.device, dtype=stepped.dtype)
         weights = torch.minimum(positions, 1 - positions) * 2
         return weights.unsqueeze(0).expand(B, -1)
@@ -723,11 +745,15 @@ class SlerpAggregation(AggregationUtility):
         B, S, T, D = stepped.shape
         device, dtype = stepped.device, stepped.dtype
 
-        # Progressive slerp: start from first, interpolate toward each subsequent
+        if mask is not None:
+            mask_norm = normalize_mask(mask, stepped.shape, device, dtype)
+            stepped = stepped * mask_norm
+
+        # Progressive slerp: running spherical average across all steps (t = 1/(i+1))
         result = stepped[:, 0]
 
         for i in range(1, S):
-            alpha = i / (S - 1) if S > 1 else 1.0
+            alpha = 1.0 / (i + 1)
             target = stepped[:, i]
 
             # Normalize

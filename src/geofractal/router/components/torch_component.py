@@ -128,19 +128,28 @@ class TorchComponent(nn.Module, BaseComponent):
 
     @property
     def device(self) -> Optional[torch.device]:
-        """Device of first parameter, or None if no parameters."""
+        """Device of first parameter or buffer, or None if neither exists."""
         try:
             return next(self.parameters()).device
         except StopIteration:
-            return None
+            try:
+                return next(self.buffers()).device
+            except StopIteration:
+                return None
 
     @property
     def dtype(self) -> Optional[torch.dtype]:
-        """Dtype of first parameter, or None if no parameters."""
+        """Dtype of first parameter or floating buffer, or None if neither exists."""
         try:
             return next(self.parameters()).dtype
         except StopIteration:
-            return None
+            for buf in self.buffers():
+                if buf.is_floating_point() or buf.is_complex():
+                    return buf.dtype
+            try:
+                return next(self.buffers()).dtype
+            except StopIteration:
+                return None
 
     # =========================================================================
     # DEVICE MANAGEMENT
@@ -165,24 +174,32 @@ class TorchComponent(nn.Module, BaseComponent):
         """
         Move component to device/dtype with validation.
 
-        Validates against allowed_devices if set.
+        Validates against allowed_devices and strict_dtype if set.
         Warns if strict=True and no constraints set.
 
         Returns:
             Self for chaining.
 
         Raises:
-            ValueError: If target device not in allowed_devices.
+            ValueError: If target device not in allowed_devices or target dtype violates strict_dtype.
         """
-        # Extract device from args/kwargs
+        # Extract device and dtype from args/kwargs
         target_device = None
+        target_dtype = None
         if args:
             if isinstance(args[0], (str, torch.device)):
                 target_device = torch.device(args[0])
+                if len(args) > 1 and isinstance(args[1], torch.dtype):
+                    target_dtype = args[1]
             elif isinstance(args[0], torch.dtype):
-                pass  # dtype only, no device change
-        if 'device' in kwargs:
+                target_dtype = args[0]
+            elif isinstance(args[0], Tensor):
+                target_device = args[0].device
+                target_dtype = args[0].dtype
+        if kwargs.get('device') is not None:
             target_device = torch.device(kwargs['device'])
+        if kwargs.get('dtype') is not None:
+            target_dtype = kwargs['dtype']
 
         # Validate device if we're moving
         if target_device is not None and self.allowed_devices is not None:
@@ -190,6 +207,14 @@ class TorchComponent(nn.Module, BaseComponent):
                 raise ValueError(
                     f"TorchComponent '{self.name}' cannot move to {target_device}. "
                     f"Allowed devices: {self.allowed_devices}"
+                )
+
+        # Validate dtype if strict_dtype is locked
+        if target_dtype is not None and self.strict_dtype is not None:
+            if target_dtype != self.strict_dtype:
+                raise ValueError(
+                    f"TorchComponent '{self.name}' cannot cast to {target_dtype}, "
+                    f"strict_dtype requires {self.strict_dtype}"
                 )
 
         # Warn on uncontrolled movement

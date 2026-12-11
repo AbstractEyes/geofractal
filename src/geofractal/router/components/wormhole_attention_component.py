@@ -209,8 +209,8 @@ class CantorRoutingBias(nn.Module):
             # Raw count (all levels equal weight)
             alignment = matches.sum(dim=-1).float()  # (P, P)
 
-        # Mask self-connections
-        alignment.fill_diagonal_(-1e9)
+        # Mask self-connections with -inf (fp16-safe)
+        alignment.fill_diagonal_(float('-inf'))
 
         return alignment
 
@@ -251,7 +251,8 @@ class CantorRoutingBias(nn.Module):
         else:
             alignment = matches.sum(dim=-1).float()
 
-        alignment.fill_diagonal_(-1e9)
+        alignment = alignment.to(dtype=self._base_bias.dtype)
+        alignment.fill_diagonal_(float('-inf'))
 
         return alignment
 
@@ -271,32 +272,39 @@ class LegacyCantorBias(nn.Module):
         self.grid_size = int(math.sqrt(num_positions))
         self.grid_aware = grid_aware
 
-        bias = self._build_cantor_bias()
+        bias = self._build_cantor_bias(num_positions)
         self.register_buffer('_base_bias', bias)
 
-    def _build_cantor_bias(self) -> Tensor:
+    def _build_cantor_bias(
+        self,
+        P: int,
+        device: Optional[torch.device] = None,
+        dtype: torch.dtype = torch.float32,
+    ) -> Tensor:
         """Original Cantor pairing distance."""
-        P, G = self.num_positions, self.grid_size
+        G = int(math.sqrt(P))
 
         if self.grid_aware and G * G == P:
-            x = torch.arange(P) % G
-            y = torch.arange(P) // G
+            x = torch.arange(P, device=device) % G
+            y = torch.arange(P, device=device) // G
             z = ((x + y) * (x + y + 1)) // 2 + y
         else:
-            z = torch.arange(P)
+            z = torch.arange(P, device=device)
 
         z = z.float() / z.max().clamp(min=1)
 
         dist = (z.unsqueeze(0) - z.unsqueeze(1)).abs()
-        affinity = 1.0 - dist
-        affinity.fill_diagonal_(-1e9)
+        affinity = (1.0 - dist).to(dtype=dtype)
+        affinity.fill_diagonal_(float('-inf'))
 
         return affinity
 
     def forward(self, P: Optional[int] = None) -> Tensor:
         if P is None or P == self.num_positions:
             return self._base_bias
-        return self._base_bias[:P, :P]
+        if P < self.num_positions:
+            return self._base_bias[:P, :P]
+        return self._build_cantor_bias(P, device=self._base_bias.device, dtype=self._base_bias.dtype)
 
 
 # =============================================================================
@@ -419,9 +427,9 @@ class WormholeAttentionComponent(TorchComponent):
 
         # Learnable Cantor scale
         if config.learnable_cantor_bias:
-            self.cantor_scale = nn.Parameter(torch.tensor(config.cantor_weight))
+            self.cantor_scale = nn.Parameter(torch.tensor(config.cantor_weight, dtype=torch.float32))
         else:
-            self.register_buffer('cantor_scale', torch.tensor(config.cantor_weight))
+            self.register_buffer('cantor_scale', torch.tensor(config.cantor_weight, dtype=torch.float32))
 
         # Local window mask
         self.local_mask = LocalWindowMask(
@@ -465,9 +473,11 @@ class WormholeAttentionComponent(TorchComponent):
         B, P, D = x.shape
 
         if self.mode == 'cantor':
-            # Pure geometric routing - no content
-            bias = self.cantor_bias(P)
-            return bias.unsqueeze(0).expand(B, -1, -1).clone()
+            # Pure geometric routing scaled by cantor_scale (keeping diagonal masked)
+            bias = self.cantor_bias(P).to(device=x.device, dtype=x.dtype)
+            eye = torch.eye(P, device=x.device, dtype=torch.bool)
+            scaled = (self.cantor_scale.to(dtype=x.dtype) * bias.masked_fill(eye, 0.0)).masked_fill(eye, float('-inf'))
+            return scaled.unsqueeze(0).expand(B, -1, -1).clone()
 
         # Content-based routing using ROUTER projections (not attention Q/K)
         q = F.normalize(self.route_q_proj(x), dim=-1)
@@ -477,14 +487,15 @@ class WormholeAttentionComponent(TorchComponent):
         scores = torch.bmm(q, k.transpose(1, 2))  # (B, P, P)
 
         if self.mode == 'hybrid':
-            # Add Cantor prior
-            bias = self.cantor_bias(P)
-            scores = scores + self.cantor_scale * bias.unsqueeze(0)
+            # Add Cantor prior (keep diagonal finite during multiplication, compute_routes masks it)
+            bias = self.cantor_bias(P).to(device=x.device, dtype=x.dtype)
+            eye = torch.eye(P, device=x.device, dtype=torch.bool)
+            scores = scores + self.cantor_scale.to(dtype=x.dtype) * bias.masked_fill(eye, 0.0).unsqueeze(0)
 
         elif self.mode == 'local':
-            # Apply local mask
-            mask = self.local_mask(P)
-            scores = scores.masked_fill(mask.unsqueeze(0), -1e9)
+            # Apply local mask (fp16-safe -inf)
+            mask = self.local_mask(P).to(device=x.device)
+            scores = scores.masked_fill(mask.unsqueeze(0), float('-inf'))
 
         return scores
 
@@ -507,23 +518,45 @@ class WormholeAttentionComponent(TorchComponent):
         """
         B, P, D = x.shape
 
+        if P == 0:
+            empty_routes = torch.zeros(B, 0, 0, dtype=torch.long, device=x.device)
+            empty_weights = torch.zeros(B, 0, 0, dtype=x.dtype, device=x.device)
+            self._cached_routes = empty_routes
+            self._cached_weights = empty_weights
+            if return_scores:
+                return empty_routes, empty_weights, torch.zeros(B, 0, 0, dtype=x.dtype, device=x.device)
+            return empty_routes, empty_weights
+
         # Compute scores
         scores = self.compute_routing_scores(x)
 
-        # Mask self-connections
+        # Mask self-connections with -inf (fp16-safe)
         eye_mask = torch.eye(P, device=x.device, dtype=torch.bool)
-        scores = scores.masked_fill(eye_mask.unsqueeze(0), -1e9)
+        scores = scores.masked_fill(eye_mask.unsqueeze(0), float('-inf'))
 
         # Top-K selection
-        K = min(self.num_wormholes, P - 1)
+        K = max(0, min(self.num_wormholes, P - 1))
+        if K == 0:
+            empty_routes = torch.zeros(B, P, 0, dtype=torch.long, device=x.device)
+            empty_weights = torch.zeros(B, P, 0, dtype=x.dtype, device=x.device)
+            self._cached_routes = empty_routes
+            self._cached_weights = empty_weights
+            if return_scores:
+                return empty_routes, empty_weights, scores
+            return empty_routes, empty_weights
+
         topk_scores, routes = torch.topk(
             scores / self.config.temperature,
             K,
             dim=-1,
         )
 
-        # Normalize weights
-        weights = F.softmax(topk_scores, dim=-1)
+        # Guard rows where all top-K entries are -inf (e.g. local_window == 0)
+        valid_topk = torch.isfinite(topk_scores)
+        all_invalid = ~valid_topk.any(dim=-1, keepdim=True)
+        safe_topk = torch.where(all_invalid, torch.zeros_like(topk_scores), topk_scores)
+        weights = F.softmax(safe_topk, dim=-1)
+        weights = torch.where(all_invalid, torch.zeros_like(weights), weights)
 
         # Cache detached tensors for inspection without leaking autograd graph
         self._cached_routes = routes.detach()
@@ -626,14 +659,43 @@ class WormholeAttentionComponent(TorchComponent):
             P = S
 
         # === COMPUTE ROUTES (on patches only) ===
-        routes, route_weights = self.compute_routes(x_patches)  # (B, P, K), (B, P, K)
+        routes, route_weights, raw_scores = self.compute_routes(x_patches, return_scores=True)
         K = routes.shape[-1]
+
+        # Track valid (finite) route slots so masked out-of-window neighbors never leak attention
+        if P > 0 and K > 0:
+            gathered_route_scores = torch.gather(raw_scores, -1, routes)
+            valid_routes = torch.isfinite(gathered_route_scores)  # (B, P, K)
+        else:
+            valid_routes = None
 
         # === QKV PROJECTION ===
         # Full sequence for Q, K, V
         qkv = self.qkv_proj(x)  # (B, S, 3*H*Dh)
         qkv = qkv.view(B, S, 3, H, Dh).permute(2, 0, 3, 1, 4)  # (3, B, H, S, Dh)
         Q, K_full, V = qkv.unbind(0)  # Each: (B, H, S, Dh)
+
+        min_route_w = math.exp(-10.0)
+
+        def _sparse_attend(q_sub: Tensor, k_sub: Tensor, v_sub: Tensor) -> Tensor:
+            if P == 0 or K == 0:
+                return torch.zeros(B, H, P, Dh, device=x.device, dtype=x.dtype)
+            k_g = self.gather_multihead(k_sub, routes)
+            v_g = self.route_dropout(self.gather_multihead(v_sub, routes))
+            s_scores = torch.einsum('bhpd,bhpkd->bhpk', q_sub, k_g) * self.scale
+            # Clamp BEFORE log so zero-weight entries have finite gradients (no 0 * inf NaN)
+            route_log_w = torch.log(route_weights.clamp(min=min_route_w)).unsqueeze(1)
+            s_scores = s_scores + route_log_w
+            if valid_routes is not None:
+                vr = valid_routes.unsqueeze(1)  # (B, 1, P, K)
+                all_invalid = ~vr.any(dim=-1, keepdim=True)
+                s_scores = s_scores.masked_fill(~(vr | all_invalid), float('-inf'))
+                attn_w = F.softmax(s_scores, dim=-1)
+                attn_w = attn_w.masked_fill(all_invalid, 0.0)
+            else:
+                attn_w = F.softmax(s_scores, dim=-1)
+            attn_w = self.attn_dropout(attn_w)
+            return torch.einsum('bhpk,bhpkd->bhpd', attn_w, v_g)
 
         if skip_first:
             # === CLS ATTENTION (dense to all positions) ===
@@ -645,54 +707,13 @@ class WormholeAttentionComponent(TorchComponent):
 
             out_cls = torch.einsum('bhqk,bhkd->bhqd', attn_cls, V)  # (B, H, 1, Dh)
 
-            # === PATCH ATTENTION (sparse via wormholes) ===
-            Q_patches = Q[:, :, 1:, :]  # (B, H, P, Dh)
-            K_patches = K_full[:, :, 1:, :]  # (B, H, P, Dh)
-            V_patches = V[:, :, 1:, :]  # (B, H, P, Dh)
-
-            # Gather K and V at wormhole destinations
-            K_gathered = self.gather_multihead(K_patches, routes)  # (B, H, P, K, Dh)
-            V_gathered = self.gather_multihead(V_patches, routes)  # (B, H, P, K, Dh)
-
-            # Apply route dropout (TopologicalDropout hook)
-            V_gathered = self.route_dropout(V_gathered)
-
-            # Sparse attention scores: Q @ K_gathered
-            scores_patches = torch.einsum('bhpd,bhpkd->bhpk', Q_patches, K_gathered) * self.scale
-
-            # === ROUTE WEIGHT INJECTION ===
-            # This is the key DavidBeans behavior: router confidence affects attention
-            route_log_weights = route_weights.unsqueeze(1).log().clamp(min=-10)  # (B, 1, P, K)
-            scores_patches = scores_patches + route_log_weights
-
-            attn_patches = F.softmax(scores_patches, dim=-1)
-            attn_patches = self.attn_dropout(attn_patches)
-
-            out_patches = torch.einsum('bhpk,bhpkd->bhpd', attn_patches, V_gathered)  # (B, H, P, Dh)
-
-            # Combine CLS and patches
-            out = torch.cat([out_cls, out_patches], dim=2)  # (B, H, S, Dh)
-
+            if P > 0:
+                out_patches = _sparse_attend(Q[:, :, 1:, :], K_full[:, :, 1:, :], V[:, :, 1:, :])
+                out = torch.cat([out_cls, out_patches], dim=2)  # (B, H, S, Dh)
+            else:
+                out = out_cls
         else:
-            # === ALL SPARSE (no CLS) ===
-            # Gather K and V at wormhole destinations
-            K_gathered = self.gather_multihead(K_full, routes)  # (B, H, P, K, Dh)
-            V_gathered = self.gather_multihead(V, routes)  # (B, H, P, K, Dh)
-
-            # Apply route dropout
-            V_gathered = self.route_dropout(V_gathered)
-
-            # Sparse attention
-            scores = torch.einsum('bhpd,bhpkd->bhpk', Q, K_gathered) * self.scale
-
-            # Route weight injection
-            route_log_weights = route_weights.unsqueeze(1).log().clamp(min=-10)
-            scores = scores + route_log_weights
-
-            attn = F.softmax(scores, dim=-1)
-            attn = self.attn_dropout(attn)
-
-            out = torch.einsum('bhpk,bhpkd->bhpd', attn, V_gathered)  # (B, H, P, Dh)
+            out = _sparse_attend(Q, K_full, V)
 
         # Reshape and project
         out = out.transpose(1, 2).reshape(B, S, H * Dh)  # (B, S, H*Dh)
@@ -707,40 +728,45 @@ class WormholeAttentionComponent(TorchComponent):
     # UTILITIES
     # =========================================================================
 
-    def get_routing_stats(self, x: Tensor) -> Dict[str, Tensor]:
+    def get_routing_stats(self, x: Tensor, skip_first: Optional[bool] = None) -> Dict[str, Tensor]:
         """Get statistics about routing patterns."""
-        # Extract patches if CLS present
-        if x.shape[1] > self.config.num_positions:
-            x_patches = x[:, 1:, :]
-        else:
-            x_patches = x
+        if skip_first is None:
+            skip_first = x.shape[1] == self.config.num_positions + 1
+        x_patches = x[:, 1:, :] if skip_first else x
 
         routes, weights, scores = self.compute_routes(x_patches, return_scores=True)
 
         B, P, K = routes.shape
+        device = x.device
 
         # Route diversity: how many unique destinations per position
-        unique_per_pos = torch.tensor([
-            len(routes[b, p].unique())
-            for b in range(B)
-            for p in range(P)
-        ], dtype=torch.float32).mean()
+        if B > 0 and P > 0 and K > 0:
+            unique_per_pos = torch.tensor(
+                [len(routes[b, p].unique()) for b in range(B) for p in range(P)],
+                dtype=torch.float32,
+                device=device,
+            ).mean()
+        else:
+            unique_per_pos = torch.tensor(0.0, dtype=torch.float32, device=device)
 
         # Weight entropy
-        weight_entropy = -(weights * weights.clamp_min(1e-10).log()).sum(-1).mean()
-
-        # Score range
-        valid_scores = scores.masked_fill(
-            torch.eye(P, device=x.device, dtype=torch.bool).unsqueeze(0),
-            float('nan')
+        weight_entropy = (
+            -(weights * weights.clamp_min(1e-10).log()).sum(-1).mean()
+            if K > 0
+            else torch.tensor(0.0, dtype=x.dtype, device=device)
         )
+
+        # Score range (exclude diagonal and -inf masked entries)
+        finite_scores = scores[torch.isfinite(scores)]
+        score_mean = finite_scores.mean() if finite_scores.numel() > 0 else torch.tensor(0.0, device=device)
+        score_std = finite_scores.std() if finite_scores.numel() > 1 else torch.tensor(0.0, device=device)
 
         return {
             'unique_routes_per_pos': unique_per_pos,
             'weight_entropy': weight_entropy,
-            'score_mean': valid_scores.nanmean(),
-            'score_std': valid_scores[~valid_scores.isnan()].std() if (~valid_scores.isnan()).any() else torch.tensor(0.0),
-            'num_wormholes': torch.tensor(K, dtype=torch.float32),
+            'score_mean': score_mean,
+            'score_std': score_std,
+            'num_wormholes': torch.tensor(K, dtype=torch.float32, device=device),
         }
 
     def _set_param_grad(self, param_names: List[str], requires_grad: bool) -> None:
@@ -886,16 +912,20 @@ def create_wormhole_attention(
     **kwargs,
 ) -> WormholeAttentionComponent:
     """Factory function for WormholeAttentionComponent."""
+    torch_keys = {'uuid', 'strict', 'strict_dtype', 'home_device', 'allowed_devices'}
+    torch_kwargs = {k: v for k, v in kwargs.items() if k in torch_keys}
+    config_kwargs = {k: v for k, v in kwargs.items() if k not in torch_keys}
+    head_dim = config_kwargs.pop('head_dim', dim // num_heads)
     config = WormholeAttentionConfig(
         dim=dim,
         num_heads=num_heads,
-        head_dim=dim // num_heads,
+        head_dim=head_dim,
         num_positions=num_positions,
         num_wormholes=num_wormholes,
         mode=mode,
-        **kwargs,
+        **config_kwargs,
     )
-    return WormholeAttentionComponent(name, config)
+    return WormholeAttentionComponent(name, config, **torch_kwargs)
 
 
 # =============================================================================

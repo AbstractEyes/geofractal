@@ -152,11 +152,14 @@ class DualEmbedding(BaseEmbedding):
             # Interpret as complex: primary=real, secondary=imag
             # (a + bi)(c + di) = (ac - bd) + (ad + bc)i
             half = self.embed_dim // 2
-            p1, p2 = primary[..., :half], primary[..., half:]
-            s1, s2 = secondary[..., :half], secondary[..., half:]
+            p1, p2 = primary[..., :half], primary[..., half:2 * half]
+            s1, s2 = secondary[..., :half], secondary[..., half:2 * half]
 
             out1 = p1 * s1 - p2 * s2
             out2 = p1 * s2 + p2 * s1
+            if 2 * half < self.embed_dim:
+                tail = primary[..., 2 * half:] * secondary[..., 2 * half:]
+                return torch.cat([out1, out2, tail], dim=-1)
             return torch.cat([out1, out2], dim=-1)
 
         else:
@@ -356,7 +359,7 @@ class TriEmbedding(BaseEmbedding):
             return self.augment(alpha, beta, gamma)
         elif mode == 'both':
             modulated = self.modulate(alpha, beta, gamma)
-            return self.augment(modulated, modulated, modulated)
+            return self.augment(modulated, beta, gamma)
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
@@ -423,9 +426,9 @@ class QuadEmbedding(BaseEmbedding):
         """
         if self._modulation_mode == 'quaternion':
             # Quaternion multiplication: q1 * q2 using all 4 quarters of each tensor
-            # q1 = (w0, x0, y0, z0) from first half; q2 = (w1, x1, y1, z1) from second half
             d = self.embed_dim // 4
-            half = 2 * d
+            if d == 0:
+                return w * x * y * z
 
             # Pairwise Hamilton products across the two halves so no channels are discarded
             w1, x1, y1, z1 = w[..., :d], x[..., :d], y[..., :d], z[..., :d]
@@ -442,7 +445,10 @@ class QuadEmbedding(BaseEmbedding):
             out_y = a_w*b_y - a_x*b_z + a_y*b_w + a_z*b_x
             out_z = a_w*b_z + a_x*b_y - a_y*b_x + a_z*b_w
 
-            return torch.cat([out_w, out_x, out_y, out_z], dim=-1)
+            parts = [out_w, out_x, out_y, out_z]
+            if 4 * d < self.embed_dim:
+                parts.append(w[..., 4*d:] * x[..., 4*d:] * y[..., 4*d:] * z[..., 4*d:])
+            return torch.cat(parts, dim=-1)
 
         elif self._modulation_mode == 'hadamard':
             return w * x * y * z
@@ -521,7 +527,7 @@ class QuadEmbedding(BaseEmbedding):
             return self.augment(w, x, y, z)
         elif mode == 'both':
             modulated = self.modulate(w, x, y, z)
-            return self.augment(modulated, modulated, modulated, modulated)
+            return self.augment(modulated, x, y, z)
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
@@ -556,7 +562,7 @@ class SinusoidalEmbedding(BaseEmbedding):
 
     def __init__(self, name: str, embed_dim: int, max_period: float = 10000.0):
         super().__init__(name, embed_dim)
-        half = embed_dim // 2
+        half = max(1, embed_dim // 2)
         freqs = torch.exp(-math.log(max_period) * torch.arange(half) / half)
         self.register_buffer('freqs', freqs)
 
@@ -571,8 +577,14 @@ class SinusoidalEmbedding(BaseEmbedding):
         return x + augmentation
 
     def embed(self, x: Tensor) -> Tensor:
-        angles = x.float().unsqueeze(-1) * self.freqs
-        return torch.cat([angles.sin(), angles.cos()], dim=-1)
+        angles = x.to(dtype=self.freqs.dtype).unsqueeze(-1) * self.freqs
+        emb = torch.cat([angles.sin(), angles.cos()], dim=-1)
+        if emb.shape[-1] > self.embed_dim:
+            emb = emb[..., :self.embed_dim]
+        elif emb.shape[-1] < self.embed_dim:
+            pad = torch.zeros(*emb.shape[:-1], self.embed_dim - emb.shape[-1], device=emb.device, dtype=emb.dtype)
+            emb = torch.cat([emb, pad], dim=-1)
+        return emb
 
 
 class RotaryEmbedding(BaseEmbedding):
@@ -589,6 +601,12 @@ class RotaryEmbedding(BaseEmbedding):
         inv_freq = 1.0 / (theta ** (torch.arange(0, embed_dim, 2).float() / embed_dim))
         inv_freq = inv_freq * theta_scale
         self.register_buffer('inv_freq', inv_freq)
+        self._cos_cache = None
+        self._sin_cache = None
+        self._cache_len = 0
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
         self._cos_cache = None
         self._sin_cache = None
         self._cache_len = 0
@@ -671,7 +689,7 @@ class DualContentPositionEmbedding(DualEmbedding):
         super().__init__(name, embed_dim, modulation, augmentation)
         self.content = nn.Embedding(num_embeddings, embed_dim)
 
-        half = embed_dim // 2
+        half = max(1, embed_dim // 2)
         freqs = torch.exp(-math.log(max_period) * torch.arange(half) / half)
         self.register_buffer('freqs', freqs)
 
@@ -679,12 +697,22 @@ class DualContentPositionEmbedding(DualEmbedding):
         return self.content(x)
 
     def embed_secondary(self, x: Tensor) -> Tensor:
-        # Generate positions from sequence length
-        positions = torch.arange(x.shape[-1], device=x.device)
-        angles = positions.float().unsqueeze(-1) * self.freqs
+        # Generate positions from sequence length in module's dtype
+        seq_len = x.shape[-1]
+        positions = torch.arange(seq_len, device=self.freqs.device, dtype=self.freqs.dtype)
+        angles = positions.unsqueeze(-1) * self.freqs
         pos_emb = torch.cat([angles.sin(), angles.cos()], dim=-1)
-        # Broadcast to batch
-        return pos_emb.unsqueeze(0).expand(x.shape[0], -1, -1)
+        if pos_emb.shape[-1] > self.embed_dim:
+            pos_emb = pos_emb[..., :self.embed_dim]
+        elif pos_emb.shape[-1] < self.embed_dim:
+            pad = torch.zeros(seq_len, self.embed_dim - pos_emb.shape[-1], device=pos_emb.device, dtype=pos_emb.dtype)
+            pos_emb = torch.cat([pos_emb, pad], dim=-1)
+        # Broadcast cleanly to arbitrary leading batch/channel dims (*x.shape[:-1], L, D)
+        lead_shape = x.shape[:-1]
+        if len(lead_shape) == 0:
+            return pos_emb
+        view_shape = (1,) * len(lead_shape) + (seq_len, self.embed_dim)
+        return pos_emb.view(view_shape).expand(*lead_shape, seq_len, self.embed_dim)
 
 
 class TriFrequencyEmbedding(TriEmbedding):
@@ -700,14 +728,20 @@ class TriFrequencyEmbedding(TriEmbedding):
     ):
         super().__init__(name, embed_dim, modulation, augmentation)
 
-        half = embed_dim // 2
+        half = max(1, embed_dim // 2)
         for period, label in zip(max_periods, ['low', 'mid', 'high']):
             freqs = torch.exp(-math.log(period) * torch.arange(half) / half)
             self.register_buffer(f'freqs_{label}', freqs)
 
     def _sinusoidal(self, x: Tensor, freqs: Tensor) -> Tensor:
-        angles = x.float().unsqueeze(-1) * freqs
-        return torch.cat([angles.sin(), angles.cos()], dim=-1)
+        angles = x.to(dtype=freqs.dtype).unsqueeze(-1) * freqs
+        emb = torch.cat([angles.sin(), angles.cos()], dim=-1)
+        if emb.shape[-1] > self.embed_dim:
+            emb = emb[..., :self.embed_dim]
+        elif emb.shape[-1] < self.embed_dim:
+            pad = torch.zeros(*emb.shape[:-1], self.embed_dim - emb.shape[-1], device=emb.device, dtype=emb.dtype)
+            emb = torch.cat([emb, pad], dim=-1)
+        return emb
 
     def embed_alpha(self, x: Tensor) -> Tensor:
         return self._sinusoidal(x, self.freqs_low)

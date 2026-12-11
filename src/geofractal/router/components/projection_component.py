@@ -320,9 +320,9 @@ class ScaleProjection(ProjectionComponent):
 
         self.per_feature = per_feature
         if per_feature:
-            self.scale = nn.Parameter(torch.full((features,), init_scale))
+            self.scale = nn.Parameter(torch.full((features,), init_scale, dtype=torch.float32))
         else:
-            self.scale = nn.Parameter(torch.tensor(init_scale))
+            self.scale = nn.Parameter(torch.tensor(init_scale, dtype=torch.float32))
 
     def project(self, x: Tensor) -> Tensor:
         return x * self.scale

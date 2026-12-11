@@ -173,6 +173,8 @@ class CosineSimilarityAuxiliary(BaseAux):
     ):
         super().__init__("cosine_aux", num_inputs, in_features, aux_dim, **kwargs)
 
+        if num_inputs < 2:
+            raise ValueError(f"CosineSimilarityAuxiliary requires num_inputs >= 2, got {num_inputs}")
         num_pairs = num_inputs * (num_inputs - 1) // 2
         self.proj = nn.Linear(num_pairs, aux_dim)
 
@@ -205,6 +207,8 @@ class DotProductAuxiliary(BaseAux):
     ):
         super().__init__("dot_aux", num_inputs, in_features, aux_dim, **kwargs)
 
+        if num_inputs < 2:
+            raise ValueError(f"DotProductAuxiliary requires num_inputs >= 2, got {num_inputs}")
         num_pairs = num_inputs * (num_inputs - 1) // 2
         self.proj = nn.Linear(num_pairs, aux_dim)
         self.scale = 1.0 / math.sqrt(in_features)
@@ -250,14 +254,15 @@ class MagnitudeRatioAuxiliary(BaseAux):
         self.proj = nn.Linear(num_features, aux_dim)
 
     def forward(self, *inputs: Tensor) -> Tensor:
-        # Compute magnitudes
+        # Compute magnitudes (fp16-safe eps)
         mags = [x.norm(dim=-1, keepdim=True) for x in inputs]
+        eps = max(1e-8, float(torch.finfo(inputs[0].dtype).eps)) if inputs[0].is_floating_point() else 1e-8
 
         # Compute log ratios (stable)
         ratios = []
         for i in range(len(inputs)):
             for j in range(i + 1, len(inputs)):
-                ratio = torch.log((mags[i] + 1e-8) / (mags[j] + 1e-8))
+                ratio = torch.log((mags[i] + eps) / (mags[j] + eps))
                 ratios.append(ratio)
 
         # Combine: [B, N + N*(N-1)/2]
@@ -294,7 +299,10 @@ class CrossVarianceAuxiliary(BaseAux):
         stacked = torch.stack(inputs, dim=1)
 
         # Compute statistics across inputs (dim=1), then mean over features
-        var = stacked.var(dim=1).mean(dim=-1, keepdim=True)
+        if stacked.shape[1] > 1:
+            var = stacked.var(dim=1).mean(dim=-1, keepdim=True)
+        else:
+            var = torch.zeros(stacked.shape[0], 1, device=stacked.device, dtype=stacked.dtype)
         mean = stacked.mean(dim=1).mean(dim=-1, keepdim=True)
         min_val = stacked.min(dim=1)[0].mean(dim=-1, keepdim=True)
         max_val = stacked.max(dim=1)[0].mean(dim=-1, keepdim=True)
@@ -325,10 +333,10 @@ class EntropyAuxiliary(BaseAux):
     def forward(self, *inputs: Tensor) -> Tensor:
         entropies = []
         for inp in inputs:
-            # Softmax to get pseudo-probabilities
-            probs = F.softmax(inp, dim=-1)
-            # Entropy: -sum(p * log(p))
-            entropy = -(probs * (probs + 1e-8).log()).sum(dim=-1, keepdim=True)
+            # Compute softmax entropy in float32 via log_softmax to avoid fp16 0 * -inf NaN
+            log_probs = F.log_softmax(inp.float(), dim=-1)
+            probs = log_probs.exp()
+            entropy = -(probs * log_probs).sum(dim=-1, keepdim=True).to(inp.dtype)
             entropies.append(entropy)
 
         features = torch.cat(entropies, dim=-1)
@@ -430,7 +438,7 @@ class GeometricAuxiliary(BaseAux):
     Cayley-Menger Formula:
         For N points, build (N+1)×(N+1) matrix:
         M[0, 1:] = 1, M[1:, 0] = 1, M[1:, 1:] = dist²
-        Volume² = (-1)^(N+1) × det(M) / (2^N × (N!)²)
+        Volume² = (-1)^N × det(M) / (2^(N-1) × ((N-1)!)²)
         For N=5 (pentachoron): divisor = 9216.0
 
     Experimental result: 88.05% at aux_dim=32 (tied for best)
@@ -461,6 +469,9 @@ class GeometricAuxiliary(BaseAux):
     ):
         super().__init__("geometric_aux", num_inputs, in_features, aux_dim, **kwargs)
 
+        if num_inputs < 2:
+            raise ValueError(f"GeometricAuxiliary requires num_inputs >= 2, got {num_inputs}")
+
         self.sample_dim = sample_dim
         self.use_roles = use_roles
 
@@ -486,7 +497,7 @@ class GeometricAuxiliary(BaseAux):
 
     def _compute_cayley_menger_volume(self, points: Tensor) -> Tensor:
         """
-        Compute true Cayley-Menger volume.
+        Compute true Cayley-Menger volume (fp16/bf16-safe via float32 linalg.det).
 
         Args:
             points: [B, N, D] - N points in D dimensions
@@ -495,13 +506,15 @@ class GeometricAuxiliary(BaseAux):
             Volume [B, 1]
         """
         B, N, D = points.shape
+        orig_dtype = points.dtype
+        pts = points.float() if orig_dtype in (torch.float16, torch.bfloat16) else points
 
         # Pairwise squared distances: [B, N, N]
-        diff = points.unsqueeze(2) - points.unsqueeze(1)
+        diff = pts.unsqueeze(2) - pts.unsqueeze(1)
         dist_sq = (diff * diff).sum(dim=-1)
 
         # Build Cayley-Menger matrix: [B, N+1, N+1]
-        M = torch.zeros(B, N + 1, N + 1, device=points.device, dtype=points.dtype)
+        M = torch.zeros(B, N + 1, N + 1, device=pts.device, dtype=pts.dtype)
         M[:, 0, 1:] = 1.0
         M[:, 1:, 0] = 1.0
         M[:, 1:, 1:] = dist_sq
@@ -518,7 +531,7 @@ class GeometricAuxiliary(BaseAux):
 
         # Volume² = (-1)^N * det / divisor (clamped for numerical stability)
         volume_sq = (sign * det / divisor).clamp(min=0.0)
-        volume = volume_sq.sqrt()
+        volume = volume_sq.sqrt().to(orig_dtype)
 
         return volume.unsqueeze(-1)
 
@@ -567,7 +580,7 @@ class GeometricAuxiliary(BaseAux):
         for i in range(len(inputs)):
             for j in range(i + 1, len(inputs)):
                 cos = F.cosine_similarity(inputs[i], inputs[j], dim=-1, eps=1e-8)
-                angle = torch.acos(cos.clamp(-1 + 1e-7, 1 - 1e-7))
+                angle = torch.acos(cos.clamp(-1 + 1e-6, 1 - 1e-6))
                 angles.append(angle.unsqueeze(-1))
 
         return torch.cat(angles, dim=-1)
@@ -647,22 +660,27 @@ class CantorStaircaseAuxiliary(BaseAux):
         self.proj = nn.Linear(num_features, aux_dim)
 
     def _cantor_value(self, x: Tensor, depth: int) -> Tensor:
-        """Compute Cantor staircase value for x in [0, 1]."""
-        # Normalize to [0, 1]
-        x = torch.sigmoid(x)
+        """Compute exact continuous, piecewise-differentiable, monotonic Cantor staircase in [0, 1]."""
+        # Map real input into [0, 1]
+        u = torch.sigmoid(x)
 
-        result = torch.zeros_like(x)
+        result = torch.zeros_like(u)
+        active = torch.ones_like(u)
         for d in range(depth):
-            # Which third are we in?
-            third = (x * 3).floor().clamp(0, 2)
+            t = u * 3.0
+            in_mid = (t >= 1.0) & (t <= 2.0)
+            in_right = t > 2.0
 
-            # Cantor function: 0->0, 1->0.5, 2->1 (scaled by 2^-d)
-            contribution = (third / 2) * (0.5 ** d)
-            result = result + contribution
+            weight = 0.5 ** (d + 1)
+            # Middle plateau and right third both contribute 0.5^(d+1);
+            # middle plateau halts recursion so output stays exact and monotonic.
+            step_contrib = torch.where(in_mid | in_right, weight, 0.0)
+            result = result + active * step_contrib
+            active = torch.where(in_mid, torch.zeros_like(active), active)
+            u = torch.where(in_right, (t - 2.0).clamp(0.0, 1.0), t.clamp(0.0, 1.0))
 
-            # Recurse into the third
-            x = (x * 3) - third
-
+        # Linearly interpolate remaining active intervals so C_d(0)=0, C_d(1)=1 continuously
+        result = result + active * (0.5 ** depth) * u
         return result
 
     def forward(self, *inputs: Tensor) -> Tensor:
@@ -706,6 +724,9 @@ class WalkerPathAuxiliary(BaseAux):
     ):
         super().__init__("walker_path_aux", num_inputs, in_features, aux_dim, **kwargs)
 
+        if num_inputs < 2:
+            raise ValueError(f"WalkerPathAuxiliary requires num_inputs >= 2, got {num_inputs}")
+
         self.num_steps = num_steps
 
         # For each pair: endpoint similarity + num_steps path similarities
@@ -715,7 +736,7 @@ class WalkerPathAuxiliary(BaseAux):
 
     def forward(self, *inputs: Tensor) -> Tensor:
         features = []
-        ts = torch.linspace(0, 1, self.num_steps, device=inputs[0].device)
+        ts = torch.linspace(0, 1, self.num_steps, device=inputs[0].device, dtype=inputs[0].dtype)
 
         for i in range(len(inputs)):
             for j in range(i + 1, len(inputs)):

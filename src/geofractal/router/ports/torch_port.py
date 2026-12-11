@@ -115,7 +115,7 @@ class TorchPort(BasePort):
 
     def to(
         self,
-        device: Optional[Union[str, torch.device]] = None,
+        device: Optional[Union[str, torch.device, torch.dtype]] = None,
         dtype: Optional[torch.dtype] = None,
     ) -> 'TorchPort':
         """
@@ -124,12 +124,16 @@ class TorchPort(BasePort):
         Updates target and moves model if loaded.
 
         Args:
-            device: Target device.
+            device: Target device (or positional dtype).
             dtype: Target dtype.
 
         Returns:
             Self for chaining.
         """
+        if isinstance(device, torch.dtype):
+            dtype = device
+            device = None
+
         if device is not None:
             self._device = torch.device(device) if isinstance(device, str) else device
         if dtype is not None:
@@ -216,11 +220,11 @@ class TorchPort(BasePort):
     # INTROSPECTION
     # =========================================================================
 
-    def num_parameters(self, trainable_only: bool = False) -> int:
+    def num_parameters(self, trainable_only: bool = False, only_trainable: bool = False) -> int:
         """Count encoder parameters."""
         if self._model is None:
             return 0
-        if trainable_only:
+        if trainable_only or only_trainable:
             return sum(p.numel() for p in self._model.parameters() if p.requires_grad)
         return sum(p.numel() for p in self._model.parameters())
 

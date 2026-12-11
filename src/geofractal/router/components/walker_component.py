@@ -124,12 +124,12 @@ class ConfigurableWalker:
 
         # Ensure alphas on correct device
         alphas = alphas.to(device=device, dtype=dtype)
+        S = alphas.shape[-1]
 
         # Handle dimensions
         if a.dim() == 2:
             # [B, D] → compute stepped [B, S, D]
             B, D = a.shape
-            S = num_steps
 
             # Expand for vectorized blending
             a_exp = a.unsqueeze(1).expand(B, S, D)  # [B, S, D]
@@ -145,12 +145,11 @@ class ConfigurableWalker:
             stepped = self.blend(a_exp, b_exp, alpha_exp)  # [B, S, D]
 
             # Aggregate steps using configured aggregation utility → [B, D]
-            aggregated = self.aggregation(stepped.unsqueeze(2)).squeeze(1)  # [B, D]
+            aggregated = self.aggregation(stepped.unsqueeze(2), alphas=alphas).squeeze(1)  # [B, D]
 
         else:
             # [B, T, D] → compute stepped [B, S, T, D]
             B, T, D = a.shape
-            S = num_steps
 
             # Expand for vectorized blending
             a_exp = a.unsqueeze(1).expand(B, S, T, D)  # [B, S, T, D]
@@ -285,6 +284,9 @@ class WalkerInception(TorchComponent):
     ):
         super().__init__(name, uuid, **kwargs)
 
+        if aux_type in ('cosine', 'walker_path') and num_inputs < 2:
+            raise ValueError(f"WalkerInception(aux_type='{aux_type}') requires num_inputs >= 2, got {num_inputs}")
+
         self.in_features = in_features
         self.num_steps = num_steps
         self.num_inputs = num_inputs
@@ -379,7 +381,7 @@ class WalkerInception(TorchComponent):
 
         elif self.aux_type == 'walker_path':
             features = []
-            ts = torch.linspace(0, 1, self.num_steps, device=device)
+            ts = torch.linspace(0, 1, self.num_steps, device=device, dtype=dtype)
             for i in range(len(pooled)):
                 for j in range(i + 1, len(pooled)):
                     a, b = pooled[i], pooled[j]
@@ -492,19 +494,22 @@ class WalkerFusion(TorchComponent):
         self.walker = create_walker(preset, **walker_config)
 
         # === Optional Inception (learnable, None by default) ===
+        if inception is not None and inception.num_inputs != 2:
+            raise ValueError(
+                f"WalkerFusion pairwise walking requires inception.num_inputs == 2, got {inception.num_inputs}"
+            )
         self.inception = inception
 
         # === Optional Projections ===
         if project_inputs:
             self.input_proj = nn.Linear(in_features, self.hidden_dim)
+            walk_dim = self.hidden_dim
         else:
             self.input_proj = None
+            walk_dim = in_features
 
-        if project_output or self.out_features != in_features:
-            self.output_proj = nn.Linear(
-                self.hidden_dim if project_inputs else in_features,
-                self.out_features
-            )
+        if project_output or self.out_features != walk_dim:
+            self.output_proj = nn.Linear(walk_dim, self.out_features)
         else:
             self.output_proj = None
 
@@ -574,8 +579,8 @@ class WalkerFusion(TorchComponent):
             self._last_alphas = alphas.detach()
             self._last_agg_weights = agg_weights.detach()
 
-            # Walk with modulated schedule
-            stepped, _ = self.walker.walk(a, b, self.num_steps, alphas=alphas)
+            # Walk with modulated schedule (use alphas.shape[-1] in case inception.num_steps differs)
+            stepped, _ = self.walker.walk(a, b, alphas.shape[-1], alphas=alphas)
             self._last_stepped = stepped.detach()
 
             # Apply learned aggregation weights

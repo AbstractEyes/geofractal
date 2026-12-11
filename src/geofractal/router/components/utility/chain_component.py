@@ -249,6 +249,29 @@ class ChainComponent(TorchComponent):
             result[comp.name] = device
         return result
 
+    def to(self, *args, **kwargs):
+        """Move chain and keep per-module device dispatch targets synchronized."""
+        result = super().to(*args, **kwargs)
+        # Extract target device from standard nn.Module.to() signatures
+        device = kwargs.get('device', None)
+        if device is None and args:
+            first = args[0]
+            if isinstance(first, (torch.device, str)):
+                device = torch.device(first)
+            elif isinstance(first, torch.Tensor):
+                device = first.device
+        elif device is not None:
+            device = torch.device(device)
+
+        if device is not None:
+            self._chain_order = [
+                (kind, idx, device if kind == 'module' and dev is not None else dev)
+                for kind, idx, dev in self._chain_order
+            ]
+            if self.home_device is not None:
+                self.home_device = device
+        return result
+
     # =========================================================================
     # STATE DICT (PyTorch extra_state protocol)
     # =========================================================================
@@ -257,9 +280,17 @@ class ChainComponent(TorchComponent):
         """Serialize utility configs and device mapping via PyTorch extra_state."""
         utility_state = {}
         for i, util in enumerate(self._chain_utilities):
+            if isinstance(util, BaseUtility):
+                cfg = util.config
+                if type(util).state_dict is not BaseComponent.state_dict:
+                    cfg = {**cfg, **util.state_dict()}
+            elif hasattr(util, 'state_dict'):
+                cfg = util.state_dict()
+            else:
+                cfg = {}
             utility_state[f"utility_{i}"] = {
                 'name': util.name,
-                'config': util.state_dict() if hasattr(util, 'state_dict') else {},
+                'config': cfg,
             }
 
         order_serializable = [
@@ -278,8 +309,15 @@ class ChainComponent(TorchComponent):
         utility_state = state.get('_chain_utilities_state', {})
         for i, util in enumerate(self._chain_utilities):
             key = f"utility_{i}"
-            if key in utility_state and hasattr(util, 'load_state_dict'):
-                util.load_state_dict(utility_state[key].get('config', {}))
+            if key in utility_state:
+                cfg = utility_state[key].get('config', {})
+                if isinstance(util, BaseUtility):
+                    if cfg:
+                        util.configure(**cfg)
+                    if type(util).load_state_dict is not BaseComponent.load_state_dict:
+                        util.load_state_dict(cfg)
+                elif hasattr(util, 'load_state_dict'):
+                    util.load_state_dict(cfg)
 
         saved_order = state.get('_chain_order')
         if saved_order is not None and len(saved_order) == len(self._chain_order):
@@ -287,6 +325,9 @@ class ChainComponent(TorchComponent):
                 (kind, idx, torch.device(dev) if dev else None)
                 for kind, idx, dev in saved_order
             ]
+            for kind, idx, target_device in self._chain_order:
+                if kind == 'module' and target_device is not None:
+                    self._chain_modules[idx].to(target_device)
 
     # =========================================================================
     # REPRESENTATION

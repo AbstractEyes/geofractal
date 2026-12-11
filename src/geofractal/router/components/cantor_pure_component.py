@@ -92,11 +92,14 @@ class CantorPositionEncoder(TorchComponent):
         self.tau = tau
         self.mode = mode
 
-        # Infer grid size for 2D
-        if grid_size is None and mode == '2d':
-            grid_size = int(math.sqrt(num_positions))
-            assert grid_size * grid_size == num_positions, \
-                f"num_positions must be perfect square for 2D mode, got {num_positions}"
+        # Infer and validate grid size for 2D
+        if mode == '2d':
+            if grid_size is None:
+                grid_size = int(math.sqrt(num_positions))
+            if grid_size * grid_size != num_positions:
+                raise ValueError(
+                    f"grid_size^2 ({grid_size * grid_size}) must equal num_positions ({num_positions}) in 2D mode"
+                )
         self.grid_size = grid_size
 
         # Precompute position features
@@ -249,12 +252,10 @@ class FourierContentEncoder(TorchComponent):
         self.include_input = include_input
         self.scale = scale
 
-        # Compute number of frequencies needed
+        # Compute number of frequencies needed (capped to avoid 2**freq float32 overflow)
         if num_frequencies is None:
-            # Each frequency produces 2 outputs (sin, cos)
-            # We need embed_dim outputs total
             num_frequencies = embed_dim // (2 * min(input_dim, 64))
-            num_frequencies = max(4, num_frequencies)
+            num_frequencies = max(4, min(num_frequencies, 24))
 
         self.num_frequencies = num_frequencies
 
@@ -273,11 +274,12 @@ class FourierContentEncoder(TorchComponent):
         gen.manual_seed(42)
 
         # Project to intermediate dimension, then expand with frequencies
-        intermediate_dim = min(self.input_dim, self.embed_dim // 2)
+        intermediate_dim = min(self.input_dim, max(1, self.embed_dim // 2))
 
-        # Random projection matrix
-        B = torch.randn(self.input_dim, intermediate_dim, generator=gen) * self.scale
-        B = B / B.norm(dim=0, keepdim=True)  # Normalize columns
+        # Normalize columns first, then apply scale so self.scale is preserved and scale=0 doesn't NaN
+        B = torch.randn(self.input_dim, intermediate_dim, generator=gen)
+        B = B / B.norm(dim=0, keepdim=True).clamp(min=1e-8)
+        B = B * self.scale
 
         return B
 
@@ -294,15 +296,23 @@ class FourierContentEncoder(TorchComponent):
         # Project through random basis
         projected = x @ self.projection  # [..., intermediate_dim]
 
-        # Apply multi-frequency sinusoidal encoding
+        # Apply multi-frequency sinusoidal encoding (cap octave exponent to avoid float32/fp16 inf)
         features = []
+        max_exp = 10.0 if projected.dtype == torch.float16 else 24.0
+        if self.num_frequencies > 1 and (self.num_frequencies - 1) > max_exp:
+            exps = [max_exp * i / (self.num_frequencies - 1) for i in range(self.num_frequencies)]
+        else:
+            exps = [float(freq) for freq in range(self.num_frequencies)]
 
-        for freq in range(self.num_frequencies):
-            scale = 2.0 ** freq * math.pi
+        for exp in exps:
+            scale = (2.0 ** exp) * math.pi
             features.append(torch.sin(projected * scale))
             features.append(torch.cos(projected * scale))
 
         output = torch.cat(features, dim=-1)  # [..., intermediate * 2 * num_freq]
+
+        if self.include_input:
+            output = torch.cat([x.to(output.dtype), output], dim=-1)
 
         # Truncate or pad to exact embed_dim
         if output.shape[-1] > self.embed_dim:
@@ -311,10 +321,6 @@ class FourierContentEncoder(TorchComponent):
             pad = torch.zeros(*output.shape[:-1], self.embed_dim - output.shape[-1],
                               device=output.device, dtype=output.dtype)
             output = torch.cat([output, pad], dim=-1)
-
-        if self.include_input:
-            # Blend with original input (need to match dims)
-            pass  # TODO: implement if needed
 
         return output
 
@@ -386,6 +392,9 @@ class PureGeometricPatchEmbed(TorchComponent):
     ):
         super().__init__(name, uuid, **kwargs)
 
+        if img_size % patch_size != 0:
+            raise ValueError(f"img_size ({img_size}) must be divisible by patch_size ({patch_size})")
+
         self.img_size = img_size
         self.patch_size = patch_size
         self.in_chans = in_chans
@@ -436,6 +445,7 @@ class PureGeometricPatchEmbed(TorchComponent):
             Patches, shape [B, num_patches, pixels_per_patch]
         """
         B, C, H, W = x.shape
+        assert C == self.in_chans, f"Expected {self.in_chans} channels, got {C}"
         assert H == W == self.img_size, f"Expected {self.img_size}x{self.img_size}, got {H}x{W}"
 
         # Reshape to patches
@@ -444,6 +454,13 @@ class PureGeometricPatchEmbed(TorchComponent):
         x = x.reshape(B, self.num_patches, self.pixels_per_patch)
 
         return x
+
+    def _normalize_patches(self, patches: Tensor) -> Tensor:
+        """Normalize uint8 or [0, 255] pixel patches preserving encoder dtype."""
+        target_dtype = self.content_encoder.projection.dtype
+        if patches.dtype == torch.uint8 or (patches.min() >= 0.0 and patches.max() > 10.0):
+            return patches.to(dtype=target_dtype) / 255.0
+        return patches.to(dtype=target_dtype)
 
     def forward(self, x: Tensor) -> Tensor:
         """
@@ -457,12 +474,8 @@ class PureGeometricPatchEmbed(TorchComponent):
         """
         B = x.shape[0]
 
-        # Patchify
-        patches = self.patchify(x)  # [B, N, pixels]
-
-        # Normalize uint8 / [0, 255] pixel values without corrupting standardized inputs
-        if patches.dtype == torch.uint8 or (patches.min() >= 0.0 and patches.max() > 10.0):
-            patches = patches.float() / 255.0
+        # Patchify & normalize consistently
+        patches = self._normalize_patches(self.patchify(x))  # [B, N, pixels]
 
         # Content features (Fourier)
         content = self.content_encoder(patches)  # [B, N, content_dim]
@@ -492,8 +505,7 @@ class PureGeometricPatchEmbed(TorchComponent):
 
     def get_content_features(self, x: Tensor) -> Tensor:
         """Get content features for visualization."""
-        patches = self.patchify(x)
-        patches = patches / 255.0 if patches.max() > 1.0 else patches
+        patches = self._normalize_patches(self.patchify(x))
         return self.content_encoder(patches)
 
     def extra_repr(self) -> str:
@@ -546,6 +558,9 @@ class HybridGeometricPatchEmbed(TorchComponent):
             **kwargs,
     ):
         super().__init__(name, uuid, **kwargs)
+
+        if img_size % patch_size != 0:
+            raise ValueError(f"img_size ({img_size}) must be divisible by patch_size ({patch_size})")
 
         self.img_size = img_size
         self.patch_size = patch_size
@@ -616,22 +631,26 @@ class HybridGeometricPatchEmbed(TorchComponent):
 # =============================================================================
 
 def visualize_position_features(encoder: CantorPositionEncoder, save_path: str = None):
-    """Visualize Cantor position features as heatmap."""
+    """Visualize Cantor position features as heatmap (2D) or curves (1D)."""
     import matplotlib.pyplot as plt
 
-    features = encoder().numpy()
+    features = encoder().detach().cpu().numpy()
     grid_size = encoder.grid_size
 
     fig, axes = plt.subplots(2, 3, figsize=(15, 10))
 
-    # Show first few feature dimensions reshaped to grid
+    # Show first few feature dimensions reshaped to grid (or plotted in 1D)
     for idx, ax in enumerate(axes.flat):
         if idx < features.shape[1]:
-            feat_map = features[:, idx].reshape(grid_size, grid_size)
-            im = ax.imshow(feat_map, cmap='viridis')
+            if grid_size is not None:
+                feat_map = features[:, idx].reshape(grid_size, grid_size)
+                im = ax.imshow(feat_map, cmap='viridis')
+                ax.axis('off')
+                plt.colorbar(im, ax=ax)
+            else:
+                ax.plot(features[:, idx])
+                ax.set_xlabel('Position')
             ax.set_title(f'Position Feature {idx}')
-            ax.axis('off')
-            plt.colorbar(im, ax=ax)
 
     plt.suptitle('Cantor Position Features (Devil\'s Staircase Encoding)')
     plt.tight_layout()
@@ -647,7 +666,7 @@ def visualize_content_features(encoder: FourierContentEncoder, patches: Tensor, 
     """Visualize Fourier content features."""
     import matplotlib.pyplot as plt
 
-    features = encoder(patches).detach()
+    features = encoder(patches).detach().cpu()
 
     # Show feature statistics
     fig, axes = plt.subplots(1, 3, figsize=(15, 4))
@@ -659,8 +678,8 @@ def visualize_content_features(encoder: FourierContentEncoder, patches: Tensor, 
     axes[0].set_ylabel('Count')
 
     # Feature correlation matrix (sample)
-    sample_feats = features[0, :min(20, features.shape[1])].numpy()
-    corr = torch.corrcoef(torch.from_numpy(sample_feats).T).numpy()
+    sample_feats = features[0, :min(20, features.shape[1])]
+    corr = torch.corrcoef(sample_feats.T).numpy()
     im = axes[1].imshow(corr, cmap='coolwarm', vmin=-1, vmax=1)
     axes[1].set_title('Feature Correlation (first 20 patches)')
     plt.colorbar(im, ax=axes[1])
@@ -686,9 +705,9 @@ def visualize_embeddings(embed: PureGeometricPatchEmbed, image: Tensor, save_pat
 
     # Get embeddings
     with torch.no_grad():
-        embeddings = embed(image)
-        content = embed.get_content_features(image)
-        position = embed.get_position_features()
+        embeddings = embed(image).detach().cpu()
+        content = embed.get_content_features(image).detach().cpu()
+        position = embed.get_position_features().detach().cpu()
 
     B, N, D = embeddings.shape
     grid_size = embed.grid_size
@@ -697,7 +716,7 @@ def visualize_embeddings(embed: PureGeometricPatchEmbed, image: Tensor, save_pat
 
     # Original image
     ax1 = fig.add_subplot(2, 4, 1)
-    img_display = image[0].permute(1, 2, 0).numpy()
+    img_display = image[0].detach().cpu().permute(1, 2, 0).numpy()
     if img_display.max() > 1:
         img_display = img_display / 255.0
     ax1.imshow(img_display.clip(0, 1))
