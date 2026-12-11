@@ -11,10 +11,25 @@ from geofractal.model.unified_flow_dit.flow_dit import UnifiedFlowDiT, UnifiedFl
 from geofractal.model.unified_flow_dit.hf_export import export_hf_automodel
 from geofractal.model.unified_flow_dit.real_image_pipeline import (
     _assemble_coco_find_batch,
+    _extract_coco_category_names,
     patchify_latents,
     unpatchify_latents,
 )
 from geofractal.model.unified_flow_dit.rotary_find import PhaseKeyBank
+
+
+def test_extract_coco_category_names_schemas():
+    class _CL:
+        names = ["person", "bicycle", "car"]
+
+    class _Seq:
+        def __init__(self, f):
+            self.feature = f
+
+    # datasets 3.x/4.x: objects is dict -> category is Sequence/List(ClassLabel)
+    assert _extract_coco_category_names({"objects": {"category": _Seq(_CL())}}) == ["person", "bicycle", "car"]
+    # datasets 2.x: objects is Sequence({"category": ClassLabel})
+    assert _extract_coco_category_names({"objects": _Seq({"category": _CL()})}) == ["person", "bicycle", "car"]
 
 
 def test_patchify_unpatchify_exact_roundtrip():

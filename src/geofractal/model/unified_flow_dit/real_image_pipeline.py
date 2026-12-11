@@ -393,6 +393,23 @@ def _quadrant_name(cx: float, cy: float) -> str:
     return f"in the {v} {h}"
 
 
+def _extract_coco_category_names(features: Any) -> List[str]:
+    """Extract COCO ClassLabel names across both datasets 2.x (Sequence-of-dict) and 3.x/4.x (dict-of-Sequence/List)."""
+    objs = features["objects"]
+    if isinstance(objs, dict):
+        cat = objs["category"]
+    elif hasattr(objs, "feature") and isinstance(objs.feature, dict):
+        cat = objs.feature["category"]
+    else:
+        cat = objs["category"]
+    while not hasattr(cat, "names"):
+        if hasattr(cat, "feature"):
+            cat = cat.feature
+        else:
+            raise AttributeError(f"Unable to locate ClassLabel.names inside objects.category feature: {cat!r}")
+    return list(cat.names)
+
+
 def build_coco256_latent_cache(
     cache_dir: Path,
     n_train: int = 12000,
@@ -412,8 +429,11 @@ def build_coco256_latent_cache(
 
     print(f"[CACHE:COCO256] Streaming {n_train} train + {n_val} val multi-object photos from detection-datasets/coco...", flush=True)
     ds_tr = load_dataset("detection-datasets/coco", split="train", streaming=True)
-    ds_va = load_dataset("detection-datasets/coco", split="val", streaming=True)
-    cat_names = ds_tr.features["objects"].feature["category"].names
+    try:
+        ds_va = load_dataset("detection-datasets/coco", split="val", streaming=True)
+    except ValueError:
+        ds_va = load_dataset("detection-datasets/coco", split="validation", streaming=True)
+    cat_names = _extract_coco_category_names(ds_tr.features)
 
     vae = Flux2VAEWrapper(device=device)
     lat_chunks: List[torch.Tensor] = []
