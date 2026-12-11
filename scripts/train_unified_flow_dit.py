@@ -49,6 +49,7 @@ def main() -> int:
     parser.add_argument("--seeds", type=str, default="1,2")
     parser.add_argument("--grid-size", type=int, default=4)
     parser.add_argument("--patch-side", type=int, default=4)
+    parser.add_argument("--active-objects", type=int, default=6)
     parser.add_argument("--hidden-dim", type=int, default=128)
     parser.add_argument("--num-layers", type=int, default=6)
     parser.add_argument("--stage1-steps", type=int, default=800)
@@ -78,6 +79,7 @@ def main() -> int:
         cfg = TrainerConfig(
             grid_size=args.grid_size,
             patch_side=args.patch_side,
+            active_objects=args.active_objects,
             hidden_dim=args.hidden_dim,
             cond_dim=max(64, args.hidden_dim // 2),
             num_layers=args.num_layers,
