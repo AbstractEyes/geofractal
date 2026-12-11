@@ -477,12 +477,12 @@ def test_t5_position_codes():
             assert rel > 0.05 and distinct > 1e-3 and own, (kind, n, rel, distinct, own)
     _record("T5 codes (rel rotation, min distinctness, matches own definition)", rows)
 
-    # control: the same checks on the library default construction (cache length 8192) must fail
-    bad_b = _code_checks(BeatrixRoPE("b", head_dim=64), "beatrix", 16)
-    bad_c = _code_checks(CantorRoPE("c", head_dim=64, levels=5, tau=0.25, mode="hybrid"), "cantor", 16)
-    _record("T5 control: default-cache BeatrixRoPE / CantorRoPE at 16 tokens", (bad_b, bad_c))
-    assert bad_b[0] < 0.05 and not bad_b[2]
-    assert not bad_c[2]
+    # Default-constructed BeatrixRoPE / CantorRoPE (default max_seq_len=8192) now normalize per seq_len
+    def_b = _code_checks(BeatrixRoPE("b", head_dim=64), "beatrix", 16)
+    def_c = _code_checks(CantorRoPE("c", head_dim=64, levels=5, tau=0.25, mode="hybrid"), "cantor", 16)
+    _record("T5 default-cache BeatrixRoPE / CantorRoPE at 16 tokens (repaired)", (def_b, def_c))
+    assert def_b[0] > 0.05 and def_b[2]
+    assert def_c[0] > 0.05 and def_c[2]
 
 
 # =============================================================================

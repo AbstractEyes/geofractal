@@ -275,9 +275,12 @@ class StepSchedule(ScheduleUtility):
         if self._alphas is not None:
             # Use provided sequence - interpolate if length doesn't match
             alphas = torch.tensor(self._alphas, dtype=torch.float32, device=device)
+            if len(alphas) == 0:
+                return torch.zeros(num_steps, dtype=torch.float32, device=device)
+            if len(alphas) == 1:
+                return alphas.expand(num_steps).clone().clamp(0, 1)
             if len(alphas) != num_steps:
                 # Interpolate to match requested num_steps
-                t_orig = torch.linspace(0, 1, len(alphas), device=device)
                 t_new = torch.linspace(0, 1, num_steps, device=device)
                 # Linear interpolation
                 indices = t_new * (len(alphas) - 1)

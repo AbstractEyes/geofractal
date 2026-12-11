@@ -144,17 +144,8 @@ class ConfigurableWalker:
             # Apply blend formula (vectorized)
             stepped = self.blend(a_exp, b_exp, alpha_exp)  # [B, S, D]
 
-            # Aggregate steps → [B, D]
-            # For 2D inputs, use simple weighted mean over steps
-            # (Avoids 4D reshape issues with complex aggregations)
-            if alphas.dim() == 1:
-                weights = alphas / alphas.sum().clamp_min(1e-8)
-                weights = weights.view(1, S, 1).expand(B, S, D)
-            else:
-                weights = alphas / alphas.sum(dim=-1, keepdim=True).clamp_min(1e-8)
-                weights = weights.unsqueeze(-1).expand(B, S, D)
-
-            aggregated = (stepped * weights).sum(dim=1)  # [B, D]
+            # Aggregate steps using configured aggregation utility → [B, D]
+            aggregated = self.aggregation(stepped.unsqueeze(2)).squeeze(1)  # [B, D]
 
         else:
             # [B, T, D] → compute stepped [B, S, T, D]
@@ -551,34 +542,32 @@ class WalkerFusion(TorchComponent):
         if len(inputs) < 2:
             raise ValueError(f"WalkerFusion requires at least 2 inputs, got {len(inputs)}")
 
-        if len(inputs) == 2:
-            return self._walk_pair(inputs[0], inputs[1], fingerprint=fingerprint)
+        # Project all inputs once up front
+        projected = (
+            [self.input_proj(x) for x in inputs]
+            if self.input_proj is not None
+            else list(inputs)
+        )
 
-        # Hierarchical fusion for 3+ inputs
-        current = self._walk_pair(inputs[0], inputs[1], fingerprint=fingerprint)
-        for i in range(2, len(inputs)):
-            current = self._walk_pair(current, inputs[i], fingerprint=fingerprint)
+        # Walk pairs in projected space
+        current = self._walk_pair_core(projected[0], projected[1])
+        for i in range(2, len(projected)):
+            current = self._walk_pair_core(current, projected[i])
+
+        # Apply output projection and fingerprint gate once on final output
+        if self.output_proj is not None:
+            current = self.output_proj(current)
+
+        if fingerprint is not None and self.fingerprint_gate is not None:
+            gate = self.fingerprint_gate(fingerprint)  # [B, out_features]
+            if current.dim() == 3:
+                gate = gate.unsqueeze(1)  # [B, 1, out_features]
+            current = current * gate
 
         return current
 
-    def _walk_pair(self, a: Tensor, b: Tensor, fingerprint: Optional[Tensor] = None) -> Tensor:
-        """
-        Walk from a to b (internal 2-input method).
-
-        Args:
-            a: [B, D] or [B, T, D] source
-            b: [B, D] or [B, T, D] target
-            fingerprint: Optional [B, fp_dim] for output modulation
-
-        Returns:
-            [B, D] or [B, T, D] fused result
-        """
-        # Optional input projection
-        if self.input_proj is not None:
-            a = self.input_proj(a)
-            b = self.input_proj(b)
-
-        # Determine schedule and agg weights
+    def _walk_pair_core(self, a: Tensor, b: Tensor) -> Tensor:
+        """Core 2-input walk in projected space (without input/output projections or gating)."""
         if self.inception is not None:
             # Modulated walking
             aux, alphas, agg_weights = self.inception(a, b)
@@ -603,18 +592,21 @@ class WalkerFusion(TorchComponent):
             self._last_alphas = None
             self._last_agg_weights = None
 
-        # Optional output projection
-        if self.output_proj is not None:
-            result = self.output_proj(result)
-
-        # Fingerprint modulation (v1.1.1)
-        if fingerprint is not None and self.fingerprint_gate is not None:
-            gate = self.fingerprint_gate(fingerprint)  # [B, out_features]
-            if result.dim() == 3:
-                gate = gate.unsqueeze(1)  # [B, 1, out_features]
-            result = result * gate
-
         return result
+
+    def _walk_pair(self, a: Tensor, b: Tensor, fingerprint: Optional[Tensor] = None) -> Tensor:
+        """
+        Walk from a to b (internal 2-input method).
+
+        Args:
+            a: [B, D] or [B, T, D] source
+            b: [B, D] or [B, T, D] target
+            fingerprint: Optional [B, fp_dim] for output modulation
+
+        Returns:
+            [B, D] or [B, T, D] fused result
+        """
+        return self.forward(a, b, fingerprint=fingerprint)
 
     def fuse(self, *inputs: Tensor, fingerprint: Optional[Tensor] = None) -> Tensor:
         """Alias for forward (FusionComponent interface)."""

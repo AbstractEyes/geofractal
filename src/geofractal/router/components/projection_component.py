@@ -233,7 +233,7 @@ class MultiHeadProjection(ProjectionComponent):
             [B, L, num_heads * head_dim] merged output.
         """
         B, L, H, D = x.shape
-        return x.view(B, L, H * D)
+        return x.contiguous().view(B, L, H * D)
 
     def __repr__(self) -> str:
         return (

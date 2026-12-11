@@ -46,15 +46,27 @@ from torch import Tensor
 
 from geofractal.router.components.torch_component import TorchComponent
 
-# Factory imports
-from geovocab2.shapes.factory.simplex_factory import SimplexFactory
-from geovocab2.shapes.factory.fractal_factory import (
-    FractalFactory, FractalMode, FRACTAL_REGIONS
-)
-from geovocab2.shapes.factory.cantor_route_factory import (
-    CantorRouteFactory, RouteMode, SimplexConfig
-)
-from geovocab2.shapes.factory.shape_factory import SimpleShapeFactory
+# Factory imports (optional — required only for Simplex/Fractal/Cantor/Shape addresses)
+try:
+    from geovocab2.shapes.factory.simplex_factory import SimplexFactory
+    from geovocab2.shapes.factory.fractal_factory import (
+        FractalFactory, FractalMode, FRACTAL_REGIONS
+    )
+    from geovocab2.shapes.factory.cantor_route_factory import (
+        CantorRouteFactory, RouteMode, SimplexConfig
+    )
+    from geovocab2.shapes.factory.shape_factory import SimpleShapeFactory
+    _HAS_GEOVOCAB2 = True
+except ImportError:
+    SimplexFactory = None
+    FractalFactory = None
+    FractalMode = None
+    FRACTAL_REGIONS = {}
+    CantorRouteFactory = None
+    RouteMode = None
+    SimplexConfig = None
+    SimpleShapeFactory = None
+    _HAS_GEOVOCAB2 = False
 
 
 # =============================================================================
@@ -408,6 +420,11 @@ class SimplexAddressComponent(TorchComponent):
     def collect(self) -> Dict[str, Tensor]:
         return dict(self.inbox)
 
+    def flush_outbox(self) -> Dict[str, Tensor]:
+        out = dict(self.outbox)
+        self.outbox.clear()
+        return out
+
     def clear(self) -> None:
         self.inbox.clear()
         self.outbox.clear()
@@ -491,6 +508,11 @@ class SphericalAddressComponent(TorchComponent):
     def collect(self) -> Dict[str, Tensor]:
         return dict(self.inbox)
 
+    def flush_outbox(self) -> Dict[str, Tensor]:
+        out = dict(self.outbox)
+        self.outbox.clear()
+        return out
+
     def clear(self) -> None:
         self.inbox.clear()
         self.outbox.clear()
@@ -536,9 +558,9 @@ class HyperbolicAddressComponent(TorchComponent):
         return self._fingerprint_dim
 
     def _project_to_ball(self, x: Tensor, eps: float = 1e-5) -> Tensor:
-        """Project point to Poincaré ball."""
+        """Project point to Poincaré ball of radius 1 / sqrt(curvature)."""
         norm = x.norm()
-        max_norm = 1.0 - eps
+        max_norm = (1.0 - eps) / math.sqrt(self.curvature)
         if norm > max_norm:
             return x * max_norm / norm
         return x
@@ -556,7 +578,7 @@ class HyperbolicAddressComponent(TorchComponent):
         return self._project_to_ball(num / denom.clamp(min=1e-10))
 
     def distance(self, other: 'HyperbolicAddressComponent') -> Tensor:
-        """Hyperbolic distance in Poincaré ball."""
+        """Hyperbolic distance in Poincaré ball of curvature -c."""
         c = self.curvature
         x = self.fingerprint
         y = other.fingerprint
@@ -566,11 +588,11 @@ class HyperbolicAddressComponent(TorchComponent):
         y2 = (y * y).sum()
         diff2 = (diff * diff).sum()
 
-        num = 2 * diff2
-        denom = (1 - c*x2) * (1 - c*y2)
+        num = 2.0 * c * diff2
+        denom = (1.0 - c * x2) * (1.0 - c * y2)
 
-        arg = 1 + num / denom.clamp(min=1e-10)
-        return torch.acosh(arg.clamp(min=1.0))
+        arg = 1.0 + num / denom.clamp(min=1e-10)
+        return torch.acosh(arg.clamp(min=1.0)) / math.sqrt(c)
 
     def similarity(self, other: 'HyperbolicAddressComponent') -> Tensor:
         """Negative distance as similarity."""
@@ -598,6 +620,11 @@ class HyperbolicAddressComponent(TorchComponent):
 
     def collect(self) -> Dict[str, Tensor]:
         return dict(self.inbox)
+
+    def flush_outbox(self) -> Dict[str, Tensor]:
+        out = dict(self.outbox)
+        self.outbox.clear()
+        return out
 
     def clear(self) -> None:
         self.inbox.clear()
@@ -665,7 +692,7 @@ class GeometricAddressComponent(TorchComponent):
 
     def _project_poincare(self, x: Tensor, eps: float = 1e-5) -> Tensor:
         norm = x.norm()
-        max_norm = 1.0 - eps
+        max_norm = (1.0 - eps) / math.sqrt(self.curvature)
         if norm > max_norm:
             return x * max_norm / norm
         return x
@@ -688,16 +715,18 @@ class GeometricAddressComponent(TorchComponent):
             x2 = (x * x).sum()
             y2 = (y * y).sum()
             diff2 = (diff * diff).sum()
-            num = 2 * diff2
-            denom = (1 - c*x2) * (1 - c*y2)
-            arg = 1 + num / denom.clamp(min=1e-10)
-            return torch.acosh(arg.clamp(min=1.0))
+            num = 2.0 * c * diff2
+            denom = (1.0 - c * x2) * (1.0 - c * y2)
+            arg = 1.0 + num / denom.clamp(min=1e-10)
+            return torch.acosh(arg.clamp(min=1.0)) / math.sqrt(c)
 
         elif self.manifold == 'simplex':
-            m = (x + y) / 2
-            kl_xm = (x * (x.log() - m.log())).sum()
-            kl_ym = (y * (y.log() - m.log())).sum()
-            return (kl_xm + kl_ym) / 2
+            x_safe = x.clamp(min=1e-8)
+            y_safe = y.clamp(min=1e-8)
+            m = (x_safe + y_safe) / 2.0
+            kl_xm = (x_safe * (x_safe.log() - m.log())).sum()
+            kl_ym = (y_safe * (y_safe.log() - m.log())).sum()
+            return (kl_xm + kl_ym) / 2.0
 
         elif self.manifold == 'torus':
             diff = x - y
@@ -724,6 +753,11 @@ class GeometricAddressComponent(TorchComponent):
 
     def collect(self) -> Dict[str, Tensor]:
         return dict(self.inbox)
+
+    def flush_outbox(self) -> Dict[str, Tensor]:
+        out = dict(self.outbox)
+        self.outbox.clear()
+        return out
 
     def clear(self) -> None:
         self.inbox.clear()
@@ -828,6 +862,11 @@ class FractalAddressComponent(TorchComponent):
 
     def collect(self) -> Dict[str, Tensor]:
         return dict(self.inbox)
+
+    def flush_outbox(self) -> Dict[str, Tensor]:
+        out = dict(self.outbox)
+        self.outbox.clear()
+        return out
 
     def clear(self) -> None:
         self.inbox.clear()
@@ -942,6 +981,11 @@ class CantorAddressComponent(TorchComponent):
 
     def collect(self) -> Dict[str, Tensor]:
         return dict(self.inbox)
+
+    def flush_outbox(self) -> Dict[str, Tensor]:
+        out = dict(self.outbox)
+        self.outbox.clear()
+        return out
 
     def clear(self) -> None:
         self.inbox.clear()
@@ -1099,7 +1143,12 @@ class ShapeAddressComponent(TorchComponent):
 
     def fingerprint_at_theta(self, theta: float) -> Tensor:
         """Get fingerprint at specific theta position."""
-        rotated = self._apply_rotation(self._base_shape, torch.tensor(theta))
+        theta_t = torch.tensor(
+            theta,
+            device=self._base_shape.device,
+            dtype=self._base_shape.dtype,
+        )
+        rotated = self._apply_rotation(self._base_shape, theta_t)
         return rotated.mean(dim=0)
 
     def similarity(self, other: 'ShapeAddressComponent') -> Tensor:
@@ -1138,6 +1187,11 @@ class ShapeAddressComponent(TorchComponent):
 
     def collect(self) -> Dict[str, Tensor]:
         return dict(self.inbox)
+
+    def flush_outbox(self) -> Dict[str, Tensor]:
+        out = dict(self.outbox)
+        self.outbox.clear()
+        return out
 
     def clear(self) -> None:
         self.inbox.clear()

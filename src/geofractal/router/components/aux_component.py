@@ -440,14 +440,14 @@ class GeometricAuxiliary(BaseAux):
     # anchor=1.0, need=-0.75, relation=0.75, purpose=0.75, observer=-0.75
     PENTACHORON_ROLES = [1.0, -0.75, 0.75, 0.75, -0.75]
 
-    # Cayley-Menger divisors: (-1)^(N+1) × 2^N × (N!)²
-    # For numerical stability, we use absolute value and clamp
+    # Cayley-Menger divisors for N points ((N-1)-simplex): 2^(N-1) × ((N-1)!)²
+    # Volume² = (-1)^N × det(M) / divisor
     CM_DIVISORS = {
-        2: 4.0,      # 2 points (line)
-        3: 32.0,     # 3 points (triangle)
-        4: 576.0,    # 4 points (tetrahedron)
-        5: 9216.0,   # 5 points (pentachoron)
-        6: 147456.0, # 6 points (5-simplex)
+        2: 2.0,       # 2 points (line segment)
+        3: 16.0,      # 3 points (triangle)
+        4: 288.0,     # 4 points (tetrahedron)
+        5: 9216.0,    # 5 points (pentachoron)
+        6: 460800.0,  # 6 points (5-simplex)
     }
 
     def __init__(
@@ -509,11 +509,15 @@ class GeometricAuxiliary(BaseAux):
         # Determinant
         det = torch.linalg.det(M)
 
-        # Get divisor for this N
-        divisor = self.CM_DIVISORS.get(N, N ** 4)  # Fallback for unusual N
+        # Exact Cayley-Menger sign (-1)^N and divisor 2^(N-1) * ((N-1)!)^2
+        sign = 1.0 if (N % 2 == 0) else -1.0
+        divisor = self.CM_DIVISORS.get(
+            N,
+            float((2 ** (N - 1)) * (math.factorial(max(N - 1, 0)) ** 2)),
+        )
 
-        # Volume² = -det / divisor (clamped for numerical stability)
-        volume_sq = (-det / divisor).clamp(min=0.0)
+        # Volume² = (-1)^N * det / divisor (clamped for numerical stability)
+        volume_sq = (sign * det / divisor).clamp(min=0.0)
         volume = volume_sq.sqrt()
 
         return volume.unsqueeze(-1)
@@ -534,10 +538,13 @@ class GeometricAuxiliary(BaseAux):
         # Upper triangular (exclude diagonal and duplicates)
         triu_mask = torch.triu(torch.ones(N, N, device=points.device), diagonal=1).bool()
         edge_lengths_sq = dist_sq[:, triu_mask]  # [B, N*(N-1)/2]
-        edge_lengths = edge_lengths_sq.sqrt()
+        edge_lengths = edge_lengths_sq.clamp(min=0.0).sqrt()
 
         mean_edge = edge_lengths.mean(dim=-1, keepdim=True)
-        std_edge = edge_lengths.std(dim=-1, keepdim=True)
+        if edge_lengths.shape[-1] > 1:
+            std_edge = edge_lengths.std(dim=-1, keepdim=True)
+        else:
+            std_edge = torch.zeros_like(mean_edge)
         uniformity = std_edge / mean_edge.clamp(min=1e-6)
 
         return mean_edge, std_edge, uniformity

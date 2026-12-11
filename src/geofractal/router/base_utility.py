@@ -46,8 +46,8 @@ class BaseUtility(BaseComponent):
     __slots__ = ('_config',)
 
     def __init__(self, name: str, uuid: Optional[str] = None, **kwargs):
-        super().__init__(name, uuid, **kwargs)
-        self._config: Dict[str, Any] = {}
+        super().__init__(name, uuid)
+        self._config: Dict[str, Any] = dict(kwargs)
 
     @property
     def config(self) -> Dict[str, Any]:

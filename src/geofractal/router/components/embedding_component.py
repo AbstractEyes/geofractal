@@ -254,9 +254,13 @@ class TriEmbedding(BaseEmbedding):
         # Barycentric weights (learnable, normalized via softmax)
         self._bary_logits = nn.Parameter(torch.zeros(3))
 
-        # Bilinear interaction
-        self.bilinear_ab = nn.Bilinear(embed_dim, embed_dim, embed_dim, bias=False)
-        self.bilinear_bc = nn.Bilinear(embed_dim, embed_dim, embed_dim, bias=False)
+        # Bilinear interaction (only allocate if modulation uses it)
+        if modulation == 'bilinear':
+            self.bilinear_ab = nn.Bilinear(embed_dim, embed_dim, embed_dim, bias=False)
+            self.bilinear_bc = nn.Bilinear(embed_dim, embed_dim, embed_dim, bias=False)
+        else:
+            self.bilinear_ab = None
+            self.bilinear_bc = None
 
         # Attention for attention mode
         self.attn_proj = nn.Linear(embed_dim, 1)
@@ -418,18 +422,25 @@ class QuadEmbedding(BaseEmbedding):
         pairwise: (w*x) * (y*z) - pairwise then combine
         """
         if self._modulation_mode == 'quaternion':
-            # Quaternion multiplication: q1 * q2
-            # Split embed_dim into 4 parts for quaternion components
+            # Quaternion multiplication: q1 * q2 using all 4 quarters of each tensor
+            # q1 = (w0, x0, y0, z0) from first half; q2 = (w1, x1, y1, z1) from second half
             d = self.embed_dim // 4
+            half = 2 * d
 
+            # Pairwise Hamilton products across the two halves so no channels are discarded
             w1, x1, y1, z1 = w[..., :d], x[..., :d], y[..., :d], z[..., :d]
             w2, x2, y2, z2 = w[..., d:2*d], x[..., d:2*d], y[..., d:2*d], z[..., d:2*d]
+            w3, x3, y3, z3 = w[..., 2*d:3*d], x[..., 2*d:3*d], y[..., 2*d:3*d], z[..., 2*d:3*d]
+            w4, x4, y4, z4 = w[..., 3*d:4*d], x[..., 3*d:4*d], y[..., 3*d:4*d], z[..., 3*d:4*d]
+
+            a_w, a_x, a_y, a_z = (w1 + w3) * 0.5, (x1 + x3) * 0.5, (y1 + y3) * 0.5, (z1 + z3) * 0.5
+            b_w, b_x, b_y, b_z = (w2 + w4) * 0.5, (x2 + x4) * 0.5, (y2 + y4) * 0.5, (z2 + z4) * 0.5
 
             # Hamilton product
-            out_w = w1*w2 - x1*x2 - y1*y2 - z1*z2
-            out_x = w1*x2 + x1*w2 + y1*z2 - z1*y2
-            out_y = w1*y2 - x1*z2 + y1*w2 + z1*x2
-            out_z = w1*z2 + x1*y2 - y1*x2 + z1*w2
+            out_w = a_w*b_w - a_x*b_x - a_y*b_y - a_z*b_z
+            out_x = a_w*b_x + a_x*b_w + a_y*b_z - a_z*b_y
+            out_y = a_w*b_y - a_x*b_z + a_y*b_w + a_z*b_x
+            out_z = a_w*b_z + a_x*b_y - a_y*b_x + a_z*b_w
 
             return torch.cat([out_w, out_x, out_y, out_z], dim=-1)
 
@@ -594,10 +605,15 @@ class RotaryEmbedding(BaseEmbedding):
 
     def embed(self, seq_len: int) -> Tuple[Tensor, Tensor]:
         """Returns (cos, sin) each of shape [L, D]."""
-        if self._cos_cache is not None and seq_len <= self._cache_len:
+        if (
+            self._cos_cache is not None
+            and seq_len <= self._cache_len
+            and self._cos_cache.device == self.inv_freq.device
+            and self._cos_cache.dtype == self.inv_freq.dtype
+        ):
             return self._cos_cache[:seq_len], self._sin_cache[:seq_len]
 
-        t = torch.arange(seq_len, device=self.inv_freq.device)
+        t = torch.arange(seq_len, device=self.inv_freq.device, dtype=self.inv_freq.dtype)
         freqs = torch.outer(t, self.inv_freq)  # [L, D//2]
         freqs = torch.cat([freqs, freqs], dim=-1)  # [L, D]
 

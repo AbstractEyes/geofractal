@@ -295,7 +295,8 @@ class TriWaveLens(TorchComponent):
         if self.invert:
             final_gate = 1.0 - final_gate
 
-        final_gate = final_gate / (final_gate.mean() + 1e-6) * 0.5
+        reduce_dims = tuple(range(1, final_gate.ndim)) if final_gate.ndim > 1 else (-1,)
+        final_gate = final_gate / (final_gate.mean(dim=reduce_dims, keepdim=True) + 1e-6) * 0.5
         final_gate = final_gate.clamp(0, 1)
 
         return x * final_gate
@@ -423,7 +424,7 @@ class CantorZipperLens(TorchComponent):
         elif self.gate_mode == 'zipper':
             combined = (gate_left - gate_right).abs()
         elif self.gate_mode == 'soft_xor':
-            combined = w[0] * gate_left + w[1] * gate_right - 2 * gate_left * gate_right
+            combined = 2.0 * (w[0] * gate_left + w[1] * gate_right) - 2.0 * gate_left * gate_right
             combined = combined.abs()
         else:
             combined = w[0] * gate_left + w[1] * gate_right
@@ -433,7 +434,8 @@ class CantorZipperLens(TorchComponent):
         if self.invert:
             final_gate = 1.0 - final_gate
 
-        final_gate = final_gate / (final_gate.mean() + 1e-6) * 0.5
+        reduce_dims = tuple(range(1, final_gate.ndim)) if final_gate.ndim > 1 else (-1,)
+        final_gate = final_gate / (final_gate.mean(dim=reduce_dims, keepdim=True) + 1e-6) * 0.5
         final_gate = final_gate.clamp(0, 1)
 
         return x * final_gate

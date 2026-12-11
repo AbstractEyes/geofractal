@@ -571,10 +571,14 @@ class AgathaHeadRouter(BaseRouter):
                         content = content.mean(dim=1)
                     pooled.append(content)
 
-            # Cast to fusion dtype and fuse
+            # Cast to fusion dtype and fuse (guard partial-stream arity mismatch)
             fusion_dtype = next(self._fusion.parameters()).dtype
             pooled = [p.to(fusion_dtype) for p in pooled]
-            fused = self._fusion(*pooled)
+            expected_inputs = getattr(self._fusion, 'num_inputs', len(pooled))
+            if len(pooled) == expected_inputs:
+                fused = self._fusion(*pooled)
+            else:
+                fused = torch.stack(pooled, dim=0).mean(dim=0)
 
             # Get fusion fingerprint (expand to batch)
             B = fused.shape[0]

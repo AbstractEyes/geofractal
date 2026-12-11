@@ -231,8 +231,15 @@ class CantorRoutingBias(nn.Module):
         if P < self.num_positions:
             return self._base_bias[:P, :P]
 
-        # Recompute for larger P (vectorized)
-        positions = torch.linspace(0, 1, P, device=self._base_bias.device)
+        # Recompute for larger P (vectorized, preserving grid_aware)
+        G = int(math.sqrt(P))
+        if self.grid_aware and G * G == P:
+            x = torch.arange(P, device=self._base_bias.device) % G
+            y = torch.arange(P, device=self._base_bias.device) // G
+            z = ((x + y) * (x + y + 1)) // 2 + y
+            positions = z.float() / z.max().clamp(min=1)
+        else:
+            positions = torch.linspace(0, 1, P, device=self._base_bias.device)
         branch_paths = self._compute_branch_paths(positions)
 
         # Vectorized pairwise alignment
@@ -306,37 +313,33 @@ class LocalWindowMask(nn.Module):
         self.window = window
         self.grid_size = int(math.sqrt(num_positions))
 
-        mask = self._build_local_mask()
+        mask = self._build_local_mask(num_positions)
         self.register_buffer('_mask', mask)
 
-    def _build_local_mask(self) -> Tensor:
-        """Build boolean mask (True = masked out)."""
-        P, G = self.num_positions, self.grid_size
+    def _build_local_mask(self, P: int, device: Optional[torch.device] = None) -> Tensor:
+        """Build boolean mask (True = masked out) for P positions."""
+        G = int(math.sqrt(P))
         W = self.window
 
-        mask = torch.ones(P, P, dtype=torch.bool)
-
         if G * G == P:
-            # 2D grid
-            for i in range(P):
-                xi, yi = i % G, i // G
-                for j in range(P):
-                    xj, yj = j % G, j // G
-                    if abs(xi - xj) <= W and abs(yi - yj) <= W:
-                        mask[i, j] = False
+            idx = torch.arange(P, device=device)
+            xs = idx % G
+            ys = idx // G
+            dx = (xs.unsqueeze(1) - xs.unsqueeze(0)).abs()
+            dy = (ys.unsqueeze(1) - ys.unsqueeze(0)).abs()
+            mask = (dx > W) | (dy > W)
         else:
-            # 1D sequence
-            for i in range(P):
-                for j in range(P):
-                    if abs(i - j) <= W:
-                        mask[i, j] = False
+            idx = torch.arange(P, device=device)
+            mask = (idx.unsqueeze(1) - idx.unsqueeze(0)).abs() > W
 
         return mask
 
     def forward(self, P: Optional[int] = None) -> Tensor:
         if P is None or P == self.num_positions:
             return self._mask
-        return self._mask[:P, :P]
+        if P < self.num_positions:
+            return self._mask[:P, :P]
+        return self._build_local_mask(P, device=self._mask.device)
 
 
 # =============================================================================
@@ -372,10 +375,14 @@ class WormholeAttentionComponent(TorchComponent):
         uuid: Optional[str] = None,
         **kwargs,
     ):
-        super().__init__(name, uuid, **kwargs)
+        torch_keys = {'strict', 'strict_dtype', 'home_device', 'allowed_devices'}
+        torch_kwargs = {k: v for k, v in kwargs.items() if k in torch_keys}
+        config_kwargs = {k: v for k, v in kwargs.items() if k not in torch_keys}
+
+        super().__init__(name, uuid, **torch_kwargs)
 
         if config is None:
-            config = WormholeAttentionConfig(**kwargs)
+            config = WormholeAttentionConfig(**config_kwargs)
 
         self.config = config
         self.mode = config.mode
@@ -425,12 +432,15 @@ class WormholeAttentionComponent(TorchComponent):
         # Legacy Cantor bias (for compatibility testing)
         self._legacy_cantor_bias = None  # Created on demand
 
-        # Cache for routes
+        # Cache for routes (detached to prevent autograd graph leaks)
         self._cached_routes = None
         self._cached_weights = None
 
         # Attention scale
         self.scale = config.scale
+
+        # Initialize gradient flags for the configured mode
+        self.set_mode(self.mode)
 
     # =========================================================================
     # ROUTING
@@ -515,9 +525,9 @@ class WormholeAttentionComponent(TorchComponent):
         # Normalize weights
         weights = F.softmax(topk_scores, dim=-1)
 
-        # Cache for potential reuse
-        self._cached_routes = routes
-        self._cached_weights = weights
+        # Cache detached tensors for inspection without leaking autograd graph
+        self._cached_routes = routes.detach()
+        self._cached_weights = weights.detach()
 
         if return_scores:
             return routes, weights, scores

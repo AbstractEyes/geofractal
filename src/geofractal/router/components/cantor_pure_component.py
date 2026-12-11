@@ -268,14 +268,15 @@ class FourierContentEncoder(TorchComponent):
 
         Uses random projection + sinusoidal activation for content encoding.
         """
-        # Random frequencies (fixed at init)
-        torch.manual_seed(42)  # Reproducible random basis
+        # Random frequencies (fixed at init using local generator to avoid mutating global RNG)
+        gen = torch.Generator()
+        gen.manual_seed(42)
 
         # Project to intermediate dimension, then expand with frequencies
         intermediate_dim = min(self.input_dim, self.embed_dim // 2)
 
         # Random projection matrix
-        B = torch.randn(self.input_dim, intermediate_dim) * self.scale
+        B = torch.randn(self.input_dim, intermediate_dim, generator=gen) * self.scale
         B = B / B.norm(dim=0, keepdim=True)  # Normalize columns
 
         return B
@@ -459,8 +460,9 @@ class PureGeometricPatchEmbed(TorchComponent):
         # Patchify
         patches = self.patchify(x)  # [B, N, pixels]
 
-        # Normalize pixel values
-        patches = patches / 255.0 if patches.max() > 1.0 else patches
+        # Normalize uint8 / [0, 255] pixel values without corrupting standardized inputs
+        if patches.dtype == torch.uint8 or (patches.min() >= 0.0 and patches.max() > 10.0):
+            patches = patches.float() / 255.0
 
         # Content features (Fourier)
         content = self.content_encoder(patches)  # [B, N, content_dim]

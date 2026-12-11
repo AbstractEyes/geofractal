@@ -540,22 +540,27 @@ class DataComponent(TorchComponent):
             return data
 
     # =========================================================================
-    # STATE
+    # FORWARD & STATE
     # =========================================================================
 
-    def state_dict(self) -> Dict[str, Any]:
-        """Return component state."""
+    def forward(self, data: Any) -> Any:
+        """Apply target device/dtype transfer to data."""
+        return self.move_and_cast(data)
+
+    def get_extra_state(self) -> Dict[str, Any]:
+        """Serialize DataComponent configuration via PyTorch extra_state protocol."""
         return {
             'target_device': str(self.target_device) if self.target_device else None,
             'target_dtype': str(self.target_dtype) if self.target_dtype else None,
         }
 
-    def load_state_dict(self, state: Dict[str, Any]) -> None:
-        """Load component state."""
+    def set_extra_state(self, state: Dict[str, Any]) -> None:
+        """Restore DataComponent configuration from PyTorch extra_state protocol."""
+        if not isinstance(state, dict):
+            return
         if state.get('target_device'):
             self.target_device = torch.device(state['target_device'])
         if state.get('target_dtype'):
-            # Convert string back to dtype
             dtype_str = state['target_dtype']
             self.target_dtype = getattr(torch, dtype_str.replace('torch.', ''))
 

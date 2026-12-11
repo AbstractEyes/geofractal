@@ -1558,10 +1558,6 @@ class EncoderDataComponent(DataComponent):
         """Forward pass - alias for encode."""
         return self.encode(inputs)
 
-    def __call__(self, inputs: Any) -> Tensor:
-        """Callable interface."""
-        return self.encode(inputs)
-
     def save_cache(self, path: str) -> None:
         """Save cache to disk."""
         if self.cache:

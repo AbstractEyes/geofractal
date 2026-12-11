@@ -306,7 +306,8 @@ class FeedForward(TorchComponent):
         self.down_proj = nn.Linear(config.ffn_output_dim, config.dim, bias=config.bias)
 
         self.activation = get_activation(config.activation)
-        self.dropout = nn.Dropout(config.ffn_dropout or config.dropout)
+        ffn_drop = config.ffn_dropout if config.ffn_dropout is not None else config.dropout
+        self.dropout = nn.Dropout(ffn_drop)
 
     def forward(self, x: Tensor) -> Tensor:
         x = self.up_proj(x)
@@ -347,6 +348,7 @@ class PreNormBlock(TorchComponent):
 
         # Attention (Cantor or Standard)
         if config.cantor:
+            attn_drop = config.attention_dropout if config.attention_dropout is not None else config.dropout
             cantor_config = CantorEuclideanConfig(
                 feature_dim=config.dim,
                 num_heads=config.num_heads,
@@ -354,7 +356,7 @@ class PreNormBlock(TorchComponent):
                 branch_tau=config.cantor_tau,
                 gate_threshold=config.cantor_gate_threshold,
                 use_wormhole_skip=config.cantor_wormhole_skip,
-                dropout=config.attention_dropout or config.dropout,
+                dropout=attn_drop,
             )
             self.attn = CantorEuclideanAttention(
                 name=f'{name}_cantor_attn',
@@ -435,6 +437,7 @@ class PostNormBlock(TorchComponent):
 
         # Attention
         if config.cantor:
+            attn_drop = config.attention_dropout if config.attention_dropout is not None else config.dropout
             cantor_config = CantorEuclideanConfig(
                 feature_dim=config.dim,
                 num_heads=config.num_heads,
@@ -442,12 +445,14 @@ class PostNormBlock(TorchComponent):
                 branch_tau=config.cantor_tau,
                 gate_threshold=config.cantor_gate_threshold,
                 use_wormhole_skip=config.cantor_wormhole_skip,
-                dropout=config.attention_dropout or config.dropout,
+                dropout=attn_drop,
             )
             self.attn = CantorEuclideanAttention(f'{name}_cantor_attn', cantor_config)
 
             position = block_idx / max(1, config.depth - 1)
-            self.address = create_cantor_address(f'{name}_address', position=position)
+            self.address = create_cantor_address(
+                f'{name}_address', position=position, levels=config.cantor_levels
+            )
         else:
             self.attn = StandardAttention(f'{name}_attn', config)
             self.address = None
@@ -480,6 +485,7 @@ class PostNormBlock(TorchComponent):
             info = attn_info or {}
             if self.address is not None:
                 info['block_address'] = self.address.branch_path_str()
+                info['block_position'] = self.address.position
             return x, info
 
         return x, None
@@ -511,6 +517,7 @@ class ParallelBlock(TorchComponent):
 
         # Attention
         if config.cantor:
+            attn_drop = config.attention_dropout if config.attention_dropout is not None else config.dropout
             cantor_config = CantorEuclideanConfig(
                 feature_dim=config.dim,
                 num_heads=config.num_heads,
@@ -518,12 +525,14 @@ class ParallelBlock(TorchComponent):
                 branch_tau=config.cantor_tau,
                 gate_threshold=config.cantor_gate_threshold,
                 use_wormhole_skip=config.cantor_wormhole_skip,
-                dropout=config.attention_dropout or config.dropout,
+                dropout=attn_drop,
             )
             self.attn = CantorEuclideanAttention(f'{name}_cantor_attn', cantor_config)
 
             position = block_idx / max(1, config.depth - 1)
-            self.address = create_cantor_address(f'{name}_address', position=position)
+            self.address = create_cantor_address(
+                f'{name}_address', position=position, levels=config.cantor_levels
+            )
         else:
             self.attn = StandardAttention(f'{name}_attn', config)
             self.address = None
@@ -558,6 +567,7 @@ class ParallelBlock(TorchComponent):
             info = attn_info or {}
             if self.address is not None:
                 info['block_address'] = self.address.branch_path_str()
+                info['block_position'] = self.address.position
             return x, info
 
         return x, None
@@ -591,6 +601,7 @@ class SandwichBlock(TorchComponent):
 
         # Attention
         if config.cantor:
+            attn_drop = config.attention_dropout if config.attention_dropout is not None else config.dropout
             cantor_config = CantorEuclideanConfig(
                 feature_dim=config.dim,
                 num_heads=config.num_heads,
@@ -598,12 +609,14 @@ class SandwichBlock(TorchComponent):
                 branch_tau=config.cantor_tau,
                 gate_threshold=config.cantor_gate_threshold,
                 use_wormhole_skip=config.cantor_wormhole_skip,
-                dropout=config.attention_dropout or config.dropout,
+                dropout=attn_drop,
             )
             self.attn = CantorEuclideanAttention(f'{name}_cantor_attn', cantor_config)
 
             position = block_idx / max(1, config.depth - 1)
-            self.address = create_cantor_address(f'{name}_address', position=position)
+            self.address = create_cantor_address(
+                f'{name}_address', position=position, levels=config.cantor_levels
+            )
         else:
             self.attn = StandardAttention(f'{name}_attn', config)
             self.address = None

@@ -271,28 +271,44 @@ def build_rope(name: str, rope_type: RoPEType, head_dim: int, **kwargs) -> nn.Mo
 
 def build_address(name: str, address_type: AddressType, fingerprint_dim: int, **kwargs) -> nn.Module:
     """Build Address component by type."""
-    if address_type == AddressType.CANTOR:
-        return CantorAddressComponent(f'{name}_addr', k_simplex=kwargs.get('k_simplex', 4),
-                                      fingerprint_dim=fingerprint_dim,
-                                      mode=kwargs.get('mode', 'staircase'),
-                                      tau=kwargs.get('tau', 0.25))
+    if address_type in (AddressType.CANTOR, AddressType.BEATRIX):
+        try:
+            return CantorAddressComponent(f'{name}_addr', k_simplex=kwargs.get('k_simplex', 4),
+                                          fingerprint_dim=fingerprint_dim,
+                                          mode=kwargs.get('mode', 'staircase'),
+                                          tau=kwargs.get('tau', 0.25))
+        except (ImportError, TypeError):
+            return AddressComponent(f'{name}_addr', fingerprint_dim=fingerprint_dim,
+                                    init_scale=kwargs.get('init_scale', 0.02))
     elif address_type == AddressType.SIMPLEX:
-        return SimplexAddressComponent(f'{name}_addr', k=kwargs.get('k', 4),
-                                       embed_dim=fingerprint_dim,
-                                       method=kwargs.get('method', 'regular'),
-                                       learnable=kwargs.get('learnable', True))
-    elif address_type in (AddressType.SPHERICAL, AddressType.HELIX):
+        try:
+            return SimplexAddressComponent(f'{name}_addr', k=kwargs.get('k', 4),
+                                           embed_dim=fingerprint_dim,
+                                           method=kwargs.get('method', 'regular'),
+                                           learnable=kwargs.get('learnable', True))
+        except (ImportError, TypeError):
+            return AddressComponent(f'{name}_addr', fingerprint_dim=fingerprint_dim,
+                                    init_scale=kwargs.get('init_scale', 0.02))
+    elif address_type in (AddressType.SPHERICAL, AddressType.HELIX, AddressType.SINUSOIDAL):
         return SphericalAddressComponent(f'{name}_addr', fingerprint_dim=fingerprint_dim)
     elif address_type == AddressType.FRACTAL:
         if fingerprint_dim % 2 != 0:
             raise ValueError(f"Fractal address requires even fingerprint_dim (got {fingerprint_dim})")
-        return FractalAddressComponent(f'{name}_addr', region=kwargs.get('region', 'seahorse'),
-                                       orbit_length=fingerprint_dim // 2,
-                                       learnable=kwargs.get('learnable', True))
+        try:
+            return FractalAddressComponent(f'{name}_addr', region=kwargs.get('region', 'seahorse'),
+                                           orbit_length=fingerprint_dim // 2,
+                                           learnable=kwargs.get('learnable', True))
+        except (ImportError, TypeError):
+            return AddressComponent(f'{name}_addr', fingerprint_dim=fingerprint_dim,
+                                    init_scale=kwargs.get('init_scale', 0.02))
     elif address_type == AddressType.GOLDEN:
-        return SimplexAddressComponent(f'{name}_addr', k=kwargs.get('k', 5),
-                                       embed_dim=fingerprint_dim, method='regular',
-                                       learnable=kwargs.get('learnable', True))
+        try:
+            return SimplexAddressComponent(f'{name}_addr', k=kwargs.get('k', 5),
+                                           embed_dim=fingerprint_dim, method='regular',
+                                           learnable=kwargs.get('learnable', True))
+        except (ImportError, TypeError):
+            return AddressComponent(f'{name}_addr', fingerprint_dim=fingerprint_dim,
+                                    init_scale=kwargs.get('init_scale', 0.02))
     elif address_type == AddressType.FIBONACCI:
         return SphericalAddressComponent(f'{name}_addr', fingerprint_dim=fingerprint_dim)
     else:
@@ -742,9 +758,16 @@ class ConfigurableCollective(SafeAttachMixin, WideRouter):
         # fp_proj IS trainable - it learns to combine fingerprints
         collective_fp = F.normalize(self['fp_proj'](fp_stack), dim=-1)
 
-        # Pass fingerprint to fusion for modulation (WalkerFusion only)
+        # Pass fingerprint to fusion for modulation (WalkerFusion requires 2+ inputs)
         fusion = self['fusion']
-        if hasattr(fusion, 'fingerprint_gate'):
+        if len(opinion_tensors) == 1:
+            fused = opinion_tensors[0]
+            if hasattr(fusion, 'fingerprint_gate') and fusion.fingerprint_gate is not None:
+                gate = fusion.fingerprint_gate(collective_fp)
+                if fused.dim() == 3:
+                    gate = gate.unsqueeze(1)
+                fused = fused * gate
+        elif hasattr(fusion, 'fingerprint_gate'):
             fused = fusion(*opinion_tensors, fingerprint=collective_fp)
         else:
             fused = fusion(*opinion_tensors)
@@ -882,7 +905,7 @@ def quick_collective(
     )
 
 
-class InversePairModule(TorchComponent):
+class InversePairModule(SafeAttachMixin, BaseRouter):
     """
     Wraps two towers (pos/neg) with AdaptiveGate fusion.
 
@@ -900,7 +923,7 @@ class InversePairModule(TorchComponent):
         fingerprint_dim: int = 64,
         **kwargs
     ):
-        super().__init__(name)
+        super().__init__(name, strict=False)
         self.dim = dim
         self._fingerprint_dim = fingerprint_dim
         head_dim = dim // num_heads
@@ -958,7 +981,7 @@ class InversePairModule(TorchComponent):
         return gate * opinion_pos + (1 - gate) * opinion_neg
 
 
-class HybridCollective(TorchComponent):
+class HybridCollective(SafeAttachMixin, BaseRouter):
     """
     Collective supporting both regular towers and inverse pair modules.
 
@@ -979,7 +1002,7 @@ class HybridCollective(TorchComponent):
         fusion_type: Union[FusionType, str] = FusionType.WALKER_STATIC,
         fusion_params: Dict[str, Any] = None,
     ):
-        super().__init__(name)
+        super().__init__(name, strict=False)
         self.dim = dim
         self._fingerprint_dim = fingerprint_dim
         self._num_units = len(units)

@@ -415,8 +415,11 @@ class CantorEuclideanAttention(TorchComponent):
         if self.config.use_wormhole_skip:
             α = torch.sigmoid(self.wormhole_strength)
 
-            # Wormhole attention (topology only, uniform over open gates)
-            wormhole_weights = gates_expanded / (gates_expanded.sum(dim=-1, keepdim=True) + 1e-8)
+            # Wormhole attention (topology only, uniform over open unmasked gates)
+            masked_gates = gates_expanded
+            if mask is not None:
+                masked_gates = masked_gates.masked_fill(~mask.bool(), 0.0)
+            wormhole_weights = masked_gates / (masked_gates.sum(dim=-1, keepdim=True) + 1e-8)
             wormhole_out = torch.matmul(wormhole_weights, v)  # (B, H, S, head_dim)
 
             # Blend
@@ -444,17 +447,18 @@ class CantorEuclideanAttention(TorchComponent):
 
     def on_attach(self, parent) -> None:
         """Lifecycle hook when attached to router."""
-        # Propagate to child components
-        self.branch_encoder.parent = parent
-        self.branch_alignment.parent = parent
-        self.wormhole_gate.parent = parent
+        # Propagate to child components using object.__setattr__ to bypass
+        # nn.Module.__setattr__, which would otherwise create a circular module graph.
+        object.__setattr__(self.branch_encoder, 'parent', parent)
+        object.__setattr__(self.branch_alignment, 'parent', parent)
+        object.__setattr__(self.wormhole_gate, 'parent', parent)
         super().on_attach(parent)
 
     def on_detach(self) -> None:
         """Lifecycle hook when detached from router."""
-        self.branch_encoder.parent = None
-        self.branch_alignment.parent = None
-        self.wormhole_gate.parent = None
+        object.__setattr__(self.branch_encoder, 'parent', None)
+        object.__setattr__(self.branch_alignment, 'parent', None)
+        object.__setattr__(self.wormhole_gate, 'parent', None)
         super().on_detach()
 
     def __repr__(self) -> str:

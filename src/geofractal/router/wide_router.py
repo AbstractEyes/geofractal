@@ -93,8 +93,13 @@ from torch.func import functional_call, vmap, stack_module_state
 from geofractal.router.base_router import BaseRouter
 from geofractal.router.base_tower import BaseTower
 
-# Wide compiler integration (installed via pyproject.toml)
-from wide_compiler.core.registry import get_registry as get_wide_registry, build_wide
+# Wide compiler integration (optional at runtime; installed via pyproject.toml)
+try:
+    from wide_compiler.core.registry import get_registry as get_wide_registry
+    _HAS_WIDE_COMPILER = True
+except ImportError:
+    get_wide_registry = None
+    _HAS_WIDE_COMPILER = False
 
 
 # =============================================================================
@@ -740,6 +745,33 @@ class BatchedModuleGroup(nn.Module):
         return results
 
 
+def _stack_module_state_differentiable(
+    modules: List[nn.Module],
+) -> Tuple[Dict[str, Tensor], Dict[str, Tensor]]:
+    """
+    Stack parameters and buffers across structurally identical modules WITHOUT detaching.
+
+    Unlike torch.func.stack_module_state (which detaches leaf parameters and severs
+    autograd from the source modules), torch.stack preserves gradient flow back to
+    each module's original parameters and always reflects recent optimizer updates.
+    """
+    param_dicts = [dict(m.named_parameters()) for m in modules]
+    buf_dicts = [dict(m.named_buffers()) for m in modules]
+
+    param_keys = list(param_dicts[0].keys())
+    buf_keys = list(buf_dicts[0].keys())
+
+    stacked_params = {
+        k: torch.stack([pd[k] for pd in param_dicts], dim=0)
+        for k in param_keys
+    }
+    stacked_buffs = {
+        k: torch.stack([bd[k] for bd in buf_dicts], dim=0)
+        for k in buf_keys
+    }
+    return stacked_params, stacked_buffs
+
+
 class VMapTowerGroup(nn.Module):
     """
     Vectorized tower execution using torch.func.vmap.
@@ -750,7 +782,9 @@ class VMapTowerGroup(nn.Module):
     This provides true batching - not just a for loop.
 
     IMPORTANT: Call prepare_for_forward() before torch.compile() to avoid
-    graph breaks from stack_module_state() which uses requires_grad_().
+    graph breaks from stack_module_state() in eval mode. During training,
+    parameters are stacked differentiably per forward so optimizer updates
+    take effect and gradients flow back to the original tower parameters.
     """
 
     def __init__(self, towers: List[nn.Module], names: List[str]):
@@ -770,7 +804,7 @@ class VMapTowerGroup(nn.Module):
 
     @torch.compiler.disable
     def _stack_state(self) -> None:
-        """Stack parameters and buffers from all towers.
+        """Stack parameters and buffers from all towers for eval execution.
 
         Decorated with @torch.compiler.disable because stack_module_state
         uses requires_grad_() which breaks dynamo tracing.
@@ -797,7 +831,7 @@ class VMapTowerGroup(nn.Module):
         if self._prepared and self._current_device == device:
             return self
 
-        # Stack params and buffers
+        # Stack params and buffers for eval fast-path
         self._stacked_params, self._stacked_buffs = stack_module_state(list(self.towers))
         self._stale = False
 
@@ -852,12 +886,13 @@ class VMapTowerGroup(nn.Module):
 
         return result
 
-    def forward(self, x: Tensor) -> Dict[str, Tensor]:
+    def forward(self, x: Tensor, mask: Optional[Tensor] = None) -> Dict[str, Tensor]:
         """
         Vectorized forward through all towers.
 
         Args:
             x: Input tensor [B, ...] - same input to all towers
+            mask: Optional attention mask broadcast to all towers
 
         Returns:
             Dict mapping name -> output tensor [B, ...]
@@ -866,25 +901,34 @@ class VMapTowerGroup(nn.Module):
             return {}
 
         if self.n == 1:
-            out = self.towers[0](x)
+            out = self.towers[0](x, mask=mask) if mask is not None else self.towers[0](x)
             return {self.names[0]: out[0] if isinstance(out, tuple) else out}
 
-        # Ensure state is stacked (will cause graph break if not pre-prepared)
-        if not self._prepared:
-            self._stack_state()
+        # During training (or when grads are enabled), stack differentiably so
+        # gradients flow back to original tower parameters and optimizer steps
+        # are never hidden behind stale detached copies.
+        if self.training or torch.is_grad_enabled():
+            params, buffs = _stack_module_state_differentiable(list(self.towers))
+        else:
+            if not self._prepared or self._stacked_params is None:
+                self._stack_state()
+            params, buffs = self._stacked_params, self._stacked_buffs
 
         # Reference model for functional_call
         base = self.towers[0]
 
-        # Single-tower forward via functional_call
-        def single_forward(params, buffers, data):
-            return functional_call(base, (params, buffers), (data,))
+        if mask is not None:
+            def single_forward(p, b, data):
+                return functional_call(base, (p, b), (data,), {'mask': mask})
+        else:
+            def single_forward(p, b, data):
+                return functional_call(base, (p, b), (data,))
 
         # vmap over params/buffers (dim 0), broadcast input
         vmapped_forward = vmap(single_forward, in_dims=(0, 0, None))
 
         # Execute all towers at once: [N, B, ...]
-        outputs = vmapped_forward(self._stacked_params, self._stacked_buffs, x)
+        outputs = vmapped_forward(params, buffs, x)
 
         # Handle tuple outputs (e.g., (opinion, features))
         if isinstance(outputs, tuple):
@@ -1036,7 +1080,7 @@ class WidePrimitiveTowerGroup(nn.Module):
             plans.append(plan)
             return plans, coverage
 
-        registry = get_wide_registry()
+        registry = get_wide_registry() if get_wide_registry is not None else None
 
         for si in range(num_stages):
             stages = [self.towers[ti].stages[si] for ti in range(self.n)]
@@ -1084,7 +1128,7 @@ class WidePrimitiveTowerGroup(nn.Module):
         # Get batchable groups from CompileRouter
         batchable = compiler.get_batchable_groups()
 
-        registry = get_wide_registry()
+        registry = get_wide_registry() if get_wide_registry is not None else None
 
         for gi, group in enumerate(batchable):
             sig = group['signature']
@@ -1255,6 +1299,12 @@ class WidePrimitiveTowerGroup(nn.Module):
         self._vmap_stage_params.clear()
         self._vmap_stage_buffs.clear()
 
+        stack_fn = (
+            _stack_module_state_differentiable
+            if (self.training or torch.is_grad_enabled())
+            else stack_module_state
+        )
+
         for plan in self._stage_plans:
             si = plan.stage_index
 
@@ -1262,30 +1312,34 @@ class WidePrimitiveTowerGroup(nn.Module):
                 # Stack entire stage for vmap(functional_call)
                 if hasattr(self.towers[0], 'stages') and si < len(self.towers[0].stages):
                     stage_modules = [self.towers[ti].stages[si] for ti in range(self.n)]
-                    params, buffs = stack_module_state(stage_modules)
+                    params, buffs = stack_fn(stage_modules)
                     self._vmap_stage_params[si] = params
                     self._vmap_stage_buffs[si] = buffs
                 else:
                     # Opaque on whole tower (no stages)
-                    params, buffs = stack_module_state(list(self.towers))
+                    params, buffs = stack_fn(list(self.towers))
                     self._vmap_stage_params[si] = params
                     self._vmap_stage_buffs[si] = buffs
 
             elif plan.classification in ('component_fused', 'component_vmap'):
-                # CompileRouter-derived plans: ops have component paths
+                # Component-based towers have custom forward() topology; stack whole tower
+                # once for sound execution while also keeping component-level metadata.
+                if '_whole_tower' not in self._vmap_stage_params:
+                    params, buffs = stack_fn(list(self.towers))
+                    self._vmap_stage_params['_whole_tower'] = params
+                    self._vmap_stage_buffs['_whole_tower'] = buffs
+
                 for oi, op in enumerate(plan.ops):
                     rel_path = op.path
                     key_prefix = f"cstage_{si}.op_{oi}"
 
-                    # Resolve module at this path across all N towers
-                    modules = []
-                    for ti in range(self.n):
-                        m = self._resolve_component_path(self.towers[ti], rel_path)
-                        modules.append(m)
+                    modules = [
+                        self._resolve_component_path(self.towers[ti], rel_path)
+                        for ti in range(self.n)
+                    ]
 
                     if op.execution == 'wide_kernel':
-                        # Stack leaf parameters for Wide kernel
-                        for pname, param in modules[0].named_parameters(recurse=False):
+                        for pname, _ in modules[0].named_parameters(recurse=False):
                             stacked = torch.stack(
                                 [dict(modules[ti].named_parameters(recurse=False))[pname]
                                  for ti in range(self.n)],
@@ -1293,8 +1347,7 @@ class WidePrimitiveTowerGroup(nn.Module):
                             )
                             self._stacked_params[f"{key_prefix}.{pname}"] = stacked
                     elif op.execution == 'vmap':
-                        # Stack for vmap(functional_call)
-                        params, buffs = stack_module_state(modules)
+                        params, buffs = stack_fn(modules)
                         self._vmap_stage_params[hash(key_prefix)] = params
                         self._vmap_stage_buffs[hash(key_prefix)] = buffs
 
@@ -1310,10 +1363,7 @@ class WidePrimitiveTowerGroup(nn.Module):
                         key_prefix = f"stage_{si}.op_{ci}"
                         for pname, param in children[0].named_parameters(recurse=False):
                             stacked = torch.stack(
-                                [list(self.towers[ti].stages[si].children())[ci]
-                                 .__dict__.get('_parameters', {})[pname]
-                                 if pname in dict(list(self.towers[ti].stages[si].children())[ci].named_parameters(recurse=False))
-                                 else getattr(list(self.towers[ti].stages[si].children())[ci], pname)
+                                [dict(children[ti].named_parameters(recurse=False))[pname]
                                  for ti in range(self.n)],
                                 dim=0,
                             )
@@ -1324,7 +1374,7 @@ class WidePrimitiveTowerGroup(nn.Module):
                             list(self.towers[ti].stages[si].children())[ci]
                             for ti in range(self.n)
                         ]
-                        params, buffs = stack_module_state(children)
+                        params, buffs = stack_fn(children)
                         vmap_key = f"stage_{si}.op_{ci}"
                         self._vmap_stage_params[hash(vmap_key)] = params
                         self._vmap_stage_buffs[hash(vmap_key)] = buffs
@@ -1430,14 +1480,24 @@ class WidePrimitiveTowerGroup(nn.Module):
             out = self.towers[0](x)
             return {self.names[0]: out[0] if isinstance(out, tuple) else out}
 
-        # During training: re-stack every forward to pick up optimizer updates.
+        # During training (or grad-enabled): re-stack differentiably every forward
+        # to pick up optimizer updates and preserve gradients.
         # During eval: use cached stacked params (no graph break).
-        if self.training or self._stale:
+        if self.training or torch.is_grad_enabled() or self._stale:
             self._stack_params()
 
         if not self._stage_plans:
             # No stage plans — shouldn't happen if prepared, fall back
             return self._fallback_sequential(x)
+
+        # Component-based towers have custom forward() control flow; execute
+        # whole-tower vmap once rather than piping through unordered leaf groups.
+        if any(p.classification in ('component_fused', 'component_vmap') for p in self._stage_plans):
+            x_wide = x.unsqueeze(0).expand(self.n, *x.shape)
+            x_wide = self._execute_whole_tower_vmap(x_wide)
+            if isinstance(x_wide, tuple):
+                x_wide = x_wide[0]
+            return {name: x_wide[i] for i, name in enumerate(self.names)}
 
         # Stack input: [B, ...] -> [N, B, ...]
         x_wide = x.unsqueeze(0).expand(self.n, *x.shape)
@@ -1452,6 +1512,30 @@ class WidePrimitiveTowerGroup(nn.Module):
 
         # Scatter to dict: [N, B, ...] -> {name: [B, ...]}
         return {name: x_wide[i] for i, name in enumerate(self.names)}
+
+    def _execute_whole_tower_vmap(self, x: Tensor) -> Tensor:
+        """Execute whole towers via vmap(functional_call) preserving custom forward()."""
+        params = self._vmap_stage_params.get('_whole_tower')
+        buffs = self._vmap_stage_buffs.get('_whole_tower')
+        if params is None:
+            outputs = []
+            for ti in range(self.n):
+                out = self.towers[ti](x[ti])
+                if isinstance(out, tuple):
+                    out = out[0]
+                outputs.append(out)
+            return torch.stack(outputs, dim=0)
+
+        base = self.towers[0]
+
+        def single_forward(p, b, data):
+            return functional_call(base, (p, b), (data,))
+
+        vmapped = vmap(single_forward, in_dims=(0, 0, 0))
+        out = vmapped(params, buffs, x)
+        if isinstance(out, tuple):
+            out = out[0]
+        return out
 
     def _execute_stage(self, x: Tensor, plan: StagePlan) -> Tensor:
         """
@@ -1469,6 +1553,9 @@ class WidePrimitiveTowerGroup(nn.Module):
         if plan.classification == 'opaque':
             return self._execute_opaque_stage(x, si)
 
+        if plan.classification in ('component_fused', 'component_vmap'):
+            return self._execute_whole_tower_vmap(x)
+
         # Sequential stage (fully or partially fused)
         for op in plan.ops:
             ci = int(op.path) if op.path.isdigit() else 0
@@ -1484,7 +1571,7 @@ class WidePrimitiveTowerGroup(nn.Module):
         return x
 
     def _execute_opaque_stage(self, x: Tensor, si: int) -> Tensor:
-        """Execute opaque stage via vmap(functional_call)."""
+        """Execute opaque stage (or whole tower when stages are absent) via vmap."""
         params = self._vmap_stage_params.get(si)
         buffs = self._vmap_stage_buffs.get(si)
 
@@ -1492,7 +1579,8 @@ class WidePrimitiveTowerGroup(nn.Module):
             # Fallback: sequential
             return self._execute_sequential_stage(x, si)
 
-        base = self.towers[0].stages[si]
+        has_stage = hasattr(self.towers[0], 'stages') and si < len(self.towers[0].stages)
+        base = self.towers[0].stages[si] if has_stage else self.towers[0]
 
         def single_forward(p, b, data):
             return functional_call(base, (p, b), (data,))
@@ -1614,15 +1702,15 @@ class WidePrimitiveTowerGroup(nn.Module):
         C = x.shape[2]
         x_merged = x.permute(1, 0, 2, *range(3, x.dim())).reshape(B, N * C, *spatial)
 
-        # Stack weights: [N, C_out, C_in, ...] -> [N*C_out, C_in, ...]
-        w_shape = weight.shape  # [N, C_out, C_in/groups, ...]
+        # Stack weights: [N, C_out, C_in/groups, ...] -> [N*C_out, C_in/groups, ...]
+        w_shape = weight.shape
         w_merged = weight.reshape(N * w_shape[1], *w_shape[2:])
 
         b_merged = None
         if bias is not None:
             b_merged = bias.reshape(N * bias.shape[1])
 
-        # Grouped conv with N groups
+        # Grouped conv with N * ref_module.groups groups (preserves depthwise/grouped convs)
         conv_fn = {
             'Conv1d': F.conv1d,
             'Conv2d': F.conv2d,
@@ -1632,11 +1720,12 @@ class WidePrimitiveTowerGroup(nn.Module):
         stride = ref_module.stride if hasattr(ref_module, 'stride') else 1
         padding = ref_module.padding if hasattr(ref_module, 'padding') else 0
         dilation = ref_module.dilation if hasattr(ref_module, 'dilation') else 1
+        base_groups = getattr(ref_module, 'groups', 1)
 
         out = conv_fn(
             x_merged, w_merged, b_merged,
             stride=stride, padding=padding, dilation=dilation,
-            groups=N,
+            groups=N * base_groups,
         )
 
         # Unmerge: [B, N*C_out, ...] -> [N, B, C_out, ...]
@@ -1676,10 +1765,12 @@ class WidePrimitiveTowerGroup(nn.Module):
         return torch.stack(outputs, dim=0)
 
     def _execute_sequential_stage(self, x: Tensor, si: int) -> Tensor:
-        """Sequential fallback for an entire stage."""
+        """Sequential fallback for an entire stage (or whole tower if stages absent)."""
+        has_stage = hasattr(self.towers[0], 'stages') and si < len(self.towers[0].stages)
         outputs = []
         for ti in range(self.n):
-            out = self.towers[ti].stages[si](x[ti])
+            target = self.towers[ti].stages[si] if has_stage else self.towers[ti]
+            out = target(x[ti])
             if isinstance(out, tuple):
                 out = out[0]
             outputs.append(out)
@@ -2237,10 +2328,11 @@ class WideRouter(BaseRouter):
         self.objects['_wide_primitive_groups'] = {}
         self.objects['_non_wide_fusable_groups'] = set()
         self.objects['_sub_ensembles'] = {}
+        self._sub_ensemble_weights = nn.ParameterDict()
 
         # Pre-resolved strategy for compile-safe dispatch (ints, not Enums)
         # 0=VMAP, 1=WIDE_COMPILER, 2=SEQUENTIAL
-        self.objects['_resolved_strategy'] = self._resolve_strategy_int(execution_strategy, False)
+        self.objects['_resolved_strategy'] = self._resolve_strategy_int(execution_strategy, self.training)
         self.objects['_auto_fallback'] = (execution_strategy == ExecutionStrategy.AUTO)
 
         # Diagnostic infrastructure (Phase A)
@@ -2572,7 +2664,9 @@ class WideRouter(BaseRouter):
             dim = p.shape[-1] if p.dim() > 0 else 0
             break
 
-        for sig, names in sig_to_names.items():
+        self._sub_ensemble_weights.clear()
+
+        for idx, (sig, names) in enumerate(sig_to_names.items()):
             if len(names) < 2:
                 continue
 
@@ -2583,6 +2677,7 @@ class WideRouter(BaseRouter):
             # Always add vmap group
             try:
                 vmap_group = VMapTowerGroup(towers, names)
+                vmap_group.train(self.training)
                 vmap_group.prepare_for_forward(device)
                 se.add_group('vmap', vmap_group)
             except Exception:
@@ -2591,6 +2686,7 @@ class WideRouter(BaseRouter):
             # Add wide_compiler group
             try:
                 wide_group = WidePrimitiveTowerGroup(towers, names)
+                wide_group.train(self.training)
                 wide_group.prepare_for_forward(device)
                 if wide_group._fusion_coverage.fused_ops > 0:
                     se.add_group('wide', wide_group)
@@ -2598,6 +2694,10 @@ class WideRouter(BaseRouter):
                 pass
 
             if len(se.groups) > 0:
+                if device is not None and se._interpolation_weights is not None:
+                    se._interpolation_weights.data = se._interpolation_weights.data.to(device)
+                if se._interpolation_weights is not None:
+                    self._sub_ensemble_weights[f"group_{idx}"] = se._interpolation_weights
                 sub_ensembles[str(cache_key)] = se
 
         self.objects['_sub_ensembles'] = sub_ensembles
@@ -2807,8 +2907,8 @@ class WideRouter(BaseRouter):
         sig = self._tower_signature(tower_names[0])
         cache_key = (sig, frozenset(tower_names))
 
-        # Try wide_compiler primitives first (strategy_int == 1)
-        if strategy_int == 1:
+        # Try wide_compiler primitives first (strategy_int == 1; skip if mask is provided)
+        if strategy_int == 1 and mask is None:
             wp_groups = self.objects.get('_wide_primitive_groups', {})
             non_wf = self.objects.get('_non_wide_fusable_groups', set())
             if cache_key not in non_wf and cache_key in wp_groups:
@@ -2823,18 +2923,19 @@ class WideRouter(BaseRouter):
                 return self._sequential_tower_forward(x, tower_names, mask)
             # else: fall through to vmap below
 
-        # Try vmap (strategy_int == 0 or AUTO fallback from above)
-        if strategy_int == 0 or (strategy_int == 1 and self.objects.get('_auto_fallback', False)):
+        # Try vmap (strategy_int == 0, mask provided with WIDE/AUTO, or AUTO fallback from above)
+        if strategy_int == 0 or (strategy_int == 1 and (self.objects.get('_auto_fallback', False) or mask is not None)):
             non_vmappable = self.objects.get('_non_vmappable_groups', set())
             if cache_key not in non_vmappable:
                 vmap_groups = self.objects['_vmap_groups']
                 if cache_key in vmap_groups:
                     try:
-                        return vmap_groups[cache_key](x)
-                    except (KeyError, RuntimeError):
-                        if '_non_vmappable_groups' not in self.objects:
-                            self.objects['_non_vmappable_groups'] = set()
-                        self.objects['_non_vmappable_groups'].add(cache_key)
+                        return vmap_groups[cache_key](x, mask=mask)
+                    except (KeyError, RuntimeError, TypeError):
+                        if mask is None:
+                            if '_non_vmappable_groups' not in self.objects:
+                                self.objects['_non_vmappable_groups'] = set()
+                            self.objects['_non_vmappable_groups'].add(cache_key)
                         return self._sequential_tower_forward(x, tower_names, mask)
 
         # SEQUENTIAL fallback
@@ -2999,6 +3100,27 @@ class WideRouter(BaseRouter):
     # CLEANUP AND LIFECYCLE
     # =========================================================================
 
+    def train(self, mode: bool = True) -> 'WideRouter':
+        """
+        Set training mode and keep execution strategy and cached groups in sync.
+
+        Ensures ExecutionStrategy.AUTO switches between VMAP (train) and
+        WIDE_COMPILER (eval) and propagates train/eval state to execution groups
+        stored in self.objects.
+        """
+        result = super().train(mode)
+        strategy = self.objects.get('_execution_strategy', ExecutionStrategy.VMAP)
+        self.objects['_resolved_strategy'] = self._resolve_strategy_int(strategy, self.training)
+
+        for group in self.objects.get('_vmap_groups', {}).values():
+            group.train(mode)
+        for group in self.objects.get('_wide_primitive_groups', {}).values():
+            group.train(mode)
+        for se in self.objects.get('_sub_ensembles', {}).values():
+            se.train(mode)
+
+        return result
+
     def reset(self) -> None:
         """
         Clear transient state including tower caches.
@@ -3015,6 +3137,7 @@ class WideRouter(BaseRouter):
         self.pool.clear()
         self.objects['_vmap_groups'].clear()
         self.objects.get('_wide_primitive_groups', {}).clear()
+        self.objects['_prepared_for_compile'] = False
         for se in self.objects.get('_sub_ensembles', {}).values():
             if hasattr(se, '_gradient_norms'):
                 se._gradient_norms.clear()
@@ -3107,8 +3230,22 @@ class WideRouter(BaseRouter):
         to ensure caches respect the device movement policy.
         """
         self._cache_controller.pre_device_move(device)
+        # Respect cache preservation policy: do not wipe caches before migrate runs
+        if self._cache_controller.policy == 'migrate' and 'clear_cache' not in kwargs:
+            kwargs['clear_cache'] = False
         result = super().network_to(device=device, dtype=dtype, **kwargs)
         self._cache_controller.post_device_move(device)
+
+        # Keep cached execution groups aligned with the new device
+        if device is not None:
+            target_dev = torch.device(device)
+            for group in self.objects.get('_vmap_groups', {}).values():
+                group._invalidate()
+                group.prepare_for_forward(target_dev)
+            for group in self.objects.get('_wide_primitive_groups', {}).values():
+                group._invalidate()
+                group.prepare_for_forward(target_dev)
+
         return result
 
     def __repr__(self) -> str:

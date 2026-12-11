@@ -244,21 +244,26 @@ class BaseCollective(BaseRouter):
         Calls prepare_for_compile() on each router and applies device placements.
 
         Args:
-            device: Target device. If None, inferred from current parameters.
+            device: Target device. If provided, overrides all router placements.
+                    If None, preserves any explicitly configured placements and
+                    infers a fallback device only for routers without a placement.
         """
         if self.objects.get('_auto_discover', True):
             self.discover_routers()
 
-        # Infer device if not specified
-        if device is None:
-            for p in self.parameters():
-                device = p.device
-                break
-
-        # Update placements to use the inferred/specified device
+        # Explicit device overrides all placements; otherwise preserve custom placements
         if device is not None:
             for name in self.router_names:
                 self.objects['_placements'][name] = DevicePlacement.local(device)
+        else:
+            fallback_device = None
+            for p in self.parameters():
+                fallback_device = p.device
+                break
+            if fallback_device is not None:
+                for name in self.router_names:
+                    if name not in self.objects['_placements']:
+                        self.objects['_placements'][name] = DevicePlacement.local(fallback_device)
 
         self.apply_placements()
 
@@ -358,9 +363,10 @@ class BaseCollective(BaseRouter):
 
             # Analyze
             values = list(tower_grads.values())
-            median = sorted(values)[len(values) // 2] if values else 0
-            max_grad = max(values) if values else 0
-            min_grad = min(v for v in values if v > 0) if any(v > 0 for v in values) else 1e-30
+            median = sorted(values)[len(values) // 2] if values else 0.0
+            max_grad = max(values) if values else 0.0
+            positive_vals = [v for v in values if v > 0]
+            min_grad = min(positive_vals) if positive_vals else 0.0
 
             alive = [k for k, v in tower_grads.items() if v > dead_threshold]
             dead = [k for k, v in tower_grads.items() if v <= dead_threshold]
@@ -368,7 +374,12 @@ class BaseCollective(BaseRouter):
             starving = [k for k, v in tower_grads.items() if dead_threshold < v < median / dominance_ratio]
 
             import math
-            spread = math.log10(max_grad / min_grad) if min_grad > 0 else float('inf')
+            if max_grad <= 0.0:
+                spread = 0.0
+            elif min_grad > 0.0:
+                spread = math.log10(max_grad / min_grad)
+            else:
+                spread = float('inf')
 
             health[router_name] = RouterHealth(
                 name=router_name,
@@ -456,24 +467,35 @@ class BaseCollective(BaseRouter):
         """
         health = self.check_health()
         resurrected = []
+        dead_threshold = self.objects['_dead_threshold']
 
         for router_name, router_health in health.items():
             router = self[router_name]
+            dominant_set = set(router_health.dominant_towers)
 
-            for tower_name in router_health.starving_towers + [
-                t for t in router.tower_names
-                if t not in router_health.dominant_towers
+            # Deduplicate candidate towers while preserving order
+            seen: Set[str] = set()
+            candidates: List[str] = []
+            for t in router_health.starving_towers + [
+                t for t in router.tower_names if t not in dominant_set
             ]:
+                if t not in seen:
+                    seen.add(t)
+                    candidates.append(t)
+
+            for tower_name in candidates:
                 tower = router[tower_name]
 
-                # Check if truly dead
-                grad_norm = sum(
-                    p.grad.norm().item() ** 2
-                    for p in tower.parameters()
-                    if p.grad is not None
-                ) ** 0.5
+                # Match check_health() normalized gradient norm metric
+                grad_norm_sq = 0.0
+                param_count = 0
+                for p in tower.parameters():
+                    if p.grad is not None:
+                        grad_norm_sq += p.grad.norm().item() ** 2
+                        param_count += 1
+                avg_grad_norm = (grad_norm_sq ** 0.5) / max(param_count, 1)
 
-                if grad_norm < self.objects['_dead_threshold']:
+                if avg_grad_norm <= dead_threshold:
                     self._reinit_tower(tower, scale=reinit_scale)
                     resurrected.append(f"{router_name}/{tower_name}")
 
@@ -483,7 +505,10 @@ class BaseCollective(BaseRouter):
         """Reinitialize tower parameters."""
         for name, param in tower.named_parameters():
             if 'weight' in name:
-                nn.init.trunc_normal_(param, std=scale)
+                if param.dim() >= 2:
+                    nn.init.trunc_normal_(param, std=scale)
+                else:
+                    nn.init.ones_(param)
             elif 'bias' in name:
                 nn.init.zeros_(param)
 
@@ -521,15 +546,30 @@ class BaseCollective(BaseRouter):
             else:
                 x_local = x
 
-            # Execute via wide_forward
+            # Execute via wide_forward (supports both raw and compiled WideRouter)
             if isinstance(router, WideRouter):
                 results[name] = router.wide_forward(x_local, mask=mask)
-            else:
-                # Compiled version - call forward which should use wide_forward
+            elif isinstance(getattr(router, '_orig_mod', None), WideRouter):
                 out = router(x_local, mask=mask) if mask is not None else router(x_local)
-                # If it returns a structured result, extract opinions
-                if hasattr(out, 'opinions'):
-                    results[name] = {k: v.opinion for k, v in out.opinions.items()}
+                if isinstance(out, dict):
+                    results[name] = out
+                elif hasattr(out, 'opinions'):
+                    results[name] = {
+                        k: (v.opinion if hasattr(v, 'opinion') else v)
+                        for k, v in out.opinions.items()
+                    }
+                else:
+                    # Fall back to wide_forward on underlying router for consistent dict output
+                    results[name] = router._orig_mod.wide_forward(x_local, mask=mask)
+            else:
+                out = router(x_local, mask=mask) if mask is not None else router(x_local)
+                if isinstance(out, dict):
+                    results[name] = out
+                elif hasattr(out, 'opinions'):
+                    results[name] = {
+                        k: (v.opinion if hasattr(v, 'opinion') else v)
+                        for k, v in out.opinions.items()
+                    }
                 else:
                     results[name] = {'output': out}
 
@@ -565,9 +605,11 @@ class BaseCollective(BaseRouter):
         self.objects['_compiled'] = {}
         self.objects['_collective_prepared'] = False
 
+        # Reset any registered routers not already reset by super().reset()
+        component_routers = set(id(c) for c in self.components.values() if isinstance(c, BaseRouter))
         for name in self.router_names:
             router = self[name]
-            if hasattr(router, 'reset'):
+            if id(router) not in component_routers and hasattr(router, 'reset'):
                 router.reset()
 
     def __repr__(self) -> str:

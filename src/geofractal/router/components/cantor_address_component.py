@@ -392,10 +392,14 @@ class CantorAddressComponent(TorchComponent):
         uuid: Optional[str] = None,
         **kwargs,
     ):
-        super().__init__(name, uuid, **kwargs)
+        torch_keys = {'strict', 'strict_dtype', 'home_device', 'allowed_devices'}
+        torch_kwargs = {k: v for k, v in kwargs.items() if k in torch_keys}
+        config_kwargs = {k: v for k, v in kwargs.items() if k not in torch_keys}
+
+        super().__init__(name, uuid, **torch_kwargs)
 
         if config is None:
-            config = CantorAddressConfig(**kwargs)
+            config = CantorAddressConfig(**config_kwargs)
 
         self.config = config
 
@@ -425,6 +429,14 @@ class CantorAddressComponent(TorchComponent):
         # Precompute fingerprint
         self._update_fingerprint()
 
+    @property
+    def _has_learnable_staircase(self) -> bool:
+        return (
+            self.config.learnable_position
+            or self.config.learnable_alpha
+            or self.config.learnable_tau
+        )
+
     def _update_fingerprint(self) -> None:
         """Recompute fingerprint from current position."""
         with torch.no_grad():
@@ -437,6 +449,21 @@ class CantorAddressComponent(TorchComponent):
             self._features.copy_(features)
             self._branch_path.copy_(branch_path)
             self._plateau_id.copy_(plateau_id)
+
+    def forward(self, position: Optional[Tensor] = None) -> Tensor:
+        """
+        Compute flattened Cantor fingerprint (differentiable when parameters are learnable).
+
+        Args:
+            position: Optional override position tensor in [0, 1]. Uses internal position if None.
+
+        Returns:
+            Flattened fingerprint tensor of shape (..., levels * 2).
+        """
+        if position is not None:
+            _, features, _ = self.staircase(position.clamp(0, 1))
+            return features.flatten(start_dim=-2)
+        return self.fingerprint
 
     # =========================================================================
     # PROPERTIES
@@ -476,11 +503,17 @@ class CantorAddressComponent(TorchComponent):
 
         WARNING: Use for positional encoding ONLY, not routing decisions.
         """
+        if self._has_learnable_staircase and torch.is_grad_enabled():
+            cm, _, _ = self.staircase(self._position.clamp(0, 1))
+            return cm
         return self._cantor_measure
 
     @property
     def features(self) -> Tensor:
         """Per-level features, shape (levels, 2)."""
+        if self._has_learnable_staircase and torch.is_grad_enabled():
+            _, feats, _ = self.staircase(self._position.clamp(0, 1))
+            return feats
         return self._features
 
     @property
@@ -496,7 +529,7 @@ class CantorAddressComponent(TorchComponent):
     @property
     def fingerprint(self) -> Tensor:
         """Flattened features for compatibility, shape (levels * 2,)."""
-        return self._features.flatten()
+        return self.features.flatten()
 
     # =========================================================================
     # MEANINGFUL OPERATIONS
@@ -835,11 +868,17 @@ class CantorAddressBook:
             Number of messages delivered
         """
         delivered = 0
+        # Snapshot outgoing messages and clear queues before staging deliveries
+        pending = {
+            name: list(msgs)
+            for name, msgs in self._messages.items()
+            if msgs
+        }
+        for name in pending:
+            self._messages[name] = []
 
-        for from_name, messages in list(self._messages.items()):
-            if not messages:
-                continue
-
+        deliveries: Dict[str, List[Tensor]] = {}
+        for from_name, messages in pending.items():
             from_addr = self._addresses.get(from_name)
             if from_addr is None:
                 continue
@@ -847,15 +886,13 @@ class CantorAddressBook:
             # Find routable targets
             targets = self.find_routable(from_addr, min_alignment)
 
-            # Deliver to each target
+            # Stage deliveries without mutating pending queues
             for target_name in targets:
-                if target_name not in self._messages:
-                    self._messages[target_name] = []
-                self._messages[target_name].extend(messages)
+                deliveries.setdefault(target_name, []).extend(messages)
                 delivered += len(messages)
 
-            # Clear sent messages
-            self._messages[from_name] = []
+        for target_name, msgs in deliveries.items():
+            self._messages.setdefault(target_name, []).extend(msgs)
 
         return delivered
 

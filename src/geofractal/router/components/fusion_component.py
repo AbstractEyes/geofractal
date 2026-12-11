@@ -218,15 +218,15 @@ class GatedFusion(FusionComponent):
             self.out_proj = None
 
     def fuse(self, *inputs: Tensor) -> Tensor:
-        # Stack to [B, N, D] - compile-friendly, no movedim
-        stacked = torch.stack(inputs, dim=1)  # [B, N, D]
-        pooled = stacked.mean(dim=1)  # [B, D]
+        # Stack along dim=-2 -> [B, ..., N, D] (supports both 2D [B, D] and 3D [B, S, D])
+        stacked = torch.stack(inputs, dim=-2)  # [..., N, D]
+        pooled = stacked.mean(dim=-2)          # [..., D]
 
-        gates = torch.sigmoid(self.gate_proj(pooled))  # [B, N]
-        gates = gates.unsqueeze(-1)  # [B, N, 1]
+        gates = torch.sigmoid(self.gate_proj(pooled))  # [..., N]
+        gates = gates.unsqueeze(-1)                    # [..., N, 1]
 
-        gated = stacked * gates  # [B, N, D]
-        fused = gated.sum(dim=1)  # [B, D]
+        gated = stacked * gates  # [..., N, D]
+        fused = gated.sum(dim=-2)  # [..., D]
 
         if self.out_proj is not None:
             fused = self.out_proj(fused)
@@ -429,10 +429,10 @@ class ResidualFusion(FusionComponent):
             w_shape = [self.num_inputs] + [1] * (stacked.dim() - 1)
             x = (stacked * weights.view(*w_shape)).sum(dim=0)
         elif self.fusion_type == 'gated':
-            stacked = torch.stack(inputs, dim=1)  # [B, N, D]
-            gates = torch.sigmoid(self.inner(stacked.mean(dim=1)))  # [B, N]
-            gates = gates.unsqueeze(-1)  # [B, N, 1]
-            x = (stacked * gates).sum(dim=1)  # [B, D]
+            stacked = torch.stack(inputs, dim=-2)  # [..., N, D]
+            gates = torch.sigmoid(self.inner(stacked.mean(dim=-2)))  # [..., N]
+            gates = gates.unsqueeze(-1)  # [..., N, 1]
+            x = (stacked * gates).sum(dim=-2)  # [..., D]
 
         return residual + x
 
@@ -1312,7 +1312,7 @@ class BindingStrengthController(TorchComponent):
         learnable: bool = True,
         **kwargs,
     ):
-        super().__init__(name)
+        super().__init__(name, **kwargs)
 
         self.num_inputs = num_inputs
         self.binding_pairs = binding_pairs
@@ -1337,17 +1337,21 @@ class BindingStrengthController(TorchComponent):
         Apply binding strength boost to attention scores.
 
         Args:
-            attention_scores: [B, ..., num_inputs] where last dim is targets
+            attention_scores: [..., num_inputs, num_inputs] attention matrix
+                (or [..., num_inputs] target-only scores)
 
         Returns:
             Boosted attention scores
         """
         scores = attention_scores.clone()
+        has_source_dim = scores.dim() >= 2 and scores.shape[-2] == self.num_inputs
 
         for pair_idx, (src, tgt) in enumerate(self.binding_pairs):
             beta_val = torch.sigmoid(self.beta[pair_idx])
-            # Boost attention from source to target
-            scores[..., tgt] = scores[..., tgt] + beta_val
+            if has_source_dim:
+                scores[..., src, tgt] = scores[..., src, tgt] + beta_val
+            else:
+                scores[..., tgt] = scores[..., tgt] + beta_val
 
         return scores
 

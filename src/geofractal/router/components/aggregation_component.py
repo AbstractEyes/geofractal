@@ -243,13 +243,15 @@ class SlerpBlend(BlendMode):
 
         # Compute angle
         dot = (a_norm * b_norm).sum(dim=-1, keepdim=True)
-        dot = dot.clamp(-1 + self.eps, 1 - self.eps)
+        dot = dot.clamp(-1.0 + self.eps, 1.0 - self.eps)
         omega = torch.acos(dot)
 
-        # Compute slerp coefficients
-        sin_omega = torch.sin(omega).clamp_min(self.eps)
-        t1 = torch.sin((1 - alpha) * omega) / sin_omega
-        t2 = torch.sin(alpha * omega) / sin_omega
+        # Compute slerp coefficients with smooth lerp fallback for nearly parallel vectors
+        sin_omega = torch.sin(omega)
+        near_parallel = sin_omega.abs() < 1e-4
+        safe_sin = torch.where(near_parallel, torch.ones_like(sin_omega), sin_omega)
+        t1 = torch.where(near_parallel, 1.0 - alpha, torch.sin((1.0 - alpha) * omega) / safe_sin)
+        t2 = torch.where(near_parallel, alpha, torch.sin(alpha * omega) / safe_sin)
 
         return t1 * a + t2 * b
 
@@ -1247,7 +1249,7 @@ class SimilarityAggregation(Aggregation):
         stepped_flat = stepped.view(B, S, -1)
         ref_flat = ref.view(B, 1, -1)
 
-        return F.cosine_similarity(stepped_flat, ref_flat, dim=-1)
+        return (F.cosine_similarity(stepped_flat, ref_flat, dim=-1) + 1.0) * 0.5
 
 
 class CrossSimilarityAggregation(Aggregation):
@@ -1258,6 +1260,8 @@ class CrossSimilarityAggregation(Aggregation):
 
     def _compute_scores(self, stepped, alphas=None):
         B, S, T, D = stepped.shape
+        if S <= 1:
+            return torch.ones(B, S, device=stepped.device, dtype=stepped.dtype)
 
         stepped_flat = stepped.view(B, S, -1)  # [B, S, T*D]
         stepped_norm = F.normalize(stepped_flat, dim=-1)
@@ -1265,11 +1269,11 @@ class CrossSimilarityAggregation(Aggregation):
         # All-pairs similarity: [B, S, S]
         sim_matrix = torch.bmm(stepped_norm, stepped_norm.transpose(1, 2))
 
-        # Average similarity to all other steps (exclude self)
-        mask = 1 - torch.eye(S, device=stepped.device).unsqueeze(0)
-        scores = (sim_matrix * mask).sum(dim=-1) / (S - 1)
+        # Average similarity to all other steps (exclude self), shifted to [0, 1]
+        mask = 1 - torch.eye(S, device=stepped.device, dtype=stepped.dtype).unsqueeze(0)
+        scores = (sim_matrix * mask).sum(dim=-1) / max(S - 1, 1)
 
-        return scores
+        return (scores + 1.0) * 0.5
 
 
 class SimilarityTreeAggregation(Aggregation):
@@ -1293,12 +1297,12 @@ class SimilarityTreeAggregation(Aggregation):
             n = current.shape[1]
             current_flat = current.view(B, n, -1)
 
-            # Adjacent similarities
-            sims = F.cosine_similarity(
+            # Adjacent similarities shifted to [0, 1]
+            sims = (F.cosine_similarity(
                 current_flat[:, :-1],
                 current_flat[:, 1:],
                 dim=-1
-            )
+            ) + 1.0) * 0.5
 
             if n % 2 == 1:
                 n_pairs = (n - 1) // 2
@@ -1339,17 +1343,19 @@ class SlerpAggregation(Aggregation):
         self.eps = eps
 
     def _slerp(self, a: Tensor, b: Tensor, t: float) -> Tensor:
-        """Slerp between a and b."""
+        """Slerp between a and b with smooth lerp fallback for nearly parallel vectors."""
         a_norm = F.normalize(a, dim=-1, eps=self.eps)
         b_norm = F.normalize(b, dim=-1, eps=self.eps)
 
         dot = (a_norm * b_norm).sum(dim=-1, keepdim=True)
-        dot = dot.clamp(-1 + self.eps, 1 - self.eps)
+        dot = dot.clamp(-1.0 + self.eps, 1.0 - self.eps)
         omega = torch.acos(dot)
 
-        sin_omega = torch.sin(omega).clamp_min(self.eps)
-        t1 = torch.sin((1 - t) * omega) / sin_omega
-        t2 = torch.sin(t * omega) / sin_omega
+        sin_omega = torch.sin(omega)
+        near_parallel = sin_omega.abs() < 1e-4
+        safe_sin = torch.where(near_parallel, torch.ones_like(sin_omega), sin_omega)
+        t1 = torch.where(near_parallel, torch.full_like(sin_omega, 1.0 - t), torch.sin((1.0 - t) * omega) / safe_sin)
+        t2 = torch.where(near_parallel, torch.full_like(sin_omega, t), torch.sin(t * omega) / safe_sin)
 
         return t1 * a + t2 * b
 

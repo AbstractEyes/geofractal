@@ -344,17 +344,26 @@ class BaseRouter(nn.Module, ABC):
         """
         self._cache.clear()
 
+    def _iter_child_modules_for_cache(self):
+        """Yield (name, module) pairs across components and stages (for BaseTower)."""
+        for name, component in self.components.items():
+            yield name, component
+        stages = getattr(self, 'stages', None)
+        if stages is not None:
+            for idx, stage in enumerate(stages):
+                yield f"stages[{idx}]", stage
+
     def cache_clear_recursive(self) -> None:
         """
         Clear cache on this router and all nested routers.
 
-        Traverses component tree to clear all _cache dicts.
+        Traverses component tree (and tower stages if present) to clear all _cache dicts.
         """
         self._cache.clear()
-        for component in self.components.values():
+        for _, component in self._iter_child_modules_for_cache():
             if isinstance(component, BaseRouter):
                 component.cache_clear_recursive()
-            elif hasattr(component, '_cache'):
+            elif hasattr(component, '_cache') and isinstance(component._cache, dict):
                 component._cache.clear()
 
     def cache_keys(self) -> list:
@@ -430,7 +439,7 @@ class BaseRouter(nn.Module, ABC):
         """
         self.cache_to(device=device, dtype=dtype, non_blocking=non_blocking)
 
-        for component in self.components.values():
+        for _, component in self._iter_child_modules_for_cache():
             if isinstance(component, BaseRouter):
                 component.cache_to_recursive(device=device, dtype=dtype, non_blocking=non_blocking)
             elif hasattr(component, 'cache_to'):
@@ -473,7 +482,7 @@ class BaseRouter(nn.Module, ABC):
         forward passes (buffers, message queues, etc).
         """
         self._cache.clear()
-        for component in self.components.values():
+        for _, component in self._iter_child_modules_for_cache():
             if isinstance(component, BaseRouter):
                 component.reset()
 
@@ -540,7 +549,7 @@ class BaseRouter(nn.Module, ABC):
 
         device = torch.device(device) if device else None
 
-        self._network_to_recursive(self, device, dtype, strict, silent)
+        self._network_to_recursive(self, device, dtype, strict, silent, clear_cache=clear_cache)
 
         # Update strict constraints if move succeeded
         if device is not None:
@@ -557,9 +566,14 @@ class BaseRouter(nn.Module, ABC):
         dtype: Optional[torch.dtype],
         strict: bool,
         silent: bool,
+        clear_cache: bool = True,
     ) -> None:
         """
         Recursively move modules in network.
+
+        Moves direct parameters/buffers on `module`, recurses into container
+        modules (ModuleDict/ModuleList) and any module containing nested
+        BaseRouters so child routers use network_to() rather than raw .to().
 
         Args:
             module: Current module to process.
@@ -567,10 +581,47 @@ class BaseRouter(nn.Module, ABC):
             dtype: Target dtype.
             strict: Raise on incompatible.
             silent: Suppress warnings if not strict.
+            clear_cache: Forwarded to nested BaseRouter.network_to().
         """
+        # Move direct parameters and buffers attached directly to `module`
+        if device is not None or dtype is not None:
+            param_kwargs = {}
+            if device is not None:
+                param_kwargs['device'] = device
+            if dtype is not None:
+                param_kwargs['dtype'] = dtype
+
+            for param_name, param in module.named_parameters(recurse=False):
+                if param is not None:
+                    param.data = param.data.to(**param_kwargs)
+                    if param.grad is not None:
+                        param.grad.data = param.grad.data.to(**param_kwargs)
+
+            for buf_name, buf in module.named_buffers(recurse=False):
+                if buf is not None:
+                    buf_kwargs = {}
+                    if device is not None:
+                        buf_kwargs['device'] = device
+                    if dtype is not None and buf.is_floating_point():
+                        buf_kwargs['dtype'] = dtype
+                    if buf_kwargs:
+                        module._buffers[buf_name] = buf.to(**buf_kwargs)
+
         for name, child in module.named_children():
             if isinstance(child, BaseRouter):
-                child.network_to(device=device, dtype=dtype, strict=strict, silent=silent)
+                child.network_to(
+                    device=device,
+                    dtype=dtype,
+                    strict=strict,
+                    silent=silent,
+                    clear_cache=clear_cache,
+                )
+            elif isinstance(child, (nn.ModuleDict, nn.ModuleList)) or any(
+                isinstance(m, BaseRouter) for m in child.modules()
+            ):
+                self._network_to_recursive(
+                    child, device, dtype, strict, silent, clear_cache=clear_cache
+                )
             else:
                 try:
                     if device is not None and dtype is not None:
@@ -652,8 +703,8 @@ class BaseRouter(nn.Module, ABC):
                     cache_info[k] = {'type': type(v).__name__}
             result[path] = cache_info
 
-        # Recurse into components
-        for comp_name, comp in self.components.items():
+        # Recurse into components and tower stages
+        for comp_name, comp in self._iter_child_modules_for_cache():
             if isinstance(comp, BaseRouter):
                 result.update(comp.cache_debug(prefix=path))
             elif hasattr(comp, '_cache') and comp._cache:

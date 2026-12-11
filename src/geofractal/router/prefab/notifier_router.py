@@ -357,12 +357,12 @@ class NotifierRouter(BaseRouter):
         if source_addr is None:
             return 0
 
-        exclude = exclude or set()
-        exclude.add(source_name)
+        exclude_set = set(exclude) if exclude is not None else set()
+        exclude_set.add(source_name)
 
         queued = 0
         for target_name in self.book.addresses:
-            if target_name in exclude:
+            if target_name in exclude_set:
                 continue
 
             projected = self._maybe_project(payload, source_name, target_name)
@@ -384,27 +384,22 @@ class NotifierRouter(BaseRouter):
         return count
 
     def route_channel(self, channel: str) -> int:
-        """Route messages only between channel subscribers."""
+        """Route messages only between channel subscribers without dropping other outbox targets."""
         subscribers = self._channels.get(channel, set())
         count = 0
 
         for source_name in subscribers:
             source_addr = self.book.get(source_name)
-            if source_addr is None:
+            if source_addr is None or not hasattr(source_addr, 'outbox'):
                 continue
 
-            if hasattr(source_addr, 'flush_outbox'):
-                outbox = source_addr.flush_outbox()
-            else:
-                outbox = dict(source_addr.outbox)
-                source_addr.outbox.clear()
-
-            for target_name, message in outbox.items():
-                if target_name in subscribers:
-                    target_addr = self.book.get(target_name)
-                    if target_addr is not None:
-                        target_addr.deliver(source_name, message)
-                        count += 1
+            channel_targets = [t for t in list(source_addr.outbox.keys()) if t in subscribers]
+            for target_name in channel_targets:
+                message = source_addr.outbox.pop(target_name)
+                target_addr = self.book.get(target_name)
+                if target_addr is not None:
+                    target_addr.deliver(source_name, message)
+                    count += 1
 
         self._stats['messages_routed'] += count
         return count

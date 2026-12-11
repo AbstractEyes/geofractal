@@ -735,20 +735,28 @@ class SlerpAggregation(AggregationUtility):
             target_norm = F.normalize(target, dim=-1, eps=self.eps)
 
             # Angle
-            dot = (result_norm * target_norm).sum(dim=-1, keepdim=True).clamp(-1 + self.eps, 1 - self.eps)
+            dot = (result_norm * target_norm).sum(dim=-1, keepdim=True).clamp(-1.0 + self.eps, 1.0 - self.eps)
             theta = torch.acos(dot)
-            sin_theta = torch.sin(theta) + self.eps
+            sin_theta = torch.sin(theta)
+            near_parallel = sin_theta.abs() < 1e-4
+            safe_sin = torch.where(near_parallel, torch.ones_like(sin_theta), sin_theta)
 
-            # Slerp
-            w1 = torch.sin((1 - alpha) * theta) / sin_theta
-            w2 = torch.sin(alpha * theta) / sin_theta
+            # Slerp with lerp fallback for nearly parallel vectors
+            w1 = torch.where(near_parallel, torch.full_like(sin_theta, 1.0 - alpha), torch.sin((1.0 - alpha) * theta) / safe_sin)
+            w2 = torch.where(near_parallel, torch.full_like(sin_theta, alpha), torch.sin(alpha * theta) / safe_sin)
 
             # Preserve magnitudes
             result_mag = result.norm(dim=-1, keepdim=True)
             target_mag = target.norm(dim=-1, keepdim=True)
-            new_mag = result_mag * (1 - alpha) + target_mag * alpha
+            new_mag = result_mag * (1.0 - alpha) + target_mag * alpha
 
-            result = (w1 * result_norm + w2 * target_norm) * new_mag
+            blended_dir = w1 * result_norm + w2 * target_norm
+            blended_dir = torch.where(
+                near_parallel,
+                F.normalize(blended_dir, dim=-1, eps=self.eps),
+                blended_dir,
+            )
+            result = blended_dir * new_mag
 
         if mask is not None and original is not None:
             pos_mask = normalize_mask(mask, (B, T, D), device, dtype)

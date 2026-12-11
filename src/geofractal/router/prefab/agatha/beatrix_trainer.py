@@ -140,7 +140,10 @@ class BeatrixTrainer:
         self.model.train()
         self.optimizer.zero_grad()
 
-        batch = {k: v.to(self.device) for k, v in batch.items()}
+        batch = {
+            k: v.to(self.device) if isinstance(v, Tensor) else v
+            for k, v in batch.items()
+        }
 
         loss, metrics = self.model.compute_loss(batch)
         loss.backward()

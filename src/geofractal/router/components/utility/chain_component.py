@@ -130,6 +130,7 @@ class ChainComponent(TorchComponent):
                 f"Expected TorchComponent or BaseUtility, got {type(component).__name__}"
             )
 
+        object.__setattr__(component, 'parent', self)
         component.on_attach(self)
         return self
 
@@ -249,41 +250,43 @@ class ChainComponent(TorchComponent):
         return result
 
     # =========================================================================
-    # STATE DICT
+    # STATE DICT (PyTorch extra_state protocol)
     # =========================================================================
 
-    def state_dict(self, *args, **kwargs) -> Dict[str, Any]:
-        """Include utility configs and device mapping in state dict."""
-        state = super().state_dict(*args, **kwargs)
-
+    def get_extra_state(self) -> Dict[str, Any]:
+        """Serialize utility configs and device mapping via PyTorch extra_state."""
         utility_state = {}
         for i, util in enumerate(self._chain_utilities):
             utility_state[f"utility_{i}"] = {
                 'name': util.name,
                 'config': util.state_dict() if hasattr(util, 'state_dict') else {},
             }
-        state['_chain_utilities_state'] = utility_state
 
-        # Save order with device info as strings (serializable)
         order_serializable = [
             (kind, idx, str(dev) if dev else None)
             for kind, idx, dev in self._chain_order
         ]
-        state['_chain_order'] = order_serializable
+        return {
+            '_chain_utilities_state': utility_state,
+            '_chain_order': order_serializable,
+        }
 
-        return state
-
-    def load_state_dict(self, state: Dict[str, Any], strict: bool = True) -> None:
-        """Load utility configs from state dict."""
-        utility_state = state.pop('_chain_utilities_state', {})
-        order = state.pop('_chain_order', None)
-
-        super().load_state_dict(state, strict=strict)
-
+    def set_extra_state(self, state: Dict[str, Any]) -> None:
+        """Restore utility configs and chain order from extra_state."""
+        if not isinstance(state, dict):
+            return
+        utility_state = state.get('_chain_utilities_state', {})
         for i, util in enumerate(self._chain_utilities):
             key = f"utility_{i}"
             if key in utility_state and hasattr(util, 'load_state_dict'):
                 util.load_state_dict(utility_state[key].get('config', {}))
+
+        saved_order = state.get('_chain_order')
+        if saved_order is not None and len(saved_order) == len(self._chain_order):
+            self._chain_order = [
+                (kind, idx, torch.device(dev) if dev else None)
+                for kind, idx, dev in saved_order
+            ]
 
     # =========================================================================
     # REPRESENTATION

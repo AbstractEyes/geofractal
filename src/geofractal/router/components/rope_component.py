@@ -1311,10 +1311,10 @@ class BeatrixRoPE(BaseEmbedding):
 
     def embed(self, seq_len: int) -> Tuple[Tensor, Tensor]:
         """Get cos/sin embeddings - recomputes fresh using learnable params."""
-        if not hasattr(self, '_d2_cache') or seq_len > self._cached_seq_len:
+        if not hasattr(self, '_d2_cache') or seq_len != self._cached_seq_len:
             self._build_cache(seq_len)
 
-        d2 = self._d2_cache[:seq_len]  # (L, levels, 3)
+        d2 = self._d2_cache  # (L, levels, 3)
 
         # Compute soft assignment fresh (uses learnable _tau)
         tau = self._tau.double()
@@ -1510,11 +1510,13 @@ class CantorRoPE(BaseEmbedding):
         level_weights = 0.5 ** torch.arange(1, levels + 1, dtype=torch.float32)
         self.register_buffer('_level_weights', level_weights)
 
-        # Blend alpha for hybrid mode
+        # Blend alpha for hybrid mode (stored as logit so sigmoid(_blend_alpha) == blend_alpha)
+        alpha_clamped = max(1e-6, min(1.0 - 1e-6, float(blend_alpha)))
+        blend_logit = math.log(alpha_clamped / (1.0 - alpha_clamped))
         if learnable_blend:
-            self._blend_alpha = nn.Parameter(torch.tensor(blend_alpha, dtype=torch.float32))
+            self._blend_alpha = nn.Parameter(torch.tensor(blend_logit, dtype=torch.float32))
         else:
-            self.register_buffer('_blend_alpha', torch.tensor(blend_alpha, dtype=torch.float32))
+            self.register_buffer('_blend_alpha', torch.tensor(blend_logit, dtype=torch.float32))
 
         # Trend and deviation for aligned mode
         if learnable_trend:
@@ -1527,17 +1529,26 @@ class CantorRoPE(BaseEmbedding):
         # Per-level theta for hierarchical mode
         # Coarse levels get lower theta (longer wavelength)
         if mode == 'hierarchical':
-            level_thetas = theta * (2.0 ** torch.arange(levels, dtype=torch.float32))
-            for k in range(levels):
-                inv_freq = 1.0 / (level_thetas[k] ** (torch.arange(0, head_dim, 2).float() / head_dim))
-                self.register_buffer(f'inv_freq_level_{k}', inv_freq)
+            self._ensure_hierarchical_buffers()
 
         # Standard inverse frequencies
         inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
         self.register_buffer('inv_freq', inv_freq)
 
         # Build cache
+        self._cached_seq_len = 0
         self._build_cache(max_seq_len)
+
+    def _ensure_hierarchical_buffers(self) -> None:
+        """Create per-level inverse frequency buffers for hierarchical mode if absent."""
+        if hasattr(self, 'inv_freq_level_0'):
+            return
+        device = self.inv_freq.device if hasattr(self, 'inv_freq') else None
+        level_thetas = self.theta * (2.0 ** torch.arange(self.levels, dtype=torch.float32, device=device))
+        dim_idx = torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=device) / self.head_dim
+        for k in range(self.levels):
+            inv_freq = 1.0 / (level_thetas[k] ** dim_idx)
+            self.register_buffer(f'inv_freq_level_{k}', inv_freq)
 
     @property
     def blend_alpha(self) -> float:
@@ -1682,6 +1693,7 @@ class CantorRoPE(BaseEmbedding):
             self.register_buffer('_t_path_centered', t_path_centered, persistent=False)
 
         elif self._mode == 'hierarchical':
+            self._ensure_hierarchical_buffers()
             # Per-level rotations with hierarchical weighting
             branch_paths = self._compute_branch_paths(seq_len)  # (L, levels)
 
@@ -1712,15 +1724,17 @@ class CantorRoPE(BaseEmbedding):
             self.register_buffer('_cos', cos_combined, persistent=False)
             self.register_buffer('_sin', sin_combined, persistent=False)
 
+        self._cached_seq_len = seq_len
+
     def embed(self, seq_len: int) -> Tuple[Tensor, Tensor]:
-        """Get cos/sin embeddings for sequence length."""
+        """Get cos/sin embeddings for sequence length (normalized over seq_len)."""
         if self._mode == 'aligned':
             # Dynamic computation allows learnable trend/deviation
-            if seq_len > self._t_linear.shape[0]:
+            if seq_len != self._cached_seq_len or not hasattr(self, '_t_linear'):
                 self._build_cache(seq_len)
 
-            t_linear = self._t_linear[:seq_len]
-            t_path_centered = self._t_path_centered[:seq_len]
+            t_linear = self._t_linear
+            t_path_centered = self._t_path_centered
 
             # Combine: trend × linear + deviation × centered_path
             t_aligned = self._trend * t_linear + self._deviation * t_path_centered
@@ -1732,20 +1746,20 @@ class CantorRoPE(BaseEmbedding):
 
         elif self._mode == 'hybrid':
             # Blend embeddings
-            if seq_len > self._cos_std.shape[0]:
+            if seq_len != self._cached_seq_len or not hasattr(self, '_cos_std'):
                 self._build_cache(seq_len)
 
             alpha = torch.sigmoid(self._blend_alpha)
-            cos = (1 - alpha) * self._cos_std[:seq_len] + alpha * self._cos_path[:seq_len]
-            sin = (1 - alpha) * self._sin_std[:seq_len] + alpha * self._sin_path[:seq_len]
+            cos = (1 - alpha) * self._cos_std + alpha * self._cos_path
+            sin = (1 - alpha) * self._sin_std + alpha * self._sin_path
 
             # Renormalize to unit circle
             magnitude = torch.sqrt(cos ** 2 + sin ** 2 + 1e-8)
             return cos / magnitude, sin / magnitude
         else:
-            if seq_len > self._cos.shape[0]:
+            if seq_len != self._cached_seq_len or not hasattr(self, '_cos'):
                 self._build_cache(seq_len)
-            return self._cos[:seq_len], self._sin[:seq_len]
+            return self._cos, self._sin
 
     def get_branch_paths(self, seq_len: int) -> Tensor:
         """Get branch paths for visualization/debugging."""
@@ -1797,7 +1811,9 @@ class CantorRoPE(BaseEmbedding):
         if mode not in ('path_encoding', 'hybrid', 'hierarchical', 'aligned'):
             raise ValueError(f"Invalid mode: {mode}")
         self._mode = mode
-        self._build_cache(self.max_seq_len)
+        if mode == 'hierarchical':
+            self._ensure_hierarchical_buffers()
+        self._build_cache(self._cached_seq_len or self.max_seq_len)
 
     def modulate(self, x: Tensor, modulator: Tensor) -> Tensor:
         return x * modulator
@@ -1953,7 +1969,16 @@ class SinusoidalRoPE(BaseEmbedding):
             self._build_cache(max(seq_len, self.max_seq_len))
 
     def embed(self, seq_len: int) -> Tuple[Tensor, Tensor]:
-        """Get cos/sin embeddings for sequence length."""
+        """Get cos/sin embeddings for sequence length (differentiable when learnable)."""
+        if isinstance(self.phase, nn.Parameter) or isinstance(self.amplitude, nn.Parameter):
+            device = self._base_freq_tensor.device
+            positions = torch.arange(seq_len, dtype=torch.float32, device=device)
+            angles = positions.unsqueeze(1) * self._base_freq_tensor.unsqueeze(0) + self.phase.unsqueeze(0)
+            amp = self.amplitude.unsqueeze(0)
+            cos_vals = amp * torch.cos(angles)
+            sin_vals = amp * torch.sin(angles)
+            return torch.cat([cos_vals, cos_vals], dim=-1), torch.cat([sin_vals, sin_vals], dim=-1)
+
         self._ensure_cache(seq_len)
         return self._cos[:seq_len], self._sin[:seq_len]
 

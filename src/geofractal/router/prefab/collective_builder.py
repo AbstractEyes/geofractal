@@ -142,8 +142,8 @@ class HealthyCollective(BaseCollective):
 
         self.config = config
 
-        # Build the inner collective using geometric_tower_builder
-        self.inner = quick_collective(
+        # Build and attach the inner collective once via router components
+        inner_router = quick_collective(
             geometries=config.geometries,
             dim=config.dim,
             depth=config.depth,
@@ -152,9 +152,7 @@ class HealthyCollective(BaseCollective):
             fusion_type=config.fusion_type,
             name=f'{name}_inner',
         )
-
-        # Attach as a router
-        self.attach_router('inner', self.inner)
+        self.attach_router('inner', inner_router)
 
         # Health settings
         self.objects['_dead_threshold'] = config.collapse_threshold
@@ -165,6 +163,11 @@ class HealthyCollective(BaseCollective):
         self._batch_count = 0
         self._last_health: Optional[Dict[str, RouterHealth]] = None
         self._intervention_history: List[Dict] = []
+
+    @property
+    def inner(self) -> WideRouter:
+        """Expose inner collective router."""
+        return self['inner']
 
     @property
     def tower_names(self) -> List[str]:
@@ -535,16 +538,20 @@ class IsolatedCollective(BaseCollective):
             self.attach_router(family_name, router)
             self._family_names.append(family_name)
 
-        # Cross-family fusion
+        # Cross-family fusion (attach once via router components to avoid duplicate state_dict keys)
         num_families = len(self._family_names)
-        self.fusion = nn.Sequential(
+        fusion_mod = nn.Sequential(
             nn.Linear(dim * num_families, dim * 2),
             nn.GELU(),
             nn.Dropout(0.1),
             nn.Linear(dim * 2, dim),
             nn.LayerNorm(dim),
         )
-        self.attach('fusion', self.fusion)
+        self.attach('fusion', fusion_mod)
+
+    @property
+    def fusion(self) -> nn.Module:
+        return self['fusion']
 
     def forward(self, x: Tensor, mask: Tensor = None) -> Tensor:
         """Forward through isolated families then fuse."""
@@ -552,7 +559,7 @@ class IsolatedCollective(BaseCollective):
 
         for family_name in self._family_names:
             router = self.get_compiled(family_name)
-            result = router(x, mask=mask) if mask else router(x)
+            result = router(x, mask=mask) if mask is not None else router(x)
 
             # Extract fused output
             if hasattr(result, 'fused'):
@@ -568,7 +575,7 @@ class IsolatedCollective(BaseCollective):
 
         # Concatenate and fuse
         combined = torch.cat(family_outputs, dim=-1)
-        return self.fusion(combined)
+        return self['fusion'](combined)
 
 
 # =============================================================================

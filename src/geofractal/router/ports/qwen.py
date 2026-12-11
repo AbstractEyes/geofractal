@@ -163,6 +163,7 @@ class QwenPort(TorchPort):
     @torch.no_grad()
     def encode(self, prepared: dict) -> Tensor:
         """Run encoder and extract hidden states."""
+        self._last_attention_mask = prepared.get('attention_mask')
         outputs = self._model(
             input_ids=prepared['input_ids'],
             attention_mask=prepared['attention_mask'],
@@ -179,23 +180,44 @@ class QwenPort(TorchPort):
     # POSTPROCESS
     # =========================================================================
 
-    def postprocess(self, encoded: Tensor) -> Tensor:
-        """Pool hidden states to embeddings."""
-        # Get attention mask from last preprocess call
-        # This is a simplification - in production you'd pass it through
+    def postprocess(self, encoded: Tensor, attention_mask: Optional[Tensor] = None) -> Tensor:
+        """Pool hidden states to embeddings, respecting left/right padding masks."""
+        mask = attention_mask if attention_mask is not None else getattr(self, '_last_attention_mask', None)
+        if mask is not None and (mask.shape[:2] != encoded.shape[:2] or mask.device != encoded.device):
+            mask = None
 
         if self.pool == 'last':
-            # Last token (simplified - assumes no padding on right)
-            return encoded[:, -1]
+            if mask is None:
+                return encoded[:, -1]
+            # Index of last non-pad token per sequence
+            seq_len = encoded.shape[1]
+            positions = torch.arange(seq_len, device=encoded.device).unsqueeze(0)
+            last_idx = (mask.bool() * positions).max(dim=1).values
+            batch_idx = torch.arange(encoded.shape[0], device=encoded.device)
+            return encoded[batch_idx, last_idx]
 
         elif self.pool == 'first':
-            return encoded[:, 0]
+            if mask is None:
+                return encoded[:, 0]
+            # Index of first non-pad token per sequence (handles left padding)
+            seq_len = encoded.shape[1]
+            positions = torch.arange(seq_len, device=encoded.device).unsqueeze(0)
+            masked_pos = torch.where(mask.bool(), positions, torch.full_like(positions, seq_len))
+            first_idx = masked_pos.min(dim=1).values.clamp(max=seq_len - 1)
+            batch_idx = torch.arange(encoded.shape[0], device=encoded.device)
+            return encoded[batch_idx, first_idx]
 
         elif self.pool == 'mean':
-            return encoded.mean(dim=1)
+            if mask is None:
+                return encoded.mean(dim=1)
+            m = mask.unsqueeze(-1).to(encoded.dtype)
+            return (encoded * m).sum(dim=1) / m.sum(dim=1).clamp(min=1.0)
 
         elif self.pool == 'max':
-            return encoded.max(dim=1).values
+            if mask is None:
+                return encoded.max(dim=1).values
+            masked = encoded.masked_fill(~mask.bool().unsqueeze(-1), float('-inf'))
+            return masked.max(dim=1).values
 
         else:
             raise ValueError(f"Unknown pool strategy: {self.pool}")

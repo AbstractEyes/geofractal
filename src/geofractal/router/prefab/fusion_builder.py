@@ -188,6 +188,13 @@ class FusionConfig:
 # CONTROLLERS
 # =============================================================================
 
+def _init_to_logit(value: float, vmin: float, vmax: float, eps: float = 1e-6) -> float:
+    """Convert target value in [vmin, vmax] to logit space for sigmoid parameterization."""
+    span = max(vmax - vmin, eps)
+    p = max(eps, min(1.0 - eps, (value - vmin) / span))
+    return math.log(p / (1.0 - p))
+
+
 class AlphaController(TorchComponent):
     """
     Controls neighbor bleed-over / interpolation strength.
@@ -213,7 +220,8 @@ class AlphaController(TorchComponent):
         self.per_stage = config.alpha_per_stage
 
         shape = (num_stages,) if self.per_stage else (1,)
-        alpha_init = torch.full(shape, config.alpha_init)
+        logit_val = _init_to_logit(config.alpha_init, config.alpha_min, config.alpha_max)
+        alpha_init = torch.full(shape, logit_val)
 
         if config.alpha_learnable:
             self.alpha_raw = nn.Parameter(alpha_init)
@@ -261,7 +269,8 @@ class BetaController(TorchComponent):
         self.per_stage = config.beta_per_stage
 
         shape = (num_stages,) if self.per_stage else (1,)
-        beta_init = torch.full(shape, config.beta_init)
+        logit_val = _init_to_logit(config.beta_init, config.beta_min, config.beta_max)
+        beta_init = torch.full(shape, logit_val)
 
         if config.beta_learnable:
             self.beta_raw = nn.Parameter(beta_init)
@@ -569,13 +578,14 @@ class FusionBuilder:
         if preset_name not in cls.PRESETS:
             raise ValueError(f"Unknown preset: {preset_name}. Available: {list(cls.PRESETS.keys())}")
 
-        preset = cls.PRESETS[preset_name].copy()
+        import copy
+        preset = copy.deepcopy(cls.PRESETS[preset_name])
 
         # Apply overrides
         for key, value in overrides.items():
             if key == 'controllers' and isinstance(value, dict):
-                # Merge controller config
-                base_ctrl = preset.get('controllers', ControllerConfig())
+                # Merge controller config on a fresh copy
+                base_ctrl = copy.deepcopy(preset.get('controllers', ControllerConfig()))
                 if isinstance(base_ctrl, ControllerConfig):
                     for k, v in value.items():
                         setattr(base_ctrl, k, v)
@@ -829,8 +839,12 @@ class ConfigurableFusion(BaseRouter):
                 stage_outputs.append(out)
                 intermediates.append(out)
 
-            # Combine with gamma if available
-            if self.controllers and self.controllers.gamma is not None:
+            # Combine with gamma if available and sized for the number of stage outputs
+            if (
+                self.controllers
+                and self.controllers.gamma is not None
+                and getattr(self.controllers.gamma, 'num_inputs', None) == len(stage_outputs)
+            ):
                 output = self.controllers.gamma.weighted_sum(stage_outputs)
             else:
                 # Simple mean
@@ -852,9 +866,16 @@ class ConfigurableFusion(BaseRouter):
             # Fuse current with next input
             next_input = inputs[i + 1]
 
-            # If stage supports alpha, pass it
+            # If stage supports alpha, update safely (avoid TypeError when alpha is an nn.Parameter)
             if alpha is not None and hasattr(stage, 'alpha'):
-                stage.alpha = alpha
+                existing_alpha = getattr(stage, 'alpha')
+                if isinstance(existing_alpha, nn.Parameter):
+                    with torch.no_grad():
+                        existing_alpha.copy_(alpha.to(device=existing_alpha.device, dtype=existing_alpha.dtype))
+                elif isinstance(existing_alpha, (float, int)):
+                    stage.alpha = float(alpha.item())
+                else:
+                    stage.alpha = alpha
 
             current = stage(current, next_input)
             intermediates.append(current)

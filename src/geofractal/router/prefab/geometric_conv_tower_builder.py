@@ -913,7 +913,7 @@ class ConfigurableConvTower(BaseTower):
     def fingerprint(self) -> Tensor:
         fp = F.normalize(self['address'].fingerprint, dim=-1)
         if self._inverted:
-            fp = 1.0 - fp
+            fp = -fp
         return fp
 
     @property
@@ -1234,11 +1234,19 @@ def quick_conv_collective(
             fusion_type='walker_inception'
         )
     """
-    configs = [get_conv_config(t, **kwargs) for t in tower_types]
+    fusion_params = kwargs.pop('fusion_params', {})
+    counts: Dict[str, int] = {}
+    configs = []
+    for t in tower_types:
+        counts[t] = counts.get(t, 0) + 1
+        cfg_kwargs = dict(kwargs)
+        if tower_types.count(t) > 1 and 'name' not in cfg_kwargs:
+            cfg_kwargs['name'] = f"{t}_{counts[t] - 1}"
+        configs.append(get_conv_config(t, **cfg_kwargs))
     return ConvTowerCollective(
         name=name, tower_configs=configs, dim=dim, default_depth=depth,
         spatial_size=spatial_size, fusion_type=fusion_type,
-        fusion_params=kwargs.get('fusion_params', {}),
+        fusion_params=fusion_params,
     )
 
 

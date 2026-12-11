@@ -280,9 +280,12 @@ class GeometricTower(SafeAttachMixin, BaseTower):
             opinion: [B, D] pooled output
             features: [B, L, D] full sequence
         """
+        # Retrieve attached RoPE if available
+        rope = self['rope'] if 'rope' in self else None
+
         # Process through transformer blocks (stages)
         for block in self.stages:
-            x, _ = block(x, mask=mask)
+            x, _ = block(x, mask=mask, rope=rope)
 
         # Final norm
         features = self['final_norm'](x)

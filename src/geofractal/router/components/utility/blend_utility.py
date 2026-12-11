@@ -204,20 +204,28 @@ class SlerpBlend(BlendUtility):
         b_norm = b / (b.norm(dim=-1, keepdim=True) + self.eps)
 
         # Angle between vectors
-        dot = (a_norm * b_norm).sum(dim=-1, keepdim=True).clamp(-1 + self.eps, 1 - self.eps)
+        dot = (a_norm * b_norm).sum(dim=-1, keepdim=True).clamp(-1.0 + self.eps, 1.0 - self.eps)
         theta = torch.acos(dot)
 
-        # Slerp formula
-        sin_theta = torch.sin(theta) + self.eps
-        wa = torch.sin((1 - alpha) * theta) / sin_theta
-        wb = torch.sin(alpha * theta) / sin_theta
+        # Slerp formula with smooth lerp fallback when vectors are nearly parallel (theta -> 0)
+        sin_theta = torch.sin(theta)
+        near_parallel = sin_theta.abs() < 1e-4
+        safe_sin = torch.where(near_parallel, torch.ones_like(sin_theta), sin_theta)
+        wa = torch.where(near_parallel, 1.0 - alpha, torch.sin((1.0 - alpha) * theta) / safe_sin)
+        wb = torch.where(near_parallel, alpha, torch.sin(alpha * theta) / safe_sin)
 
         # Preserve original magnitudes
         a_mag = a.norm(dim=-1, keepdim=True)
         b_mag = b.norm(dim=-1, keepdim=True)
         mag = a_mag + alpha * (b_mag - a_mag)
 
-        return (wa * a_norm + wb * b_norm) * mag
+        blended_dir = wa * a_norm + wb * b_norm
+        blended_dir = torch.where(
+            near_parallel,
+            blended_dir / (blended_dir.norm(dim=-1, keepdim=True) + self.eps),
+            blended_dir,
+        )
+        return blended_dir * mag
 
 
 # =============================================================================
