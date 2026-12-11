@@ -25,6 +25,10 @@ from .rotary_find import (
     apply_rotate_half,
     build_rotary_frequencies,
 )
+from .hf_export import (
+    export_hf_automodel,
+    upload_hf_automodel,
+)
 from .trainer import (
     MultiObjectSpatialLayoutGenerator,
     TrainerConfig,
@@ -48,10 +52,12 @@ __all__ = [
     "ZeroBornSpecialistBlock",
     "apply_rotate_half",
     "build_rotary_frequencies",
+    "export_hf_automodel",
     "freeze_module_parameters",
     "make_scoped_adamw",
     "off_domain_flow_abstention_loss",
     "off_domain_kl_abstention_loss",
     "partition_scoped_weight_decay",
     "unfreeze_modules",
+    "upload_hf_automodel",
 ]

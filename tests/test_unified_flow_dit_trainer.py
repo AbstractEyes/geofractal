@@ -48,3 +48,51 @@ def test_unified_flow_dit_trainer_end_to_end_smoke(tmp_path: Path):
     assert s2_abs["spec_in_domain_v_mse"] < s2_abs["trunk_in_domain_v_mse"] * 0.75
     assert s2_abs["off_domain_drift_mse"] < s2_raw["off_domain_drift_mse"] * 0.6
     assert (tmp_path / "smoke_run" / "receipt_seed1.json").exists()
+
+    # HF AutoModel bundle check (safetensors, config, AutoModel wrapper, Model Card, working example)
+    bundle_dir = Path(receipt["hf_bundle_dir"])
+    for fname in (
+        "config.json",
+        "model.safetensors",
+        "configuration_unified_flow_dit.py",
+        "modeling_unified_flow_dit.py",
+        "example_inference.py",
+        "README.md",
+    ):
+        assert (bundle_dir / fname).exists(), f"Missing HF AutoModel artifact: {fname}"
+
+    try:
+        import torch
+        from transformers import AutoModel
+    except ImportError:
+        return
+
+    loaded = AutoModel.from_pretrained(str(bundle_dir), trust_remote_code=True).to(trainer.device).eval()
+    g = torch.Generator().manual_seed(777)
+    bt = trainer.data.sample_batch(2, cfg.active_objects, "base", g, trainer.device)
+    t = torch.full((2,), 0.5, device=trainer.device)
+    with torch.no_grad():
+        v_orig, _ = trainer.model(
+            bt["x0"], t, cfg.grid_size, cfg.grid_size,
+            cond=bt["cond"], query_phases=bt["query_phases"], key_phases=bt["key_phases"],
+            active_specialists=["specialist_kl_abstain"],
+        )
+        v_hf = loaded(
+            bt["x0"], t, cfg.grid_size, cfg.grid_size,
+            cond=bt["cond"], query_phases=bt["query_phases"], key_phases=bt["key_phases"],
+            active_specialists=["specialist_kl_abstain"],
+        ).velocity
+        assert float((v_orig - v_hf).abs().max()) == 0.0
+
+        v_trunk = loaded(
+            bt["x0"], t, cfg.grid_size, cfg.grid_size,
+            cond=bt["cond"], query_phases=bt["query_phases"], key_phases=bt["key_phases"],
+            active_specialists=[],
+        ).velocity
+        loaded.set_specialist_scale("specialist_kl_abstain", 0.0)
+        v_skip = loaded(
+            bt["x0"], t, cfg.grid_size, cfg.grid_size,
+            cond=bt["cond"], query_phases=bt["query_phases"], key_phases=bt["key_phases"],
+            active_specialists=["specialist_kl_abstain"],
+        ).velocity
+        assert float((v_trunk - v_skip).abs().max()) == 0.0

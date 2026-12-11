@@ -22,30 +22,28 @@ if int(os.environ.get("OMP_NUM_THREADS", "0") or 0) == 0:
 
 import torch
 
+from geofractal.model.unified_flow_dit.hf_export import upload_hf_automodel
 from geofractal.model.unified_flow_dit.trainer import TrainerConfig, UnifiedFlowDiTTrainer
 
 
-def maybe_upload_hf(out_dir: Path, hf_repo: str, path_in_repo: str) -> None:
-    token = os.environ.get("HF_WRITE_TOKEN") or os.environ.get("HF_TOKEN")
+def maybe_upload_hf_bundle(bundle_dir: Path, hf_repo: str, private: bool = False) -> None:
+    token = (os.environ.get("HF_WRITE_TOKEN") or os.environ.get("HF_TOKEN") or "").strip()
     if not token:
         print("[HF] Skipping upload: HF_WRITE_TOKEN / HF_TOKEN not set.", flush=True)
         return
-    from huggingface_hub import HfApi
-
-    api = HfApi(token=token)
-    api.upload_folder(
-        repo_id=hf_repo,
-        folder_path=str(out_dir),
-        path_in_repo=path_in_repo,
-        repo_type="model",
-        commit_message=f"Upload UnifiedFlowDiT run receipts ({out_dir.name})",
+    url = upload_hf_automodel(
+        bundle_dir,
+        hf_repo,
+        token=token,
+        private=private,
+        commit_message=f"Publish UnifiedFlowDiT AutoModel weights, working example & model card ({bundle_dir.name})",
     )
-    print(f"[HF] Uploaded {out_dir} -> {hf_repo}/{path_in_repo}", flush=True)
+    print(f"[HF] Published AutoModel bundle {bundle_dir} -> {hf_repo} ({url})", flush=True)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--smoke", action="store_true", help="Fast 2-minute live smoke check (~$0.20 on GPU, ~15s CPU)")
+    parser.add_argument("--smoke", action="store_true", help="Fast live smoke check (~15s GPU / ~15s CPU)")
     parser.add_argument("--seeds", type=str, default="1,2")
     parser.add_argument("--grid-size", type=int, default=4)
     parser.add_argument("--patch-side", type=int, default=4)
@@ -57,9 +55,10 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--rotary-kind", type=str, default="golden_irrational", choices=["golden_irrational", "scaled_ntk4", "rope", "residue"])
     parser.add_argument("--no-hybrid-chordal", action="store_true", help="Run pure QK-norm softmax ablation instead of hybrid chordal")
+    parser.add_argument("--no-save-hf-bundle", action="store_true", help="Skip exporting AutoModel safetensors bundle")
     parser.add_argument("--out-dir", type=str, default="/content/runs/unified_flow_dit" if Path("/content").exists() else "runs/unified_flow_dit")
-    parser.add_argument("--hf-repo", type=str, default="", help="Optional HF model repo to upload receipts & grids")
-    parser.add_argument("--hf-subdir", type=str, default="unified_flow_dit_runs")
+    parser.add_argument("--hf-repo", type=str, default="", help="Optional HF model repo ID to create & publish AutoModel bundle to (e.g. AbstractPhil/unified-flow-dit-golden-hybrid-8x8)")
+    parser.add_argument("--hf-private", action="store_true", help="Create HF repo as private if creating new")
     args = parser.parse_args()
 
     seeds = [int(s) for s in args.seeds.split(",") if s.strip()]
@@ -73,6 +72,7 @@ def main() -> int:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    repo_label = args.hf_repo or f"AbstractPhil/unified-flow-dit-{args.rotary_kind}-{args.grid_size}x{args.grid_size}"
 
     all_receipts = []
     for s in seeds:
@@ -91,6 +91,8 @@ def main() -> int:
             batch_size=args.batch_size,
             seed=s,
             out_dir=str(out_dir),
+            save_hf_bundle=not args.no_save_hf_bundle,
+            hf_repo_id=repo_label,
         )
         print(f"\n[UnifiedFlowDiT] Starting seed={s} on {torch.device('cuda' if torch.cuda.is_available() else 'cpu')} ...", flush=True)
         trainer = UnifiedFlowDiTTrainer(cfg)
@@ -114,8 +116,12 @@ def main() -> int:
     summary_path.write_text(json.dumps(all_receipts, indent=2), encoding="utf-8")
     print(f"\n[COMPLETE] Summary saved to {summary_path}", flush=True)
 
-    if args.hf_repo:
-        maybe_upload_hf(out_dir, args.hf_repo, f"{args.hf_subdir}/{out_dir.name}")
+    if args.hf_repo and all_receipts:
+        # Publish the best-performing seed's AutoModel bundle cleanly to HF repo root
+        best = min(all_receipts, key=lambda r: r["stage1"]["phema_g8"]["occ_find_on_mse"])
+        bdir = best.get("hf_bundle_dir")
+        if bdir and Path(bdir).exists():
+            maybe_upload_hf_bundle(Path(bdir), args.hf_repo, private=args.hf_private)
     return 0
 
 

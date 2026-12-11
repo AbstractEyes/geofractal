@@ -69,6 +69,8 @@ class TrainerConfig:
     seed: int = 1
     strict_fp32: bool = True
     out_dir: str = "runs/unified_flow_dit"
+    save_hf_bundle: bool = True
+    hf_repo_id: str = "AbstractPhil/unified-flow-dit-golden-hybrid-8x8"
 
     @property
     def patch_dim(self) -> int:
@@ -127,25 +129,8 @@ class MultiObjectSpatialLayoutGenerator:
         assert (masks.sum(dim=(1, 2)) > 0).all(), "All shape masks must be non-empty"
         self.shape_masks = masks
 
-        # Fixed orthonormal projection from 8-d semantic descriptor (occ, r, g, b, 4-way shape) -> cond_dim
-        gen = torch.Generator().manual_seed(9001)
-        q, _ = torch.linalg.qr(torch.randn(cond_dim, 16, generator=gen))
-        self.desc_proj = q[:, :9].contiguous()  # (cond_dim, 9): [occ, r, g, b, s0..s3, domain_flag]
-
-    def sample_batch(
-        self,
-        batch_size: int,
-        active_objects: int,
-        domain: str,
-        gen: torch.Generator,
-        device: torch.device,
-    ) -> Dict[str, torch.Tensor]:
-        N = self.num_patches
-        K = min(active_objects, N)
-        P = self.patch_side
-
         # Palette: vivid distinct RGB colors in [-0.9, +0.9]
-        palette = torch.tensor(
+        self.palette = torch.tensor(
             [
                 [0.90, -0.70, -0.70],   # crimson
                 [-0.70, 0.85, -0.60],   # emerald
@@ -159,56 +144,72 @@ class MultiObjectSpatialLayoutGenerator:
             dtype=torch.float32,
         )
 
-        # Target patches: (B, N, 3, P, P)
-        x0 = torch.full((batch_size, N, 3, P, P), -0.80, dtype=torch.float32)  # dark slate bg
-        descs = torch.zeros((batch_size, N, 9), dtype=torch.float32)
-        occupied = torch.zeros((batch_size, N), dtype=torch.bool)
+        # Fixed orthonormal projection from 9-d semantic descriptor (occ, r, g, b, 4-way shape, domain) -> cond_dim
+        gen = torch.Generator().manual_seed(9001)
+        q, _ = torch.linalg.qr(torch.randn(cond_dim, 16, generator=gen))
+        self.desc_proj = q[:, :9].contiguous()  # (cond_dim, 9)
+
+    def sample_batch(
+        self,
+        batch_size: int,
+        active_objects: int,
+        domain: str,
+        gen: torch.Generator,
+        device: torch.device,
+    ) -> Dict[str, torch.Tensor]:
+        N = self.num_patches
+        K = min(active_objects, N)
+        P = self.patch_side
+
+        # Fully vectorized batch generation (eliminates CPU loop bottleneck on GPU)
+        cells = torch.rand((batch_size, N), generator=gen).argsort(dim=1)[:, :K]  # (B, K) unique cells
+        colors = torch.randint(0, len(self.palette), (batch_size, K), generator=gen)
+        shapes = torch.randint(0, 4, (batch_size, K), generator=gen)
+
+        cols = self.palette[colors]            # (B, K, 3)
+        masks = self.shape_masks[shapes]       # (B, K, P, P)
         dom_flag = 1.0 if domain == "specialist" else -1.0
 
-        for b in range(batch_size):
-            cells = torch.randperm(N, generator=gen)[:K]
-            colors = torch.randint(0, len(palette), (K,), generator=gen)
-            shapes = torch.randint(0, 4, (K,), generator=gen)
-            descs[b, :, 8] = dom_flag
-            for i in range(K):
-                c_idx = int(cells[i])
-                col = palette[int(colors[i])]
-                sh = int(shapes[i])
-                mask = self.shape_masks[sh]  # (P, P)
-                occupied[b, c_idx] = True
-                descs[b, c_idx, 0] = 1.0
-                descs[b, c_idx, 1:4] = col
-                descs[b, c_idx, 4 + sh] = 1.0
+        if domain == "specialist":
+            bg = torch.tensor([0.75, 0.65, -0.25], dtype=torch.float32).view(1, 1, 3, 1, 1)
+            fg = (-cols).clamp(-0.95, 0.95)[:, :, :, None, None]
+        else:
+            bg = torch.full((1, 1, 3, 1, 1), -0.80, dtype=torch.float32)
+            fg = cols[:, :, :, None, None]
+        obj_patches = bg * (1.0 - masks[:, :, None, :, :]) + fg * masks[:, :, None, :, :]  # (B, K, 3, P, P)
 
-                patch = torch.full((3, P, P), -0.80, dtype=torch.float32)
-                if domain == "specialist":
-                    # Specialist domain: bright golden rim background + inverted inner tint
-                    patch = torch.tensor([0.75, 0.65, -0.25]).view(3, 1, 1).expand(3, P, P).clone()
-                    fg = (-col).clamp(-0.95, 0.95)
-                else:
-                    fg = col
-                patch = patch * (1.0 - mask[None]) + fg.view(3, 1, 1) * mask[None]
-                x0[b, c_idx] = patch
+        x0 = torch.full((batch_size, N, 3, P, P), -0.80, dtype=torch.float32)
+        x0.scatter_(1, cells[:, :, None, None, None].expand(-1, -1, 3, P, P), obj_patches)
+
+        occupied = torch.zeros((batch_size, N), dtype=torch.bool)
+        occupied.scatter_(1, cells, torch.ones((batch_size, K), dtype=torch.bool))
+
+        descs = torch.zeros((batch_size, N, 9), dtype=torch.float32)
+        descs[:, :, 8] = dom_flag
+        obj_descs = torch.zeros((batch_size, K, 9), dtype=torch.float32)
+        obj_descs[:, :, 0] = 1.0
+        obj_descs[:, :, 1:4] = cols
+        obj_descs[:, :, 4:8] = F.one_hot(shapes, num_classes=4).float()
+        obj_descs[:, :, 8] = dom_flag
+        descs.scatter_(1, cells[:, :, None].expand(-1, -1, 9), obj_descs)
 
         # CRITICAL: Shuffle conditioning slot order per sample!
-        # Without Rotary FIND phase keys, the model CANNOT know which slot belongs to which cell!
-        slot_perm = torch.stack([torch.randperm(N, generator=gen) for _ in range(batch_size)], dim=0)  # (B, N)
+        slot_perm = torch.rand((batch_size, N), generator=gen).argsort(dim=1)  # (B, N)
         shuffled_descs = torch.gather(descs, 1, slot_perm[:, :, None].expand(-1, -1, 9))
         cond = shuffled_descs @ self.desc_proj.T  # (B, N, cond_dim)
 
-        # Query phases: patch c asks for key c; Key phases: shuffled slot j carries key slot_perm[b, j]!
         q_ids = torch.arange(N)[None].expand(batch_size, -1)
         q_phases = self.phase_bank.lookup(q_ids)
         k_phases = self.phase_bank.lookup(slot_perm)
         wrong_k_phases = self.phase_bank.lookup((slot_perm + 1) % N)
 
         return {
-            "x0": x0.reshape(batch_size, N, self.patch_dim).to(device),
-            "cond": cond.to(device),
-            "query_phases": q_phases.to(device),
-            "key_phases": k_phases.to(device),
-            "wrong_key_phases": wrong_k_phases.to(device),
-            "occupied": occupied.to(device),
+            "x0": x0.reshape(batch_size, N, self.patch_dim).to(device, non_blocking=True),
+            "cond": cond.to(device, non_blocking=True),
+            "query_phases": q_phases.to(device, non_blocking=True),
+            "key_phases": k_phases.to(device, non_blocking=True),
+            "wrong_key_phases": wrong_k_phases.to(device, non_blocking=True),
+            "occupied": occupied.to(device, non_blocking=True),
         }
 
 
@@ -488,6 +489,11 @@ class UnifiedFlowDiTTrainer:
 
         spec_abstain = _train_spec("specialist_kl_abstain", lambda_abs=self.cfg.lambda_abs)
         spec_no_abs = _train_spec("specialist_no_abstain_ctrl", lambda_abs=0.0)
+        # Detach failing control before saving/exporting so the published checkpoint holds only clean weights
+        if "specialist_no_abstain_ctrl" in self.model.specialists:
+            del self.model.specialists["specialist_no_abstain_ctrl"]
+            self.model.specialist_scales.pop("specialist_no_abstain_ctrl", None)
+
         drift_reduction = round(
             spec_no_abs["off_domain_drift_mse"] / max(spec_abstain["off_domain_drift_mse"], 1e-12), 2
         )
@@ -510,6 +516,25 @@ class UnifiedFlowDiTTrainer:
             },
         }
         (out_dir / f"receipt_seed{self.cfg.seed}.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+
+        if self.cfg.save_hf_bundle:
+            from .hf_export import export_hf_automodel
+
+            bundle_dir = out_dir / f"hf_bundle_seed{self.cfg.seed}"
+            imgs = [sheet_path] if sheet_path else []
+            export_hf_automodel(
+                self.model,
+                bundle_dir,
+                grid_size=self.cfg.grid_size,
+                patch_side=self.cfg.patch_side,
+                active_objects=self.cfg.active_objects,
+                receipt=receipt,
+                repo_id=self.cfg.hf_repo_id,
+                image_files=imgs,
+            )
+            receipt["hf_bundle_dir"] = str(bundle_dir)
+            (out_dir / f"receipt_seed{self.cfg.seed}.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+
         return receipt
 
 

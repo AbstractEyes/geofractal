@@ -105,9 +105,11 @@ class Axial2DRotaryEmbedding(nn.Module):
         if head_dim % 4 != 0:
             raise ValueError(f"head_dim must be divisible by 4 for 2D axial RoPE, got {head_dim}")
         self.head_dim = head_dim
+        self.kind = kind
+        self.theta = theta
         self.pairs_per_axis = head_dim // 4
         freqs = build_rotary_frequencies(self.pairs_per_axis, kind=kind, theta=theta)
-        self.register_buffer("freqs", freqs, persistent=False)
+        self.register_buffer("freqs", freqs, persistent=True)
 
     def angles_2d(self, height: int, width: int, device: torch.device) -> torch.Tensor:
         """Compute (1, 1, H*W, head_dim // 2) commuting axial phase tensor."""
