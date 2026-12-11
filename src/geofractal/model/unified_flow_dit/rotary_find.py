@@ -1,0 +1,280 @@
+"""
+Rotary Frequency Banks & Explicit Unit-Carrier Cross-Attention FIND Bus
+=======================================================================
+
+Implements the audited rotary and phase-coded addressing primitives from:
+  - rotary_catalogue.md (ScaledRoPE NTK x4, orthonormal simplex anchors)
+  - ALHENA-E / E25 (key-in-rotation FIND binding)
+  - gemini-mind M007 (T1 CaptionBERT-8192-Rotary foreign-word swap):
+      1. Cross-attention eliminates self-twin collisions automatically, so pure
+         phase locks without needing an external rho=2.18 key-length hack.
+      2. An explicit unit carrier on the FIND phase channels removes token-class
+         angle tilt completely (curing CaptionBERT's function-word dip).
+      3. Token-level residual write-in preserves bound payload (never mean-pool
+         washout).
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class RMSNorm(nn.Module):
+    """Parameter-light RMSNorm (always zero weight decay in scoped AdamW)."""
+
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms = x.float().pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
+        return (x.float() * rms).to(x.dtype) * self.weight
+
+
+def build_rotary_frequencies(
+    pairs: int,
+    kind: str = "scaled_ntk4",
+    theta: float = 10000.0,
+    scale_factor: float = 4.0,
+) -> torch.Tensor:
+    """Return exact float64-derived pair frequencies (radians / unit step) as float32 tensor.
+
+    Supported kinds:
+      - 'scaled_ntk4':       ScaledRoPE NTK x4 (rotary_catalogue.md house champion)
+      - 'golden_irrational': Smooth geometric span + golden-ratio Weyl irrational offset (zero primes;
+                             lowest kernel sidelobe 0.479 and 0.819 +- 0.013 REL 1024 in C001 Stage 1)
+      - 'rope':              Standard RoPE theta^(-j/P)
+      - 'residue':           Co-prime / prime moduli 2*pi / m_j
+      - 'simplex':           Orthonormal simplex anchors 2*pi*k / (2*P + 1)
+    """
+    j = np.arange(pairs, dtype=np.float64)
+    if kind == "scaled_ntk4":
+        dim = 2 * pairs
+        base = theta * (scale_factor ** (dim / max(dim - 2.0, 1.0)))
+        w = base ** (-j / pairs)
+    elif kind == "golden_irrational":
+        # Match NTK x4 high-to-low span (or compact span) with Weyl golden-ratio irrational jitter
+        phi = (1.0 + math.sqrt(5.0)) / 2.0
+        w_max, w_min = 0.962, 1.68e-2
+        u = (j + 0.15 * ((j * phi) % 1.0 - 0.5)) / max(1, pairs - 1)
+        u = np.clip(u, 0.0, 1.0)
+        u[0], u[-1] = 0.0, 1.0
+        w = w_max * ((w_min / w_max) ** u)
+    elif kind == "rope":
+        w = theta ** (-j / pairs)
+    elif kind == "residue":
+        moduli = [3, 4, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97]
+        if pairs > len(moduli):
+            raise ValueError(f"Residue bank supports up to {len(moduli)} pairs, got {pairs}")
+        w = (2.0 * math.pi) / np.asarray(moduli[:pairs], dtype=np.float64)
+    elif kind == "simplex":
+        w = (2.0 * math.pi * (j + 1.0)) / float(2 * pairs + 1)
+    else:
+        raise ValueError(f"Unknown rotary kind: {kind!r}")
+    return torch.tensor(w, dtype=torch.float32)
+
+
+def apply_rotate_half(x: torch.Tensor, angles: torch.Tensor) -> torch.Tensor:
+    """Exact fp32-angle rotate-half transformation.
+
+    Args:
+        x: (..., 2*P)
+        angles: broadcastable to (..., P)
+    """
+    p = x.shape[-1] // 2
+    a = x[..., :p].float()
+    b = x[..., p:].float()
+    c = angles.float().cos()
+    s = angles.float().sin()
+    out = torch.cat((a * c - b * s, a * s + b * c), dim=-1)
+    return out.to(x.dtype)
+
+
+class Axial2DRotaryEmbedding(nn.Module):
+    """Commuting 2D axial rotary embedding (row pairs + col pairs) for uniform DiT patches."""
+
+    def __init__(self, head_dim: int, kind: str = "scaled_ntk4", theta: float = 10000.0):
+        super().__init__()
+        if head_dim % 4 != 0:
+            raise ValueError(f"head_dim must be divisible by 4 for 2D axial RoPE, got {head_dim}")
+        self.head_dim = head_dim
+        self.pairs_per_axis = head_dim // 4
+        freqs = build_rotary_frequencies(self.pairs_per_axis, kind=kind, theta=theta)
+        self.register_buffer("freqs", freqs, persistent=False)
+
+    def angles_2d(self, height: int, width: int, device: torch.device) -> torch.Tensor:
+        """Compute (1, 1, H*W, head_dim // 2) commuting axial phase tensor."""
+        ys = torch.arange(height, device=device, dtype=torch.float32)
+        xs = torch.arange(width, device=device, dtype=torch.float32)
+        grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+        ang_y = grid_y.reshape(-1, 1) * self.freqs[None, :]
+        ang_x = grid_x.reshape(-1, 1) * self.freqs[None, :]
+        return torch.cat((ang_y, ang_x), dim=-1)[None, None, :, :]
+
+    def forward(self, q: torch.Tensor, k: torch.Tensor, height: int, width: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        ang = self.angles_2d(height, width, q.device)
+        return apply_rotate_half(q, ang), apply_rotate_half(k, ang)
+
+
+class PhaseKeyBank(nn.Module):
+    """Deterministic phase codebook for Rotary FIND slot/entity/region binding.
+
+    Supports:
+      - 'simplex': exact regular simplex anchors for capacity <= 2*P + 1 (zero mutual interference up to -1/(2P))
+      - 'random':  i.i.d. Uniform(0, 2*pi) phases for 10^6+ key capacity (ALHENA-E / CaptionBERT-Rotary law)
+    """
+
+    def __init__(self, num_keys: int, pairs: int, mode: str = "random", seed: int = 20261211):
+        super().__init__()
+        self.num_keys = num_keys
+        self.pairs = pairs
+        self.mode = mode
+        if mode == "simplex":
+            if num_keys > 2 * pairs + 1:
+                raise ValueError(f"Simplex bank holds at most 2*P+1={2 * pairs + 1} keys, got {num_keys}")
+            w = build_rotary_frequencies(pairs, kind="simplex").double()
+            ids = torch.arange(num_keys, dtype=torch.float64)[:, None]
+            phases = (ids * w[None, :]).float()
+        elif mode == "random":
+            gen = torch.Generator().manual_seed(seed)
+            phases = torch.rand((num_keys, pairs), generator=gen, dtype=torch.float32) * (2.0 * math.pi)
+        else:
+            raise ValueError(f"Unknown phase bank mode: {mode!r}")
+        self.register_buffer("phases", phases)
+
+    def lookup(self, key_ids: torch.Tensor) -> torch.Tensor:
+        """Return (..., pairs) phase angles for integer key_ids; negative IDs return zero phase."""
+        safe = key_ids.clamp(min=0, max=self.num_keys - 1)
+        ph = self.phases[safe]
+        if (key_ids < 0).any():
+            ph = torch.where((key_ids >= 0)[..., None], ph, torch.zeros_like(ph))
+        return ph
+
+
+class UnitCarrierRotaryFindCrossAttention(nn.Module):
+    """Explicit Unit-Carrier Cross-Attention Rotary FIND Bus + Token-Level Payload Reader.
+
+    Architecture (directly derived from M007):
+      - Q comes from target stream (e.g., spatial DiT patch tokens) with shape (B, N_q, D).
+      - K, V come from conditioning stream (e.g., 4B/9B worded cell layout tokens) with shape (B, N_k, D_cond).
+      - Disjoint Q/K streams eliminate self-twin collisions by construction (no rho=2.18 hold needed).
+      - Each head combines:
+          1. QK-normed learned content similarity (strict fp32 logits), AND
+          2. An explicit unit-carrier rotary phase channel:
+                 s_find(m, n) = (beta_h / P) * sum_{j=1}^P cos(phi_q,j(m) - phi_k,j(n))
+             which equals +beta_h on exact phase match regardless of token class
+             (nouns, numbers, function words, visual patches, or zero-mean vectors),
+             and ~0 with std 1/sqrt(2P) on mismatched phases!
+      - Token-level output writes the bound value payload directly into each query token's
+        residual stream (zero mean-pool washout).
+      - Built-in causal toggles (`find_enabled`) & sham verification (`return_attn`) for Law D/E checks.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        cond_dim: int,
+        num_heads: int = 4,
+        phase_pairs: int = 16,
+        init_find_gain: float = 12.0,
+        zero_init_out: bool = False,
+    ):
+        super().__init__()
+        if dim % num_heads != 0:
+            raise ValueError(f"dim ({dim}) must be divisible by num_heads ({num_heads})")
+        self.dim = dim
+        self.cond_dim = cond_dim
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.phase_pairs = phase_pairs
+
+        self.q_norm_in = RMSNorm(dim)
+        self.kv_norm_in = RMSNorm(cond_dim)
+        self.q_proj = nn.Linear(dim, dim, bias=False)
+        self.k_proj = nn.Linear(cond_dim, dim, bias=False)
+        self.v_proj = nn.Linear(cond_dim, dim, bias=False)
+        self.out_proj = nn.Linear(dim, dim, bias=True)
+
+        self.q_head_norm = RMSNorm(self.head_dim)
+        self.k_head_norm = RMSNorm(self.head_dim)
+
+        # Per-head learnable FIND gain (stored in log-space or softplus-ready; wd=0 in scoped AdamW)
+        # Parameterized cleanly so initial gain = init_find_gain
+        self.find_gain = nn.Parameter(torch.full((1, num_heads, 1, 1), float(init_find_gain)))
+        # Content gate allows clean balance between content matching and phase addressing
+        self.content_scale = nn.Parameter(torch.ones(1, num_heads, 1, 1))
+
+        if zero_init_out:
+            nn.init.zeros_(self.out_proj.weight)
+            nn.init.zeros_(self.out_proj.bias)
+
+    def _carrier_scores(
+        self,
+        query_phases: torch.Tensor,
+        key_phases: torch.Tensor,
+        query_bound_mask: Optional[torch.Tensor] = None,
+        key_bound_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Compute exact rotated unit-carrier inner product (B, 1, N_q, N_k) in fp32.
+
+        Representing rotated unit carrier e^{i phi} = (cos phi, sin phi) / sqrt(P):
+            <c(phi_q), c(phi_k)> = (1/P) * sum_j cos(phi_q,j - phi_k,j) in [-1, +1].
+        """
+        P = query_phases.shape[-1]
+        inv_p = 1.0 / float(P)
+        cq = torch.cat((query_phases.float().cos(), query_phases.float().sin()), dim=-1)  # (B, N_q, 2P)
+        ck = torch.cat((key_phases.float().cos(), key_phases.float().sin()), dim=-1)      # (B, N_k, 2P)
+        if query_bound_mask is not None:
+            cq = cq * query_bound_mask.float()[..., None]
+        if key_bound_mask is not None:
+            ck = ck * key_bound_mask.float()[..., None]
+        # (B, 1, N_q, N_k) in [-1, 1]
+        scores = torch.matmul(cq, ck.transpose(-1, -2)) * inv_p
+        return scores[:, None, :, :]
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cond: torch.Tensor,
+        query_phases: Optional[torch.Tensor] = None,
+        key_phases: Optional[torch.Tensor] = None,
+        query_bound_mask: Optional[torch.Tensor] = None,
+        key_bound_mask: Optional[torch.Tensor] = None,
+        cond_valid_mask: Optional[torch.Tensor] = None,
+        find_enabled: bool = True,
+        return_attn: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        B, Nq, D = x.shape
+        Nk = cond.shape[1]
+        H, Hd = self.num_heads, self.head_dim
+
+        q = self.q_proj(self.q_norm_in(x)).view(B, Nq, H, Hd).transpose(1, 2)
+        kv_in = self.kv_norm_in(cond)
+        k = self.k_proj(kv_in).view(B, Nk, H, Hd).transpose(1, 2)
+        v = self.v_proj(kv_in).view(B, Nk, H, Hd).transpose(1, 2)
+
+        q = self.q_head_norm(q)
+        k = self.k_head_norm(k)
+
+        # Strict fp32 attention logits (prevents bf16 overflow / S-1801 trap)
+        scale = 1.0 / math.sqrt(Hd)
+        logits = torch.matmul(q.float(), k.float().transpose(-1, -2)) * scale * self.content_scale.float()
+
+        if find_enabled and query_phases is not None and key_phases is not None:
+            find_scores = self._carrier_scores(query_phases, key_phases, query_bound_mask, key_bound_mask)
+            logits = logits + self.find_gain.float().clamp(min=0.0) * find_scores
+
+        if cond_valid_mask is not None:
+            logits = logits.masked_fill(~cond_valid_mask[:, None, None, :].bool(), -1e9)
+
+        attn = logits.softmax(dim=-1)
+        out = torch.matmul(attn, v.float()).to(x.dtype)
+        out = self.out_proj(out.transpose(1, 2).reshape(B, Nq, D))
+        return out, (attn if return_attn else None)
