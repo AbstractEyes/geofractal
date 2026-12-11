@@ -25,17 +25,25 @@ from .rotary_find import (
     apply_rotate_half,
     build_rotary_frequencies,
 )
+from .trainer import (
+    MultiObjectSpatialLayoutGenerator,
+    TrainerConfig,
+    UnifiedFlowDiTTrainer,
+)
 
 __all__ = [
     "Axial2DRotaryEmbedding",
     "ComposableVelocitySlider",
     "FlowDiTBlock",
+    "MultiObjectSpatialLayoutGenerator",
     "PhaseKeyBank",
     "PostHocEMA",
     "RMSNorm",
     "TimestepEmbedder",
+    "TrainerConfig",
     "UnifiedFlowDiT",
     "UnifiedFlowDiTConfig",
+    "UnifiedFlowDiTTrainer",
     "UnitCarrierRotaryFindCrossAttention",
     "ZeroBornSpecialistBlock",
     "apply_rotate_half",
