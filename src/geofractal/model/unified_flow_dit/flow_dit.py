@@ -418,11 +418,15 @@ class UnifiedFlowDiT(nn.Module):
         active_specialists: Optional[Sequence[str]] = None,
         t: Optional[torch.Tensor] = None,
         noise: Optional[torch.Tensor] = None,
+        t_sampling: str = "uniform",
     ) -> Dict[str, torch.Tensor]:
         """Rectified Flow velocity MSE + optional linear x0 structural supervision (exp013)."""
         B = x0.shape[0]
         if t is None:
-            t = torch.rand(B, device=x0.device, dtype=torch.float32).clamp(1e-3, 1.0 - 1e-3)
+            if t_sampling == "logit_normal":
+                t = torch.sigmoid(torch.randn(B, device=x0.device, dtype=torch.float32)).clamp(1e-3, 1.0 - 1e-3)
+            else:
+                t = torch.rand(B, device=x0.device, dtype=torch.float32).clamp(1e-3, 1.0 - 1e-3)
         if noise is None:
             noise = torch.randn_like(x0)
 
@@ -458,6 +462,81 @@ class UnifiedFlowDiT(nn.Module):
         }
 
     @torch.no_grad()
+    def cfg_sample(
+        self,
+        noise: torch.Tensor,
+        height: int,
+        width: int,
+        steps: int = 25,
+        power: float = 1.0,
+        method: str = "midpoint",
+        cfg_scale: float = 1.0,
+        cond: Optional[torch.Tensor] = None,
+        uncond: Optional[torch.Tensor] = None,
+        cond_valid_mask: Optional[torch.Tensor] = None,
+        uncond_valid_mask: Optional[torch.Tensor] = None,
+        query_phases: Optional[torch.Tensor] = None,
+        key_phases: Optional[torch.Tensor] = None,
+        query_bound_mask: Optional[torch.Tensor] = None,
+        key_bound_mask: Optional[torch.Tensor] = None,
+        find_enabled: bool = True,
+        active_specialists: Optional[Sequence[str]] = None,
+    ) -> torch.Tensor:
+        """Rectified Flow ODE sampler supporting Euler and 2nd-order Midpoint (Lia parity) + CFG."""
+        x = noise.float().clone()
+        B = x.shape[0]
+        use_cfg = (float(cfg_scale) != 1.0) and (cond is not None) and (uncond is not None)
+
+        def _vel(x_in: torch.Tensor, t_scalar: float) -> torch.Tensor:
+            tb = torch.full((B,), t_scalar, device=x.device, dtype=torch.float32)
+            v_c, _ = self.forward(
+                x_in.to(noise.dtype),
+                tb,
+                height,
+                width,
+                cond=cond,
+                query_phases=query_phases,
+                key_phases=key_phases,
+                query_bound_mask=query_bound_mask,
+                key_bound_mask=key_bound_mask,
+                cond_valid_mask=cond_valid_mask,
+                find_enabled=find_enabled,
+                active_specialists=active_specialists,
+            )
+            if not use_cfg:
+                return v_c.float()
+            v_u, _ = self.forward(
+                x_in.to(noise.dtype),
+                tb,
+                height,
+                width,
+                cond=uncond,
+                query_phases=None,
+                key_phases=None,
+                query_bound_mask=None,
+                key_bound_mask=None,
+                cond_valid_mask=uncond_valid_mask,
+                find_enabled=False,
+                active_specialists=active_specialists,
+            )
+            return v_u.float() + float(cfg_scale) * (v_c.float() - v_u.float())
+
+        u = torch.linspace(0.0, 1.0, steps + 1, device=x.device, dtype=torch.float32)
+        ts = 1.0 - (u ** float(power))  # t=1 (noise) -> t=0 (data)
+        for k in range(steps):
+            t0 = float(ts[k])
+            t1 = float(ts[k + 1])
+            dt = t1 - t0  # negative
+            v0 = _vel(x, t0)
+            if method == "midpoint":
+                x_mid = x + 0.5 * dt * v0
+                v_mid = _vel(x_mid, 0.5 * (t0 + t1))
+                x = x + dt * v_mid
+            else:
+                x = x + dt * v0
+        return x.to(noise.dtype)
+
+    @torch.no_grad()
     def front_loaded_euler_sample(
         self,
         noise: torch.Tensor,
@@ -475,32 +554,23 @@ class UnifiedFlowDiT(nn.Module):
         active_specialists: Optional[Sequence[str]] = None,
     ) -> torch.Tensor:
         """Front-loaded Euler ODE sampler from t=1 (noise) -> t=0 (data)."""
-        x = noise.clone()
-        B = x.shape[0]
-        # Front-loaded schedule: denser steps near t=1 where structure forms
-        u = torch.linspace(0.0, 1.0, steps + 1, device=x.device, dtype=torch.float32)
-        ts = 1.0 - (u ** float(power))  # starts at 1.0, ends at 0.0
-        for k in range(steps):
-            t_cur = ts[k]
-            t_nxt = ts[k + 1]
-            dt = t_nxt - t_cur  # negative (integrating from 1 -> 0)
-            t_batch = torch.full((B,), float(t_cur), device=x.device, dtype=torch.float32)
-            v_pred, _ = self.forward(
-                x,
-                t_batch,
-                height,
-                width,
-                cond=cond,
-                query_phases=query_phases,
-                key_phases=key_phases,
-                query_bound_mask=query_bound_mask,
-                key_bound_mask=key_bound_mask,
-                cond_valid_mask=cond_valid_mask,
-                find_enabled=find_enabled,
-                active_specialists=active_specialists,
-            )
-            x = x + dt * v_pred
-        return x
+        return self.cfg_sample(
+            noise=noise,
+            height=height,
+            width=width,
+            steps=steps,
+            power=power,
+            method="euler",
+            cfg_scale=1.0,
+            cond=cond,
+            cond_valid_mask=cond_valid_mask,
+            query_phases=query_phases,
+            key_phases=key_phases,
+            query_bound_mask=query_bound_mask,
+            key_bound_mask=key_bound_mask,
+            find_enabled=find_enabled,
+            active_specialists=active_specialists,
+        )
 
 
 class PostHocEMA:

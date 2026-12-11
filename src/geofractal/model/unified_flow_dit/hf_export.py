@@ -57,6 +57,14 @@ class UnifiedFlowDiTPretrainedConfig(PretrainedConfig):
         active_objects: int = 12,
         attached_specialists: Optional[List[Dict[str, Any]]] = None,
         attached_sliders: Optional[List[Dict[str, Any]]] = None,
+        vae_id: Optional[str] = None,
+        text_encoder_id: Optional[str] = None,
+        lora_adapter_id: Optional[str] = None,
+        latent_channels: int = 32,
+        latent_patch_size: int = 2,
+        latent_mean: Optional[List[float]] = None,
+        latent_std: Optional[List[float]] = None,
+        track_name: Optional[str] = None,
         **kwargs: Any,
     ):
         super().__init__(**kwargs)
@@ -78,6 +86,14 @@ class UnifiedFlowDiTPretrainedConfig(PretrainedConfig):
         self.active_objects = int(active_objects)
         self.attached_specialists = list(attached_specialists or [])
         self.attached_sliders = list(attached_sliders or [])
+        self.vae_id = vae_id
+        self.text_encoder_id = text_encoder_id
+        self.lora_adapter_id = lora_adapter_id
+        self.latent_channels = int(latent_channels)
+        self.latent_patch_size = int(latent_patch_size)
+        self.latent_mean = list(latent_mean) if latent_mean is not None else None
+        self.latent_std = list(latent_std) if latent_std is not None else None
+        self.track_name = track_name
 '''
 
 _MODELING_PY = '''"""Hugging Face AutoModel wrapper for UnifiedFlowDiT (geofractal).
@@ -147,8 +163,6 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
         self.post_init()
 
     def _init_weights(self, module: torch.nn.Module) -> None:
-        # UnifiedFlowDiT initializes adaLN-Zero and ZeroBornSpecialistBlock outputs to exact 0.0;
-        # preserve that initialization cleanly instead of overwriting with generic normal noise.
         return
 
     def set_specialist_scale(self, name: str, scale: float) -> None:
@@ -161,6 +175,19 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
     def make_phase_bank(self, num_keys: Optional[int] = None, mode: str = "random", seed: int = 20261211) -> PhaseKeyBank:
         n = num_keys or (self.config.grid_size * self.config.grid_size + 32)
         return PhaseKeyBank(num_keys=n, pairs=self.config.phase_pairs, mode=mode, seed=seed)
+
+    def unpatchify_latents(self, tokens: torch.Tensor, denormalize: bool = True) -> torch.Tensor:
+        """Convert (B, H*W, C*p*p) patch tokens back to (B, C, H*p, W*p) VAE latents."""
+        B = tokens.shape[0]
+        H = W = int(self.config.grid_size)
+        C = int(self.config.latent_channels)
+        p = int(self.config.latent_patch_size)
+        x = tokens.float().view(B, H, W, C, p, p).permute(0, 3, 1, 4, 2, 5).reshape(B, C, H * p, W * p)
+        if denormalize and self.config.latent_mean is not None and self.config.latent_std is not None:
+            mean = torch.tensor(self.config.latent_mean, device=x.device, dtype=torch.float32).view(1, C, 1, 1)
+            std = torch.tensor(self.config.latent_std, device=x.device, dtype=torch.float32).view(1, C, 1, 1)
+            x = x * std + mean
+        return x
 
     def forward(
         self,
@@ -198,6 +225,50 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
             return_find_attns=return_find_attns,
         )
         return UnifiedFlowDiTOutput(velocity=vel, find_attns=attns if return_find_attns else None)
+
+    @torch.no_grad()
+    def sample_cfg(
+        self,
+        noise: torch.Tensor,
+        height: Optional[int] = None,
+        width: Optional[int] = None,
+        steps: int = 25,
+        power: float = 1.0,
+        method: str = "midpoint",
+        cfg_scale: float = 3.0,
+        cond: Optional[torch.Tensor] = None,
+        uncond: Optional[torch.Tensor] = None,
+        cond_valid_mask: Optional[torch.Tensor] = None,
+        uncond_valid_mask: Optional[torch.Tensor] = None,
+        query_phases: Optional[torch.Tensor] = None,
+        key_phases: Optional[torch.Tensor] = None,
+        query_bound_mask: Optional[torch.Tensor] = None,
+        key_bound_mask: Optional[torch.Tensor] = None,
+        find_enabled: bool = True,
+        active_specialists: Optional[Sequence[str]] = None,
+    ) -> torch.Tensor:
+        """Rectified Flow Midpoint/Euler ODE sampler with optional CFG."""
+        h = int(height or self.config.grid_size)
+        w = int(width or self.config.grid_size)
+        return self.model.cfg_sample(
+            noise=noise,
+            height=h,
+            width=w,
+            steps=steps,
+            power=power,
+            method=method,
+            cfg_scale=cfg_scale,
+            cond=cond,
+            uncond=uncond,
+            cond_valid_mask=cond_valid_mask,
+            uncond_valid_mask=uncond_valid_mask,
+            query_phases=query_phases,
+            key_phases=key_phases,
+            query_bound_mask=query_bound_mask,
+            key_bound_mask=key_bound_mask,
+            find_enabled=find_enabled,
+            active_specialists=active_specialists,
+        )
 
     @torch.no_grad()
     def sample(
@@ -303,6 +374,94 @@ if __name__ == "__main__":
 '''
 
 
+def _build_real_image_example_script(repo_id: str, config_dict: Dict[str, Any]) -> str:
+    vae_id = config_dict.get("vae_id") or "black-forest-labs/FLUX.2-klein-4B"
+    enc_id = config_dict.get("text_encoder_id") or "Qwen/Qwen3.5-0.8B"
+    lora_id = config_dict.get("lora_adapter_id") or ""
+    is_t5 = "t5" in enc_id.lower()
+    if is_t5:
+        enc_block = f'''    from transformers import AutoTokenizer, T5EncoderModel
+    tok = AutoTokenizer.from_pretrained("{enc_id}")
+    enc = T5EncoderModel.from_pretrained("{enc_id}", torch_dtype=torch.bfloat16).to(device).eval()
+
+    def encode_prompts(prompts):
+        batch = tok(prompts, padding=True, truncation=True, max_length=96, return_tensors="pt").to(device)
+        with torch.no_grad():
+            h = enc(input_ids=batch.input_ids, attention_mask=batch.attention_mask).last_hidden_state
+        return h.float(), batch.attention_mask.bool()'''
+    else:
+        lora_line = (
+            f'    from peft import PeftModel\n'
+            f'    enc = PeftModel.from_pretrained(enc, "{lora_id}").merge_and_unload()\n'
+            if lora_id else ""
+        )
+        enc_block = f'''    from transformers import AutoModelForImageTextToText, AutoTokenizer
+    tok = AutoTokenizer.from_pretrained("{enc_id}")
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    enc = AutoModelForImageTextToText.from_pretrained("{enc_id}", torch_dtype=torch.bfloat16).to(device).eval()
+{lora_line}    enc.eval()
+
+    def encode_prompts(prompts):
+        batch = tok(prompts, padding=True, truncation=True, max_length=96, return_tensors="pt").to(device)
+        with torch.no_grad():
+            out = enc(input_ids=batch.input_ids, attention_mask=batch.attention_mask, output_hidden_states=True, use_cache=False)
+            h = out.hidden_states[-2]
+        return h.float(), batch.attention_mask.bool()'''
+
+    return f'''#!/usr/bin/env python3
+"""Standalone real-image AutoModel inference example for {repo_id}.
+
+Loads the published UnifiedFlowDiT via `AutoModel.from_pretrained(..., trust_remote_code=True)`,
+encodes text prompts with `{enc_id}`{f" + `{lora_id}`" if lora_id else ""}, samples latents
+with 25-step Midpoint CFG=3.0, and decodes 256x256 RGB photos through `{vae_id}` VAE.
+"""
+
+import torch
+from PIL import Image
+from diffusers import AutoencoderKLFlux2
+from transformers import AutoModel
+
+
+def main() -> None:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = AutoModel.from_pretrained("{repo_id}", trust_remote_code=True).to(device).eval()
+    vae = AutoencoderKLFlux2.from_pretrained("{vae_id}", subfolder="vae", torch_dtype=torch.float32).to(device).eval()
+
+{enc_block}
+
+    prompts = [
+        "A close-up portrait of a smiling young woman with curly brown hair in warm natural sunlight.",
+        "A studio portrait of an older man wearing round eyeglasses and a dark jacket.",
+    ]
+    cond, cond_mask = encode_prompts(prompts)
+    uncond, uncond_mask = encode_prompts([""] * len(prompts))
+
+    cfg = model.config
+    H = W = cfg.grid_size
+    gen = torch.Generator(device=device).manual_seed(42)
+    noise = torch.randn((len(prompts), H * W, cfg.patch_dim), generator=gen, device=device, dtype=torch.float32)
+
+    with torch.no_grad():
+        toks = model.sample_cfg(
+            noise, H, W, steps=25, method="midpoint", cfg_scale=3.0,
+            cond=cond, uncond=uncond, cond_valid_mask=cond_mask, uncond_valid_mask=uncond_mask,
+            active_specialists=[],
+        )
+        latents = model.unpatchify_latents(toks, denormalize=True)
+        imgs = vae.decode(latents).sample.clamp(-1.0, 1.0)
+        imgs = ((imgs + 1.0) * 127.5).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+
+    for i, arr in enumerate(imgs):
+        Image.fromarray(arr).save(f"sample_{{i}}.png")
+    print("Saved sample_0.png and sample_1.png | shape:", imgs.shape)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
 def _build_model_card(
     repo_id: str,
     config_dict: Dict[str, Any],
@@ -310,6 +469,99 @@ def _build_model_card(
     image_names: Sequence[str],
 ) -> str:
     n_trunk = receipt.get("n_trunk_params", "N/A") if receipt else "N/A"
+    is_real = bool(config_dict.get("vae_id"))
+
+    if is_real:
+        ev = (receipt or {}).get("eval", {})
+        s2 = (receipt or {}).get("stage2_specialist", {})
+        find_ev = (receipt or {}).get("find_eval", {})
+        enc_label = config_dict.get("text_encoder_id", "N/A")
+        if config_dict.get("lora_adapter_id"):
+            enc_label = f"`{enc_label}` + LoRA `{config_dict['lora_adapter_id']}`"
+        else:
+            enc_label = f"`{enc_label}`"
+
+        img_md = ""
+        if image_names:
+            img_md = "\n## Decoded Real-Image Samples (`256×256`, `FLUX.2-klein-4B` VAE)\n\n" + "\n".join(
+                f"### `{name}`\n![{name}]({name})\n" for name in image_names
+            )
+
+        spec_md = ""
+        if s2:
+            spec_md = f"""
+### Stage 2 — Frozen-Trunk Zero-Born `E10` Real-Photo Specialist (`{s2.get('subset_name', 'glasses')}`)
+| Metric | With Flow-KL Abstention | Failing Control (No Abstention `λ=0`) |
+|---|---:|---:|
+| Zero-Birth Max Err | **`{s2.get('with_kl', {}).get('zero_birth_max_err')}`** | `{s2.get('no_abs', {}).get('zero_birth_max_err')}` |
+| Toggle-Off (`scale=0`) Max Err | **`{s2.get('with_kl', {}).get('toggle_off_max_err')}`** | `{s2.get('no_abs', {}).get('toggle_off_max_err')}` |
+| In-Domain `v_MSE` (Trunk → Spec) ↓ | `{s2.get('with_kl', {}).get('trunk_in_v_mse')}` → **`{s2.get('with_kl', {}).get('spec_in_v_mse')}`** | `{s2.get('no_abs', {}).get('trunk_in_v_mse')}` → `{s2.get('no_abs', {}).get('spec_in_v_mse')}` |
+| Off-Domain Drift MSE ↓ | **`{s2.get('with_kl', {}).get('off_domain_drift_mse')}`** (**`{s2.get('drift_reduction_x')}×`** lower) | `{s2.get('no_abs', {}).get('off_domain_drift_mse')}` |
+"""
+
+        find_md = ""
+        if find_ev:
+            find_md = f"""
+### Causal Unit-Carrier Rotary `FIND` BBox Control (Real Multi-Object Photos)
+| Condition | Held-Out Velocity MSE ↓ | BBox CLIP Grounding ↑ |
+|---|---:|---:|
+| **`FIND_ON` (Matched BBox Phases)** | **`{find_ev.get('find_on_v_mse')}`** | **`{find_ev.get('find_on_grounding')}`** |
+| Failing Control: `FIND_OFF` | `{find_ev.get('find_off_v_mse')}` | `{find_ev.get('find_off_grounding')}` |
+| Failing Control: `WRONG_PHASE` | `{find_ev.get('wrong_phase_v_mse')}` | `{find_ev.get('wrong_phase_grounding')}` |
+"""
+
+        return f"""---
+library_name: transformers
+license: mit
+tags:
+  - geofractal
+  - text-to-image
+  - rectified-flow
+  - dit
+  - flux2-vae
+  - rotary-find
+  - hybrid-chordal
+  - zero-born-specialist
+  - kl-abstention
+  - phema
+  - custom_code
+---
+
+# `{repo_id}` — Real-Image `UnifiedFlowDiT` (`Golden_HybridChordal` + `FLUX.2` VAE + `pHEMA`)
+
+Real-image research-catalogue checkpoint from the **AbstractEyes / geofractal** `C003` Flagship Showdown (`{config_dict.get('track_name', 'real_image')}`), packaged with native Hugging Face `AutoModel` support (`trust_remote_code=True`).
+
+## Configuration & Provenance
+
+| Field | Value |
+|---|---|
+| Track / Dataset | `{config_dict.get('track_name', 'real_image')}` (`256×256` RGB) |
+| VAE | `{config_dict.get('vae_id')}` (`subfolder="vae"`, `32×32×32` latent, `2×2` patches → `256` tokens × `128`-d) |
+| Text Encoder | {enc_label} (`cond_dim={config_dict['cond_dim']}`) |
+| Trunk Architecture | `UnifiedFlowDiT`: `{config_dict['num_layers']}` layers, `d={config_dict['hidden_dim']}`, `h={config_dict['num_heads']}`, `{n_trunk}` params, `GoldenIrrational` 2D axial RoPE + alternating `[chordal, softmax]` (`Golden_HybridChordal`) + Unit-Carrier Rotary `FIND` cross-attention (`find_layers={config_dict['find_layers']}`) |
+| Optimizer & EMA | Audited `F12` Scoped Matrix `AdamW` (`wd=0.1` transport/readout, `wd=0.0` norms/biases/gates) + `pHEMA (g=8)` + `bf16` GEMMs with strict `fp32` attention logits |
+
+## Measured Evaluation (`pHEMA g=8`, `25`-Step Midpoint Sampler)
+
+| Metric | Value |
+|---|---:|
+| Held-Out Validation Velocity MSE ↓ | **`{ev.get('val_v_mse', 'N/A')}`** |
+| FID (`CFG=1.0` / `CFG=3.0`) ↓ | `{ev.get('fid_cfg1', 'N/A')}` / **`{ev.get('fid_cfg3', 'N/A')}`** |
+| KID (`CFG=3.0`) ↓ | **`{ev.get('kid_cfg3', 'N/A')}`** |
+| CLIP Score (`CFG=1.0` / `CFG=3.0`) ↑ | `{ev.get('clip_cfg1', 'N/A')}` / **`{ev.get('clip_cfg3', 'N/A')}`** |
+| Caption Grounding (`own - shuffled`, `CFG=3.0`) ↑ | **`{ev.get('grounding_cfg3', 'N/A')}`** |
+| Training Steps / Wall Time | `{ev.get('steps', 'N/A')}` steps / `{ev.get('train_sec', 'N/A')}s` |
+{find_md}{spec_md}{img_md}
+## Quickstart (`AutoModel`)
+
+See [`example_inference.py`](example_inference.py) for a complete runnable script that loads this checkpoint with `AutoModel.from_pretrained("{repo_id}", trust_remote_code=True)`, encodes prompts, runs 25-step Midpoint `CFG=3.0` sampling, and decodes `256×256` PNGs via `AutoencoderKLFlux2`.
+
+## Code & Lineage
+
+- Source library: [AbstractEyes/geofractal](https://github.com/AbstractEyes/geofractal) (`src/geofractal/model/unified_flow_dit/`)
+- Research ledger: `AbstractEyes/gemini-mind` (`C003`)
+"""
+
     s1 = (receipt or {}).get("stage1", {}).get("phema_g8", {})
     s1_last = (receipt or {}).get("stage1", {}).get("last_weights", {})
     s2_abs = (receipt or {}).get("stage2", {}).get("with_kl_abstention", {})
@@ -455,6 +707,14 @@ def export_hf_automodel(
     receipt: Optional[Dict[str, Any]] = None,
     repo_id: str = "AbstractPhil/unified-flow-dit-golden-hybrid-8x8",
     image_files: Optional[Sequence[Path | str]] = None,
+    vae_id: Optional[str] = None,
+    text_encoder_id: Optional[str] = None,
+    lora_adapter_id: Optional[str] = None,
+    latent_channels: int = 32,
+    latent_patch_size: int = 2,
+    latent_mean: Optional[Sequence[float]] = None,
+    latent_std: Optional[Sequence[float]] = None,
+    track_name: Optional[str] = None,
 ) -> Path:
     """Export a UnifiedFlowDiT checkpoint as a self-contained HF AutoModel directory."""
     from safetensors.torch import save_file
@@ -499,6 +759,14 @@ def export_hf_automodel(
         "active_objects": int(active_objects),
         "attached_specialists": specs,
         "attached_sliders": sliders,
+        "vae_id": vae_id,
+        "text_encoder_id": text_encoder_id,
+        "lora_adapter_id": lora_adapter_id,
+        "latent_channels": int(latent_channels),
+        "latent_patch_size": int(latent_patch_size),
+        "latent_mean": [float(v) for v in latent_mean] if latent_mean is not None else None,
+        "latent_std": [float(v) for v in latent_std] if latent_std is not None else None,
+        "track_name": track_name,
         "torch_dtype": str(next(model.parameters()).dtype).replace("torch.", ""),
     }
     (dst / "config.json").write_text(json.dumps(config_dict, indent=2), encoding="utf-8")
@@ -518,7 +786,8 @@ def export_hf_automodel(
     if receipt is not None:
         (dst / "metrics.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
 
-    (dst / "example_inference.py").write_text(_build_example_script(repo_id), encoding="utf-8")
+    ex_src = _build_real_image_example_script(repo_id, config_dict) if vae_id else _build_example_script(repo_id)
+    (dst / "example_inference.py").write_text(ex_src, encoding="utf-8")
     (dst / "README.md").write_text(_build_model_card(repo_id, config_dict, receipt, copied_images), encoding="utf-8")
     return dst
 

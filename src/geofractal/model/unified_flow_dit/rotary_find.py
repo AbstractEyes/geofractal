@@ -35,7 +35,7 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         rms = x.float().pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
-        return (x.float() * rms).to(x.dtype) * self.weight
+        return ((x.float() * rms) * self.weight.float()).to(x.dtype)
 
 
 def build_rotary_frequencies(
