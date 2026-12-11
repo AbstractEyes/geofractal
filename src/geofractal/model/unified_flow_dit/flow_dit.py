@@ -279,6 +279,7 @@ class UnifiedFlowDiT(nn.Module):
                 num_heads=self.config.num_heads,
                 phase_pairs=self.config.phase_pairs,
             )
+        mod_map.to(device=self.patch_in.weight.device, dtype=self.patch_in.weight.dtype)
         self.specialists[name] = mod_map
         self.specialist_scales[name] = 1.0
         return mod_map
@@ -298,6 +299,7 @@ class UnifiedFlowDiT(nn.Module):
             mod_map[str(idx)] = ComposableVelocitySlider(
                 dim=self.config.hidden_dim, rank=rank, time_dim=self.time_dim
             )
+        mod_map.to(device=self.patch_in.weight.device, dtype=self.patch_in.weight.dtype)
         self.sliders[name] = mod_map
         self.slider_alphas[name] = 1.0
         return mod_map
