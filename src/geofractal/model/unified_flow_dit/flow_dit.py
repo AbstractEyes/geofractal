@@ -36,6 +36,12 @@ from .kl_specialist import (
     off_domain_flow_abstention_loss,
     unfreeze_modules,
 )
+from .lucia_scene import (
+    LuciaSceneDocumentEncoder,
+    LuciaSceneDocumentEncoderConfig,
+    LuciaSceneEncoding,
+    ZeroBornSceneConditioningBlock,
+)
 from .rotary_find import (
     Axial2DRotaryEmbedding,
     PhaseKeyBank,
@@ -254,6 +260,11 @@ class UnifiedFlowDiT(nn.Module):
         self.specialist_scales: Dict[str, float] = {}
         self.sliders = nn.ModuleDict()
         self.slider_alphas: Dict[str, float] = {}
+        # Secondary structured scene conditioning (Lucia Scene Document stream — zero-born, 0.0 skip)
+        self.scene_conditioners = nn.ModuleDict()
+        self.scene_scale: float = 1.0
+        self.scene_dim: Optional[int] = None
+        self.scene_encoder: Optional[LuciaSceneDocumentEncoder] = None
 
     def attach_specialist(
         self,
@@ -304,8 +315,72 @@ class UnifiedFlowDiT(nn.Module):
         self.slider_alphas[name] = 1.0
         return mod_map
 
+    def attach_scene_conditioner(
+        self,
+        scene_dim: int,
+        layer_indices: Optional[Sequence[int]] = None,
+        num_heads: Optional[int] = None,
+    ) -> nn.ModuleDict:
+        """Attach zero-born secondary scene conditioning blocks (0.0 exact delta at birth)."""
+        indices = list(self.config.find_layers) if layer_indices is None else list(layer_indices)
+        nh = int(num_heads or self.config.num_heads)
+        self.scene_conditioners = nn.ModuleDict()
+        for idx in indices:
+            if not (0 <= idx < self.config.num_layers):
+                raise ValueError(f"Layer index {idx} out of range [0, {self.config.num_layers})")
+            self.scene_conditioners[str(idx)] = ZeroBornSceneConditioningBlock(
+                dim=self.config.hidden_dim,
+                scene_dim=int(scene_dim),
+                num_heads=nh,
+                time_dim=self.time_dim,
+            )
+        self.scene_conditioners.to(device=self.patch_in.weight.device, dtype=self.patch_in.weight.dtype)
+        self.scene_dim = int(scene_dim)
+        self.scene_scale = 1.0
+        return self.scene_conditioners
+
+    def attach_scene_encoder(
+        self,
+        config: Optional[LuciaSceneDocumentEncoderConfig] = None,
+        layer_indices: Optional[Sequence[int]] = None,
+    ) -> LuciaSceneDocumentEncoder:
+        """Attach a compact bidirectional `LuciaSceneDocumentEncoder` + zero-born conditioners."""
+        cfg = config or LuciaSceneDocumentEncoderConfig(
+            input_dim=self.config.cond_dim,
+            scene_dim=self.config.hidden_dim,
+            num_heads=self.config.num_heads,
+        )
+        enc = LuciaSceneDocumentEncoder(cfg).to(
+            device=self.patch_in.weight.device, dtype=self.patch_in.weight.dtype
+        )
+        self.scene_encoder = enc
+        if len(self.scene_conditioners) == 0 or self.scene_dim != cfg.scene_dim:
+            self.attach_scene_conditioner(scene_dim=cfg.scene_dim, layer_indices=layer_indices)
+        return enc
+
+    def encode_scene_bundle(
+        self,
+        section_embs: torch.Tensor,
+        role_ids: torch.Tensor,
+        facet_ids: torch.Tensor,
+        prov_ids: torch.Tensor,
+        valid_mask: torch.Tensor,
+        facet_scales: Optional[torch.Tensor] = None,
+    ) -> LuciaSceneEncoding:
+        """Run the attached `LuciaSceneDocumentEncoder` over a structured section tensor bundle."""
+        if self.scene_encoder is None:
+            raise RuntimeError("No scene_encoder attached; call attach_scene_encoder() first.")
+        return self.scene_encoder(
+            section_embs=section_embs,
+            role_ids=role_ids,
+            facet_ids=facet_ids,
+            prov_ids=prov_ids,
+            valid_mask=valid_mask,
+            facet_scales=facet_scales,
+        )
+
     def freeze_trunk(self) -> None:
-        """Freeze base trunk weights while keeping attached specialists/sliders trainable."""
+        """Freeze base trunk weights while keeping attached specialists/sliders/scene modules trainable."""
         trunk_modules = [
             self.patch_in,
             self.time_embed,
@@ -320,6 +395,12 @@ class UnifiedFlowDiT(nn.Module):
     def unfreeze_specialist(self, name: str) -> int:
         return unfreeze_modules([self.specialists[name]])
 
+    def unfreeze_scene_conditioning(self) -> int:
+        mods: List[nn.Module] = [self.scene_conditioners]
+        if self.scene_encoder is not None:
+            mods.append(self.scene_encoder)
+        return unfreeze_modules(mods)
+
     def set_specialist_scale(self, name: str, scale: float) -> None:
         if name not in self.specialists:
             raise KeyError(f"Unknown specialist: {name!r}")
@@ -329,6 +410,10 @@ class UnifiedFlowDiT(nn.Module):
         if name not in self.sliders:
             raise KeyError(f"Unknown slider: {name!r}")
         self.slider_alphas[name] = float(alpha)
+
+    def set_scene_scale(self, scale: float) -> None:
+        """Dial secondary Lucia scene conditioning strength (0.0 activates bit-exact code-path skip)."""
+        self.scene_scale = float(scale)
 
     def forward(
         self,
@@ -346,6 +431,10 @@ class UnifiedFlowDiT(nn.Module):
         active_specialists: Optional[Sequence[str]] = None,
         active_sliders: Optional[Sequence[str]] = None,
         return_find_attns: bool = False,
+        scene_cond: Optional[torch.Tensor] = None,
+        scene_valid_mask: Optional[torch.Tensor] = None,
+        scene_global: Optional[torch.Tensor] = None,
+        scene_scale: Optional[float] = None,
     ) -> Tuple[torch.Tensor, Dict[int, torch.Tensor]]:
         """Predict Rectified Flow velocity v(x_t, t) with shape (B, H*W, patch_dim)."""
         if x_t.shape[1] != height * width:
@@ -356,6 +445,8 @@ class UnifiedFlowDiT(nn.Module):
 
         spec_names = list(self.specialists.keys()) if active_specialists is None else list(active_specialists)
         slider_names = list(self.sliders.keys()) if active_sliders is None else list(active_sliders)
+        eff_scene_scale = self.scene_scale if scene_scale is None else float(scene_scale)
+        use_scene = (scene_cond is not None) and (eff_scene_scale != 0.0) and (len(self.scene_conditioners) > 0)
 
         find_attns: Dict[int, torch.Tensor] = {}
         for idx, blk in enumerate(self.blocks):
@@ -378,6 +469,15 @@ class UnifiedFlowDiT(nn.Module):
                 find_attns[idx] = fa
 
             sidx = str(idx)
+            if use_scene and sidx in self.scene_conditioners:
+                h = self.scene_conditioners[sidx](
+                    h,
+                    scene_cond=scene_cond,
+                    scene_valid_mask=scene_valid_mask,
+                    scene_global=scene_global,
+                    t_emb=t_emb,
+                    scale=eff_scene_scale,
+                )
             for sname in spec_names:
                 scale = self.specialist_scales.get(sname, 1.0)
                 if scale != 0.0 and sidx in self.specialists[sname]:
@@ -419,6 +519,10 @@ class UnifiedFlowDiT(nn.Module):
         t: Optional[torch.Tensor] = None,
         noise: Optional[torch.Tensor] = None,
         t_sampling: str = "uniform",
+        scene_cond: Optional[torch.Tensor] = None,
+        scene_valid_mask: Optional[torch.Tensor] = None,
+        scene_global: Optional[torch.Tensor] = None,
+        scene_scale: Optional[float] = None,
     ) -> Dict[str, torch.Tensor]:
         """Rectified Flow velocity MSE + optional linear x0 structural supervision (exp013)."""
         B = x0.shape[0]
@@ -447,6 +551,10 @@ class UnifiedFlowDiT(nn.Module):
             cond_valid_mask=cond_valid_mask,
             find_enabled=find_enabled,
             active_specialists=active_specialists,
+            scene_cond=scene_cond,
+            scene_valid_mask=scene_valid_mask,
+            scene_global=scene_global,
+            scene_scale=scene_scale,
         )
         v_loss = F.mse_loss(v_pred.float(), v_target.float())
         x0_pred = x_t.float() - t[:, None, None].float() * v_pred.float()
@@ -481,8 +589,15 @@ class UnifiedFlowDiT(nn.Module):
         key_bound_mask: Optional[torch.Tensor] = None,
         find_enabled: bool = True,
         active_specialists: Optional[Sequence[str]] = None,
+        scene_cond: Optional[torch.Tensor] = None,
+        scene_valid_mask: Optional[torch.Tensor] = None,
+        scene_global: Optional[torch.Tensor] = None,
+        scene_scale: Optional[float] = None,
+        uncond_scene_cond: Optional[torch.Tensor] = None,
+        uncond_scene_valid_mask: Optional[torch.Tensor] = None,
+        uncond_scene_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Rectified Flow ODE sampler supporting Euler and 2nd-order Midpoint (Lia parity) + CFG."""
+        """Rectified Flow ODE sampler supporting Euler and 2nd-order Midpoint (Lia parity) + dual CFG."""
         x = noise.float().clone()
         B = x.shape[0]
         use_cfg = (float(cfg_scale) != 1.0) and (cond is not None) and (uncond is not None)
@@ -502,6 +617,10 @@ class UnifiedFlowDiT(nn.Module):
                 cond_valid_mask=cond_valid_mask,
                 find_enabled=find_enabled,
                 active_specialists=active_specialists,
+                scene_cond=scene_cond,
+                scene_valid_mask=scene_valid_mask,
+                scene_global=scene_global,
+                scene_scale=scene_scale,
             )
             if not use_cfg:
                 return v_c.float()
@@ -518,6 +637,10 @@ class UnifiedFlowDiT(nn.Module):
                 cond_valid_mask=uncond_valid_mask,
                 find_enabled=False,
                 active_specialists=active_specialists,
+                scene_cond=uncond_scene_cond,
+                scene_valid_mask=uncond_scene_valid_mask,
+                scene_global=uncond_scene_global,
+                scene_scale=scene_scale if uncond_scene_cond is not None else 0.0,
             )
             return v_u.float() + float(cfg_scale) * (v_c.float() - v_u.float())
 

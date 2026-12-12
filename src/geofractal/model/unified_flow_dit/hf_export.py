@@ -57,6 +57,8 @@ class UnifiedFlowDiTPretrainedConfig(PretrainedConfig):
         active_objects: int = 12,
         attached_specialists: Optional[List[Dict[str, Any]]] = None,
         attached_sliders: Optional[List[Dict[str, Any]]] = None,
+        attached_scene_conditioner: Optional[Dict[str, Any]] = None,
+        attached_scene_encoder: Optional[Dict[str, Any]] = None,
         vae_id: Optional[str] = None,
         text_encoder_id: Optional[str] = None,
         lora_adapter_id: Optional[str] = None,
@@ -86,6 +88,8 @@ class UnifiedFlowDiTPretrainedConfig(PretrainedConfig):
         self.active_objects = int(active_objects)
         self.attached_specialists = list(attached_specialists or [])
         self.attached_sliders = list(attached_sliders or [])
+        self.attached_scene_conditioner = dict(attached_scene_conditioner) if attached_scene_conditioner else None
+        self.attached_scene_encoder = dict(attached_scene_encoder) if attached_scene_encoder else None
         self.vae_id = vae_id
         self.text_encoder_id = text_encoder_id
         self.lora_adapter_id = lora_adapter_id
@@ -114,6 +118,7 @@ from transformers.utils import ModelOutput
 
 from .configuration_unified_flow_dit import UnifiedFlowDiTPretrainedConfig
 from .flow_dit import UnifiedFlowDiT, UnifiedFlowDiTConfig
+from .lucia_scene import LuciaSceneDocumentEncoderConfig, LuciaSceneEncoding
 from .rotary_find import PhaseKeyBank
 
 
@@ -160,6 +165,22 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
                 rank=int(sl.get("rank", 8)),
             )
             self.model.set_slider_alpha(sl["name"], float(sl.get("alpha", 1.0)))
+        if getattr(config, "attached_scene_conditioner", None):
+            sc = config.attached_scene_conditioner
+            self.model.attach_scene_conditioner(
+                scene_dim=int(sc["scene_dim"]),
+                layer_indices=sc.get("layer_indices"),
+                num_heads=sc.get("num_heads"),
+            )
+            self.model.set_scene_scale(float(sc.get("scale", 1.0)))
+        if getattr(config, "attached_scene_encoder", None):
+            se = config.attached_scene_encoder
+            self.model.attach_scene_encoder(
+                LuciaSceneDocumentEncoderConfig(**se),
+                layer_indices=(config.attached_scene_conditioner or {}).get("layer_indices"),
+            )
+            if getattr(config, "attached_scene_conditioner", None):
+                self.model.set_scene_scale(float(config.attached_scene_conditioner.get("scale", 1.0)))
         self.post_init()
 
     def _init_weights(self, module: torch.nn.Module) -> None:
@@ -171,6 +192,29 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
 
     def set_slider_alpha(self, name: str, alpha: float) -> None:
         self.model.set_slider_alpha(name, alpha)
+
+    def set_scene_scale(self, scale: float) -> None:
+        """Set secondary Lucia scene conditioning strength (0.0 activates bit-exact code-path skip)."""
+        self.model.set_scene_scale(scale)
+
+    def encode_scene_bundle(
+        self,
+        section_embs: torch.Tensor,
+        role_ids: torch.Tensor,
+        facet_ids: torch.Tensor,
+        prov_ids: torch.Tensor,
+        valid_mask: torch.Tensor,
+        facet_scales: Optional[torch.Tensor] = None,
+    ) -> LuciaSceneEncoding:
+        """Encode parsed Lucia document section embeddings via the bundled bidirectional scene encoder."""
+        return self.model.encode_scene_bundle(
+            section_embs=section_embs,
+            role_ids=role_ids,
+            facet_ids=facet_ids,
+            prov_ids=prov_ids,
+            valid_mask=valid_mask,
+            facet_scales=facet_scales,
+        )
 
     def make_phase_bank(self, num_keys: Optional[int] = None, mode: str = "random", seed: int = 20261211) -> PhaseKeyBank:
         n = num_keys or (self.config.grid_size * self.config.grid_size + 32)
@@ -205,6 +249,10 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
         active_specialists: Optional[Sequence[str]] = None,
         active_sliders: Optional[Sequence[str]] = None,
         return_find_attns: bool = False,
+        scene_cond: Optional[torch.Tensor] = None,
+        scene_valid_mask: Optional[torch.Tensor] = None,
+        scene_global: Optional[torch.Tensor] = None,
+        scene_scale: Optional[float] = None,
     ) -> UnifiedFlowDiTOutput:
         h = int(height or self.config.grid_size)
         w = int(width or self.config.grid_size)
@@ -223,6 +271,10 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
             active_specialists=active_specialists,
             active_sliders=active_sliders,
             return_find_attns=return_find_attns,
+            scene_cond=scene_cond,
+            scene_valid_mask=scene_valid_mask,
+            scene_global=scene_global,
+            scene_scale=scene_scale,
         )
         return UnifiedFlowDiTOutput(velocity=vel, find_attns=attns if return_find_attns else None)
 
@@ -246,8 +298,15 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
         key_bound_mask: Optional[torch.Tensor] = None,
         find_enabled: bool = True,
         active_specialists: Optional[Sequence[str]] = None,
+        scene_cond: Optional[torch.Tensor] = None,
+        scene_valid_mask: Optional[torch.Tensor] = None,
+        scene_global: Optional[torch.Tensor] = None,
+        scene_scale: Optional[float] = None,
+        uncond_scene_cond: Optional[torch.Tensor] = None,
+        uncond_scene_valid_mask: Optional[torch.Tensor] = None,
+        uncond_scene_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Rectified Flow Midpoint/Euler ODE sampler with optional CFG."""
+        """Rectified Flow Midpoint/Euler ODE sampler with optional dual CFG."""
         h = int(height or self.config.grid_size)
         w = int(width or self.config.grid_size)
         return self.model.cfg_sample(
@@ -268,6 +327,13 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
             key_bound_mask=key_bound_mask,
             find_enabled=find_enabled,
             active_specialists=active_specialists,
+            scene_cond=scene_cond,
+            scene_valid_mask=scene_valid_mask,
+            scene_global=scene_global,
+            scene_scale=scene_scale,
+            uncond_scene_cond=uncond_scene_cond,
+            uncond_scene_valid_mask=uncond_scene_valid_mask,
+            uncond_scene_global=uncond_scene_global,
         )
 
     @torch.no_grad()
@@ -665,7 +731,9 @@ See [`example_inference.py`](example_inference.py) for a complete runnable scrip
 """
 
 
-def _inspect_attached_modules(model: UnifiedFlowDiT) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def _inspect_attached_modules(
+    model: UnifiedFlowDiT,
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
     specs: List[Dict[str, Any]] = []
     for name, mod_map in model.specialists.items():
         layer_indices = sorted(int(k) for k in mod_map.keys())
@@ -694,7 +762,31 @@ def _inspect_attached_modules(model: UnifiedFlowDiT) -> tuple[List[Dict[str, Any
                 "alpha": float(model.slider_alphas.get(name, 1.0)),
             }
         )
-    return specs, sliders
+    scene_cond_cfg: Optional[Dict[str, Any]] = None
+    if len(model.scene_conditioners) > 0:
+        sc_layers = sorted(int(k) for k in model.scene_conditioners.keys())
+        first_sc = next(iter(model.scene_conditioners.values()))
+        scene_cond_cfg = {
+            "scene_dim": int(first_sc.scene_dim),
+            "layer_indices": sc_layers,
+            "num_heads": int(first_sc.num_heads),
+            "scale": float(model.scene_scale),
+        }
+    scene_enc_cfg: Optional[Dict[str, Any]] = None
+    if model.scene_encoder is not None:
+        ec = model.scene_encoder.config
+        scene_enc_cfg = {
+            "input_dim": int(ec.input_dim),
+            "scene_dim": int(ec.scene_dim),
+            "num_layers": int(ec.num_layers),
+            "num_heads": int(ec.num_heads),
+            "mlp_ratio": float(ec.mlp_ratio),
+            "num_roles": int(ec.num_roles),
+            "num_facets": int(ec.num_facets),
+            "num_provenances": int(ec.num_provenances),
+            "use_facet_tokens": bool(ec.use_facet_tokens),
+        }
+    return specs, sliders, scene_cond_cfg, scene_enc_cfg
 
 
 def export_hf_automodel(
@@ -724,7 +816,7 @@ def export_hf_automodel(
 
     # 1. Copy exact sibling source modules so exported repo has zero drift & zero geofractal dependency
     pkg_dir = Path(__file__).resolve().parent
-    for fname in ("rotary_find.py", "kl_specialist.py", "flow_dit.py"):
+    for fname in ("rotary_find.py", "kl_specialist.py", "lucia_scene.py", "flow_dit.py"):
         shutil.copyfile(pkg_dir / fname, dst / fname)
 
     # 2. Write HF PretrainedConfig + PreTrainedModel wrapper files
@@ -732,7 +824,7 @@ def export_hf_automodel(
     (dst / "modeling_unified_flow_dit.py").write_text(_MODELING_PY, encoding="utf-8")
 
     # 3. Build config.json with auto_map for AutoConfig & AutoModel
-    specs, sliders = _inspect_attached_modules(model)
+    specs, sliders, scene_cond_cfg, scene_enc_cfg = _inspect_attached_modules(model)
     cfg = model.config
     config_dict: Dict[str, Any] = {
         "architectures": ["UnifiedFlowDiTForConditionalFlow"],
@@ -759,6 +851,8 @@ def export_hf_automodel(
         "active_objects": int(active_objects),
         "attached_specialists": specs,
         "attached_sliders": sliders,
+        "attached_scene_conditioner": scene_cond_cfg,
+        "attached_scene_encoder": scene_enc_cfg,
         "vae_id": vae_id,
         "text_encoder_id": text_encoder_id,
         "lora_adapter_id": lora_adapter_id,
