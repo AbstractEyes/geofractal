@@ -242,7 +242,12 @@ def main() -> int:
                         with torch.no_grad():
                             v_base_o, _ = trunk(xt_o, t_o, 16, 16, cond=co, cond_valid_mask=mo, find_enabled=False, active_specialists=[])
                         v_sp_o, _ = trunk(xt_o, t_o, 16, 16, cond=co, cond_valid_mask=mo, find_enabled=False, active_specialists=[arm_name])
-                        loss = l_in + lam * off_domain_flow_abstention_loss(v_sp_o, v_base_o)
+                        loss = l_in + off_domain_flow_abstention_loss(
+                            v_sp_o,
+                            v_base_o,
+                            torch.ones(bs_s, dtype=torch.bool, device=device),
+                            lambda_abs=lam,
+                        )
                     else:
                         loss = l_in
                 loss.backward()
