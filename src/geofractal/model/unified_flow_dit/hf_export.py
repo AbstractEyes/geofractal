@@ -205,6 +205,7 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
         prov_ids: torch.Tensor,
         valid_mask: torch.Tensor,
         facet_scales: Optional[torch.Tensor] = None,
+        facet_only_mask: Optional[torch.Tensor] = None,
     ) -> LuciaSceneEncoding:
         """Encode parsed Lucia document section embeddings via the bundled bidirectional scene encoder."""
         return self.model.encode_scene_bundle(
@@ -214,6 +215,7 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
             prov_ids=prov_ids,
             valid_mask=valid_mask,
             facet_scales=facet_scales,
+            facet_only_mask=facet_only_mask,
         )
 
     def make_phase_bank(self, num_keys: Optional[int] = None, mode: str = "random", seed: int = 20261211) -> PhaseKeyBank:

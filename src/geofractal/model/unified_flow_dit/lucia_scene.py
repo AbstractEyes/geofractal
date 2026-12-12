@@ -726,6 +726,46 @@ class LuciaVisionDocumentExtractor:
         return parse_lucia_document(raw, depth=depth)
 
     @torch.no_grad()
+    def predict_documents_from_specs_batch(
+        self,
+        specs: Sequence[Any],
+        depth: str = "deep",
+        full: bool = True,
+        max_new_tokens: int = 420,
+        batch_size: int = 16,
+    ) -> List[LuciaSceneDocument]:
+        """Batched picture-free T2I inference: Lucia expands terse captions/specs into full scene documents."""
+        orig_side = self.tokenizer.padding_side
+        self.tokenizer.padding_side = "left"
+        docs: List[LuciaSceneDocument] = []
+        try:
+            for s0 in range(0, len(specs), batch_size):
+                chunk = specs[s0 : s0 + batch_size]
+                texts = [
+                    self.processor.apply_chat_template(
+                        [{"role": "user", "content": [{"type": "text", "text": format_lucia_spec_prompt(sp, depth=depth, full=full)}]}],
+                        add_generation_prompt=True,
+                        tokenize=False,
+                        enable_thinking=False,
+                    )
+                    for sp in chunk
+                ]
+                inputs = self.tokenizer(texts, padding=True, return_tensors="pt").to(self.device)
+                prompt_len = inputs["input_ids"].shape[1]
+                out = self.model.generate(
+                    **inputs,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                    pad_token_id=self.tokenizer.pad_token_id,
+                )
+                decoded = self.processor.batch_decode(out[:, prompt_len:], skip_special_tokens=True)
+                for raw in decoded:
+                    docs.append(parse_lucia_document(raw.strip(), depth=depth))
+        finally:
+            self.tokenizer.padding_side = orig_side
+        return docs
+
+    @torch.no_grad()
     def encode_documents_to_section_bundle(
         self,
         docs: Sequence[LuciaSceneDocument],
@@ -843,6 +883,7 @@ class LuciaSceneEncoding:
     facet_tokens: torch.Tensor     # (B, 5, scene_dim) — Pentachoron facet vectors
     facet_mask: torch.Tensor       # (B, 5) bool — which facets were active in this document
     scene_global: torch.Tensor     # (B, scene_dim) — pooled global scene summary (0 if empty)
+    section_facet_ids: Optional[torch.Tensor] = None  # (B, S) long — facet ID per section token
 
 
 class _BidirectionalSceneBlock(nn.Module):
@@ -899,8 +940,10 @@ class LuciaSceneDocumentEncoder(nn.Module):
       2. Explicit epistemic abstention: `[unknown]` entries are hard-masked to 0.0 so uncertainty
          never injects hallucinated drift.
       3. Factorizes every scene document into a 5-vertex Pentachoron Facet representation
-         (`ENTITY`, `LAYOUT`, `OPTICS`, `AFFECT`, `VERIFY`) with independent per-facet scaling
-         and cross-scene facet composition (`compose_facets`).
+         (`ENTITY`, `LAYOUT`, `OPTICS`, `AFFECT`, `VERIFY`) with independent per-facet scaling,
+         optional facet-only output masking (`facet_only_mask`, e.g. 30% training dropout to
+         concentrate semantics into the 5 Pentachoron vertices), and both 5-token and full
+         section-level cross-scene facet composition (`compose_facets`).
     """
 
     def __init__(self, config: LuciaSceneDocumentEncoderConfig):
@@ -936,22 +979,28 @@ class LuciaSceneDocumentEncoder(nn.Module):
         prov_ids: torch.Tensor,
         valid_mask: torch.Tensor,
         facet_scales: Optional[torch.Tensor] = None,
+        facet_only_mask: Optional[torch.Tensor] = None,
     ) -> LuciaSceneEncoding:
         """Encode a batch of Lucia structured scene documents into secondary conditioning tensors.
 
         Args:
-            section_embs: (B, S, input_dim) span-pooled Lucia hidden states per section.
-            role_ids:     (B, S) long in [0, 23].
-            facet_ids:    (B, S) long in [0, 4].
-            prov_ids:     (B, S) long in [0, 3] (`3` = `unknown`, always strictly abstained).
-            valid_mask:   (B, S) bool mask of present sections.
-            facet_scales: optional (5,) or (B, 5) float multipliers to dial or mute any of the
-                          5 Pentachoron facets (`ENTITY`, `LAYOUT`, `OPTICS`, `AFFECT`, `VERIFY`).
+            section_embs:    (B, S, input_dim) span-pooled Lucia hidden states per section.
+            role_ids:        (B, S) long in [0, 23].
+            facet_ids:       (B, S) long in [0, 4].
+            prov_ids:        (B, S) long in [0, 3] (`3` = `unknown`, always strictly abstained).
+            valid_mask:      (B, S) bool mask of present sections.
+            facet_scales:    optional (5,) or (B, 5) float multipliers to dial or mute any of the
+                             5 Pentachoron facets (`ENTITY`, `LAYOUT`, `OPTICS`, `AFFECT`, `VERIFY`).
+            facet_only_mask: optional (B,) bool mask. Where True, the returned `scene_tokens` /
+                             `scene_mask` expose ONLY the 5 Pentachoron facet summary tokens
+                             (masking out the section tail) so downstream cross-attention learns
+                             sharp standalone 5-facet control alongside full section detail.
         """
         B, S, _ = section_embs.shape
         dev = section_embs.device
         dtype = section_embs.dtype
         F_n = self.config.num_facets
+        clamped_fids = facet_ids.clamp(0, F_n - 1)
 
         # Strict epistemic abstention: provenance == unknown (3) is ALWAYS masked off!
         eff_valid = valid_mask.bool() & (prov_ids != PROVENANCE_TO_ID["unknown"])
@@ -961,7 +1010,7 @@ class LuciaSceneDocumentEncoder(nn.Module):
             fs = facet_scales.to(device=dev, dtype=torch.float32)
             if fs.ndim == 1:
                 fs = fs[None, :].expand(B, -1)
-            sec_fscale = torch.gather(fs, dim=1, index=facet_ids.clamp(0, F_n - 1))  # [B, S]
+            sec_fscale = torch.gather(fs, dim=1, index=clamped_fids)  # [B, S]
             eff_valid = eff_valid & (sec_fscale.abs() > 0.0)
         else:
             fs = torch.ones((B, F_n), device=dev, dtype=torch.float32)
@@ -972,7 +1021,7 @@ class LuciaSceneDocumentEncoder(nn.Module):
         x_sec = (
             x_sec
             + self.role_emb(role_ids.clamp(0, self.config.num_roles - 1))
-            + self.facet_emb(facet_ids.clamp(0, F_n - 1))
+            + self.facet_emb(clamped_fids)
             + self.prov_emb(prov_ids.clamp(0, self.config.num_provenances - 1))
         )
         # Apply provenance gate (unknown index hard-clamped to exact 0.0)
@@ -985,7 +1034,7 @@ class LuciaSceneDocumentEncoder(nn.Module):
         any_valid = eff_valid.any(dim=-1, keepdim=True)  # [B, 1]
         facet_active = torch.zeros((B, F_n), device=dev, dtype=torch.bool)
         for fi in range(F_n):
-            facet_active[:, fi] = (eff_valid & (facet_ids == fi)).any(dim=-1)
+            facet_active[:, fi] = (eff_valid & (clamped_fids == fi)).any(dim=-1)
         # Keep facet query active whenever document is non-empty AND facet scale != 0
         facet_mask = any_valid.expand(B, F_n) & (fs.abs() > 0.0)
 
@@ -1006,14 +1055,23 @@ class LuciaSceneDocumentEncoder(nn.Module):
         if self.config.use_facet_tokens:
             facet_tokens = seq[:, :F_n, :] * fs.to(seq.dtype)[..., None]
             section_tokens = seq[:, F_n:, :]
+            out_mask = seq_mask
+            if facet_only_mask is not None:
+                fo = facet_only_mask.to(device=dev, dtype=torch.bool)
+                if fo.ndim == 0:
+                    fo = fo.expand(B)
+                keep_sec = eff_valid & (~fo[:, None])
+                section_tokens = section_tokens * keep_sec[..., None].to(section_tokens.dtype)
+                out_mask = torch.cat((facet_mask, keep_sec), dim=1)
             out_tokens = torch.cat((facet_tokens, section_tokens), dim=1)
         else:
             facet_tokens = torch.zeros((B, F_n, self.config.scene_dim), device=dev, dtype=seq.dtype)
             for fi in range(F_n):
-                m_fi = (eff_valid & (facet_ids == fi)).float()
+                m_fi = (eff_valid & (clamped_fids == fi)).float()
                 denom = m_fi.sum(dim=-1, keepdim=True).clamp_min(1.0)
                 facet_tokens[:, fi, :] = ((seq.float() * m_fi[..., None]).sum(dim=1) / denom).to(seq.dtype)
             out_tokens = seq
+            out_mask = seq_mask
 
         # Global scene summary = mean over active facet tokens (exact 0 when empty)
         fm_f = facet_mask.float()[..., None]
@@ -1022,10 +1080,25 @@ class LuciaSceneDocumentEncoder(nn.Module):
 
         return LuciaSceneEncoding(
             scene_tokens=out_tokens,
-            scene_mask=seq_mask,
+            scene_mask=out_mask,
             facet_tokens=facet_tokens,
             facet_mask=facet_active & facet_mask,
             scene_global=scene_global.to(seq.dtype),
+            section_facet_ids=clamped_fids,
+        )
+
+    @staticmethod
+    def facet_only_view(enc: LuciaSceneEncoding) -> LuciaSceneEncoding:
+        """Return a compact 5-token Pentachoron-only view of an encoded Lucia scene document."""
+        F_n = enc.facet_tokens.shape[1]
+        valid_f = enc.scene_mask[:, :F_n]
+        return LuciaSceneEncoding(
+            scene_tokens=enc.facet_tokens,
+            scene_mask=valid_f,
+            facet_tokens=enc.facet_tokens,
+            facet_mask=enc.facet_mask,
+            scene_global=enc.scene_global,
+            section_facet_ids=None,
         )
 
     @staticmethod
@@ -1047,29 +1120,70 @@ class LuciaSceneDocumentEncoder(nn.Module):
         enc_a: LuciaSceneEncoding,
         enc_b: LuciaSceneEncoding,
         from_b_facets: Sequence[str] = ("optics", "affect"),
+        mode: str = "full",
     ) -> LuciaSceneEncoding:
         """Swap specific Pentachoron scene facets from Scene B onto Scene A (impossible with T5).
 
         Example: keep `ENTITY` + `LAYOUT` + `VERIFY` from Image A's Lucia reading while grafting
-        `OPTICS` (`light`/`colour`) + `AFFECT` (`mood`/`story`) from Image B's Lucia reading.
+        `OPTICS` (`light`/`colour`) + `AFFECT` (`mood`/`story`/`critique`) from Image B's reading.
+
+        Args:
+            enc_a: base scene encoding (contributes non-swapped facets).
+            enc_b: donor scene encoding (contributes `from_b_facets`).
+            from_b_facets: facet names to take from `enc_b`.
+            mode: `"full"` (default) swaps BOTH the 5 Pentachoron summary tokens AND the
+                  corresponding facet-typed section tokens (masking out Scene A's old donor-facet
+                  sections and splicing in Donor B's sections, with zero conflicting leakage);
+                  `"facets_only"` outputs strictly the 5 composed Pentachoron summary tokens.
         """
         b_set = {FACET_TO_ID[f.lower()] for f in from_b_facets}
         F_n = len(LUCIA_FACETS)
-        mask_b = torch.tensor([i in b_set for i in range(F_n)], device=enc_a.facet_tokens.device, dtype=torch.bool)
+        dev = enc_a.facet_tokens.device
+        mask_b = torch.tensor([i in b_set for i in range(F_n)], device=dev, dtype=torch.bool)
 
         ft = torch.where(mask_b[None, :, None], enc_b.facet_tokens, enc_a.facet_tokens)
         fm = torch.where(mask_b[None, :], enc_b.facet_mask, enc_a.facet_mask)
-
-        # Build compact 5-facet composed token stream (cleanly decoupled from individual section spans)
         valid_f = torch.where(mask_b[None, :], enc_b.scene_mask[:, :F_n], enc_a.scene_mask[:, :F_n])
         denom = valid_f.float().sum(dim=1, keepdim=True).clamp_min(1.0)
         sg = ((ft.float() * valid_f.float()[..., None]).sum(dim=1) / denom).to(ft.dtype)
+
+        can_splice_sections = (
+            mode == "full"
+            and enc_a.section_facet_ids is not None
+            and enc_b.section_facet_ids is not None
+            and enc_a.scene_tokens.shape[1] > F_n
+            and enc_b.scene_tokens.shape[1] > F_n
+        )
+        if not can_splice_sections:
+            return LuciaSceneEncoding(
+                scene_tokens=ft,
+                scene_mask=valid_f,
+                facet_tokens=ft,
+                facet_mask=fm,
+                scene_global=sg,
+                section_facet_ids=None,
+            )
+
+        sec_a = enc_a.scene_tokens[:, F_n:, :]
+        sec_m_a = enc_a.scene_mask[:, F_n:]
+        fids_a = enc_a.section_facet_ids.clamp(0, F_n - 1)
+        keep_a = sec_m_a & (~mask_b[fids_a])
+
+        sec_b = enc_b.scene_tokens[:, F_n:, :]
+        sec_m_b = enc_b.scene_mask[:, F_n:]
+        fids_b = enc_b.section_facet_ids.clamp(0, F_n - 1)
+        keep_b = sec_m_b & mask_b[fids_b]
+
+        sec_a_clean = sec_a * keep_a[..., None].to(sec_a.dtype)
+        sec_b_clean = sec_b * keep_b[..., None].to(sec_b.dtype)
+
         return LuciaSceneEncoding(
-            scene_tokens=ft,
-            scene_mask=valid_f,
+            scene_tokens=torch.cat((ft, sec_a_clean, sec_b_clean), dim=1),
+            scene_mask=torch.cat((valid_f, keep_a, keep_b), dim=1),
             facet_tokens=ft,
             facet_mask=fm,
             scene_global=sg,
+            section_facet_ids=torch.cat((fids_a, fids_b), dim=1),
         )
 
 

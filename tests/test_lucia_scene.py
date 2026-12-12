@@ -129,14 +129,45 @@ def test_scene_encoder_unknown_abstention_facet_swap_and_scoped_wd():
     assert out1.facet_tokens.shape == (B, 5, 32)
     assert (LuciaSceneDocumentEncoder.facet_simplex_volume(out1.facet_tokens) > 0.0).all()
 
-    # Cross-scene Pentachoron facet swap (Scene 0 ENTITY/LAYOUT/VERIFY + Scene 1 OPTICS/AFFECT)
+    # Verify 30% facet-only dropout masks out section tail while leaving Pentachoron vertices intact
+    with torch.no_grad():
+        fo_mask = torch.tensor([True, False])
+        out_fo = enc(embs, role_ids, facet_ids, prov_ids, valid_mask, facet_only_mask=fo_mask)
+    assert out_fo.scene_mask[0, :5].all() and not out_fo.scene_mask[0, 5:].any()
+    assert out_fo.scene_mask[1, 5:10].all() and not out_fo.scene_mask[1, 10]  # unknown slot still masked
+    assert torch.equal(out_fo.facet_tokens, out1.facet_tokens)
+    assert float(out_fo.scene_tokens[0, 5:].abs().max()) == 0.0
+
+    # Standalone 5-token Pentachoron view
+    view5 = LuciaSceneDocumentEncoder.facet_only_view(out1)
+    assert view5.scene_tokens.shape == (B, 5, 32)
+    assert torch.equal(view5.scene_tokens, out1.facet_tokens)
+
+    # Cross-scene Pentachoron facet swap (both full section-spliced AND 5-tok modes!)
     enc_a = enc(embs[:1], role_ids[:1], facet_ids[:1], prov_ids[:1], valid_mask[:1])
     enc_b = enc(embs[1:2], role_ids[1:2], facet_ids[1:2], prov_ids[1:2], valid_mask[1:2])
-    hybrid = LuciaSceneDocumentEncoder.compose_facets(enc_a, enc_b, from_b_facets=("optics", "affect"))
-    assert torch.equal(hybrid.facet_tokens[:, FACET_TO_ID["entity"]], enc_a.facet_tokens[:, FACET_TO_ID["entity"]])
-    assert torch.equal(hybrid.facet_tokens[:, FACET_TO_ID["layout"]], enc_a.facet_tokens[:, FACET_TO_ID["layout"]])
-    assert torch.equal(hybrid.facet_tokens[:, FACET_TO_ID["optics"]], enc_b.facet_tokens[:, FACET_TO_ID["optics"]])
-    assert torch.equal(hybrid.facet_tokens[:, FACET_TO_ID["affect"]], enc_b.facet_tokens[:, FACET_TO_ID["affect"]])
+
+    hybrid_5 = LuciaSceneDocumentEncoder.compose_facets(enc_a, enc_b, from_b_facets=("optics", "affect"), mode="facets_only")
+    assert hybrid_5.scene_tokens.shape == (1, 5, 32)
+    assert torch.equal(hybrid_5.facet_tokens[:, FACET_TO_ID["entity"]], enc_a.facet_tokens[:, FACET_TO_ID["entity"]])
+    assert torch.equal(hybrid_5.facet_tokens[:, FACET_TO_ID["layout"]], enc_a.facet_tokens[:, FACET_TO_ID["layout"]])
+    assert torch.equal(hybrid_5.facet_tokens[:, FACET_TO_ID["optics"]], enc_b.facet_tokens[:, FACET_TO_ID["optics"]])
+    assert torch.equal(hybrid_5.facet_tokens[:, FACET_TO_ID["affect"]], enc_b.facet_tokens[:, FACET_TO_ID["affect"]])
+
+    hybrid_full = LuciaSceneDocumentEncoder.compose_facets(enc_a, enc_b, from_b_facets=("optics", "affect"), mode="full")
+    assert hybrid_full.scene_tokens.shape == (1, 5 + S + S, 32)
+    # Scene A's optics(idx 2) & affect(idx 3) sections MUST be masked out; entity(0), layout(1), verify(4) kept!
+    a_sec_mask = hybrid_full.scene_mask[0, 5 : 5 + S]
+    assert bool(a_sec_mask[0]) and bool(a_sec_mask[1]) and bool(a_sec_mask[4])
+    assert not bool(a_sec_mask[2]) and not bool(a_sec_mask[3]) and not bool(a_sec_mask[5])
+    # Donor B's optics(idx 2) & affect(idx 3) sections MUST be spliced in; B's entity/layout/verify masked out!
+    b_sec_mask = hybrid_full.scene_mask[0, 5 + S :]
+    assert bool(b_sec_mask[2]) and bool(b_sec_mask[3])
+    assert not bool(b_sec_mask[0]) and not bool(b_sec_mask[1]) and not bool(b_sec_mask[4]) and not bool(b_sec_mask[5])
+    # Verify exact token identity on spliced sections
+    assert torch.equal(hybrid_full.scene_tokens[0, 5 + S + 2], enc_b.scene_tokens[0, 5 + 2])
+    assert torch.equal(hybrid_full.scene_tokens[0, 5 + S + 3], enc_b.scene_tokens[0, 5 + 3])
+    assert float(hybrid_full.scene_tokens[0, 5 + 2].detach().abs().max()) == 0.0
 
 
 def test_zero_born_secondary_scene_conditioning_and_hf_roundtrip(tmp_path: Path):
