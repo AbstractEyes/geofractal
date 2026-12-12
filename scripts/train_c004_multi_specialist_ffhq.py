@@ -202,6 +202,9 @@ def main() -> int:
             trunk_in_mse = float(F.mse_loss(v_tr_in.float(), v_tgt_in.float()).item())
 
         def _train_arm(arm_name: str, lam: float, arm_steps: int) -> Dict[str, Any]:
+            torch.manual_seed(4200 + s_i * 100)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(4200 + s_i * 100)
             trunk.attach_specialist(arm_name, layer_indices=spec_layers, hidden_mult=2.0, use_find_cross_attn=False)
             trunk.unfreeze_specialist(arm_name)
             with torch.no_grad():
