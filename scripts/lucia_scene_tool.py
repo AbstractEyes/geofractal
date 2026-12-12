@@ -237,13 +237,14 @@ def _build_coco_lucia_scene_cache(
 
     # 2. Let Lucia LOOK at every image and next-token predict an organized symbolic scene document!
     t0 = time.perf_counter()
-    print(f"[CACHE:LUCIA-VISION] Running {lucia_model} vision->scene document generation on {N} real images (depth={depth})...", flush=True)
+    max_toks = 420 if depth == "deep" else 300
+    print(f"[CACHE:LUCIA-VISION] Running {lucia_model} vision->scene document generation on {N} real images (depth={depth}, max_new_tokens={max_toks})...", flush=True)
     extractor = LuciaVisionDocumentExtractor(model_key=lucia_model, device=device)
     docs: List[LuciaSceneDocument] = []
     for s0 in range(0, N, gen_batch_size):
         s1 = min(N, s0 + gen_batch_size)
         chunk_docs = extractor.predict_documents_from_images_batch(
-            pil_imgs[s0:s1], depth=depth, full=True, max_new_tokens=300, batch_size=gen_batch_size
+            pil_imgs[s0:s1], depth=depth, full=True, max_new_tokens=max_toks, batch_size=gen_batch_size
         )
         docs.extend(chunk_docs)
         if s1 % max(gen_batch_size * 4, 64) == 0 or s1 == N:
@@ -308,6 +309,7 @@ def _build_coco_lucia_scene_cache(
 
 def cmd_train_secondary(args: argparse.Namespace) -> int:
     from transformers import AutoModel
+    from geofractal.model.unified_flow_dit.flow_dit import UnifiedFlowDiT, UnifiedFlowDiTConfig
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
@@ -340,11 +342,28 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
     actual_tr = int(data["n_train"])
     actual_va = int(data["n_val"])
 
-    # Load our ALREADY-PUBLISHED C003 frozen trunk from Hugging Face Hub!
+    # Load our ALREADY-PUBLISHED C003 frozen trunk weights into the latest local UnifiedFlowDiT class!
     print(f"[TRUNK] Loading published base trunk: {args.base_repo}", flush=True)
     hf_wrap = AutoModel.from_pretrained(args.base_repo, trust_remote_code=True)
-    trunk = hf_wrap.model.to(device)
     cfg = hf_wrap.config
+    dit_cfg = UnifiedFlowDiTConfig(
+        patch_dim=int(cfg.patch_dim),
+        hidden_dim=int(cfg.hidden_dim),
+        cond_dim=int(cfg.cond_dim),
+        num_layers=int(cfg.num_layers),
+        num_heads=int(cfg.num_heads),
+        mlp_ratio=float(cfg.mlp_ratio),
+        rotary_kind=str(cfg.rotary_kind),
+        rotary_theta=float(cfg.rotary_theta),
+        layer_modes=tuple(cfg.layer_modes) if cfg.layer_modes is not None else None,
+        find_layers=tuple(cfg.find_layers),
+        phase_pairs=int(cfg.phase_pairs),
+        init_find_gain=float(cfg.init_find_gain),
+        time_dim=int(cfg.time_dim) if cfg.time_dim is not None else None,
+    )
+    trunk = UnifiedFlowDiT(dit_cfg).to(device)
+    trunk.load_state_dict(hf_wrap.model.state_dict(), strict=True)
+    del hf_wrap
     ch_mean = torch.tensor(cfg.latent_mean, dtype=torch.float32).view(1, 32, 1, 1)
     ch_std = torch.tensor(cfg.latent_std, dtype=torch.float32).view(1, 32, 1, 1)
 
