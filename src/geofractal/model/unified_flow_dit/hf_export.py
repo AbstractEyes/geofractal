@@ -59,6 +59,9 @@ class UnifiedFlowDiTPretrainedConfig(PretrainedConfig):
         attached_sliders: Optional[List[Dict[str, Any]]] = None,
         attached_scene_conditioner: Optional[Dict[str, Any]] = None,
         attached_scene_encoder: Optional[Dict[str, Any]] = None,
+        attached_cond_bridge: Optional[Dict[str, Any]] = None,
+        fast_sdpa: bool = False,
+        flow_shift: float = 1.0,
         vae_id: Optional[str] = None,
         text_encoder_id: Optional[str] = None,
         lora_adapter_id: Optional[str] = None,
@@ -83,6 +86,8 @@ class UnifiedFlowDiTPretrainedConfig(PretrainedConfig):
         self.phase_pairs = int(phase_pairs)
         self.init_find_gain = float(init_find_gain)
         self.time_dim = int(time_dim) if time_dim is not None else None
+        self.fast_sdpa = bool(fast_sdpa)
+        self.flow_shift = float(flow_shift)
         self.grid_size = int(grid_size)
         self.patch_side = int(patch_side)
         self.active_objects = int(active_objects)
@@ -90,6 +95,7 @@ class UnifiedFlowDiTPretrainedConfig(PretrainedConfig):
         self.attached_sliders = list(attached_sliders or [])
         self.attached_scene_conditioner = dict(attached_scene_conditioner) if attached_scene_conditioner else None
         self.attached_scene_encoder = dict(attached_scene_encoder) if attached_scene_encoder else None
+        self.attached_cond_bridge = dict(attached_cond_bridge) if attached_cond_bridge else None
         self.vae_id = vae_id
         self.text_encoder_id = text_encoder_id
         self.lora_adapter_id = lora_adapter_id
@@ -148,6 +154,8 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
             phase_pairs=config.phase_pairs,
             init_find_gain=config.init_find_gain,
             time_dim=config.time_dim,
+            fast_sdpa=bool(getattr(config, "fast_sdpa", False)),
+            flow_shift=float(getattr(config, "flow_shift", 1.0)),
         )
         self.model = UnifiedFlowDiT(dit_cfg)
         for spec in config.attached_specialists:
@@ -181,6 +189,15 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
             )
             if getattr(config, "attached_scene_conditioner", None):
                 self.model.set_scene_scale(float(config.attached_scene_conditioner.get("scale", 1.0)))
+        if getattr(config, "attached_cond_bridge", None):
+            cb = config.attached_cond_bridge
+            self.model.attach_cond_bridge(
+                bridge_dim=int(cb["bridge_dim"]),
+                num_layers=int(cb["num_layers"]),
+                num_heads=int(cb["num_heads"]),
+                mlp_ratio=float(cb.get("mlp_ratio", 2.0)),
+            )
+            self.model.set_cond_bridge_scale(float(cb.get("scale", 1.0)))
         self.post_init()
 
     def _init_weights(self, module: torch.nn.Module) -> None:
@@ -196,6 +213,10 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
     def set_scene_scale(self, scale: float) -> None:
         """Set secondary Lucia scene conditioning strength (0.0 activates bit-exact code-path skip)."""
         self.model.set_scene_scale(scale)
+
+    def set_cond_bridge_scale(self, scale: float) -> None:
+        """Set AnimaCondBridge strength (0.0 activates bit-exact code-path skip)."""
+        self.model.set_cond_bridge_scale(scale)
 
     def encode_scene_bundle(
         self,
@@ -223,12 +244,18 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
         return PhaseKeyBank(num_keys=n, pairs=self.config.phase_pairs, mode=mode, seed=seed)
 
     def unpatchify_latents(self, tokens: torch.Tensor, denormalize: bool = True) -> torch.Tensor:
-        """Convert (B, H*W, C*p*p) patch tokens back to (B, C, H*p, W*p) VAE latents."""
+        """Convert (B, H*W, C*p*p) patch tokens back to (B, C, H*p, W*p) VAE latents (32ch or 128ch bn stats)."""
         B = tokens.shape[0]
         H = W = int(self.config.grid_size)
         C = int(self.config.latent_channels)
         p = int(self.config.latent_patch_size)
-        x = tokens.float().view(B, H, W, C, p, p).permute(0, 3, 1, 4, 2, 5).reshape(B, C, H * p, W * p)
+        tok = tokens.float()
+        if denormalize and self.config.latent_mean is not None and self.config.latent_std is not None and len(self.config.latent_mean) == C * p * p:
+            mean = torch.tensor(self.config.latent_mean, device=tok.device, dtype=torch.float32).view(1, 1, C * p * p)
+            std = torch.tensor(self.config.latent_std, device=tok.device, dtype=torch.float32).view(1, 1, C * p * p)
+            tok = tok * std + mean
+            denormalize = False
+        x = tok.view(B, H, W, C, p, p).permute(0, 3, 1, 4, 2, 5).reshape(B, C, H * p, W * p)
         if denormalize and self.config.latent_mean is not None and self.config.latent_std is not None:
             mean = torch.tensor(self.config.latent_mean, device=x.device, dtype=torch.float32).view(1, C, 1, 1)
             std = torch.tensor(self.config.latent_std, device=x.device, dtype=torch.float32).view(1, C, 1, 1)
@@ -255,6 +282,7 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
         scene_valid_mask: Optional[torch.Tensor] = None,
         scene_global: Optional[torch.Tensor] = None,
         scene_scale: Optional[float] = None,
+        cond_bridge_scale: Optional[float] = None,
     ) -> UnifiedFlowDiTOutput:
         h = int(height or self.config.grid_size)
         w = int(width or self.config.grid_size)
@@ -277,6 +305,7 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
             scene_valid_mask=scene_valid_mask,
             scene_global=scene_global,
             scene_scale=scene_scale,
+            cond_bridge_scale=cond_bridge_scale,
         )
         return UnifiedFlowDiTOutput(velocity=vel, find_attns=attns if return_find_attns else None)
 
@@ -307,8 +336,10 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
         uncond_scene_cond: Optional[torch.Tensor] = None,
         uncond_scene_valid_mask: Optional[torch.Tensor] = None,
         uncond_scene_global: Optional[torch.Tensor] = None,
+        flow_shift: Optional[float] = None,
+        cond_bridge_scale: Optional[float] = None,
     ) -> torch.Tensor:
-        """Rectified Flow Midpoint/Euler ODE sampler with optional dual CFG."""
+        """Rectified Flow Midpoint/Euler ODE sampler with optional dual CFG & resolution shift."""
         h = int(height or self.config.grid_size)
         w = int(width or self.config.grid_size)
         return self.model.cfg_sample(
@@ -336,6 +367,8 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
             uncond_scene_cond=uncond_scene_cond,
             uncond_scene_valid_mask=uncond_scene_valid_mask,
             uncond_scene_global=uncond_scene_global,
+            flow_shift=flow_shift,
+            cond_bridge_scale=cond_bridge_scale,
         )
 
     @torch.no_grad()
@@ -939,7 +972,17 @@ def _inspect_attached_modules(
             "num_provenances": int(ec.num_provenances),
             "use_facet_tokens": bool(ec.use_facet_tokens),
         }
-    return specs, sliders, scene_cond_cfg, scene_enc_cfg
+    cond_bridge_cfg: Optional[Dict[str, Any]] = None
+    if getattr(model, "cond_bridge", None) is not None:
+        cb = model.cond_bridge
+        cond_bridge_cfg = {
+            "bridge_dim": int(cb.bridge_dim),
+            "num_layers": int(cb.num_layers),
+            "num_heads": int(cb.num_heads),
+            "mlp_ratio": float(cb.mlp_ratio),
+            "scale": float(model.cond_bridge_scale),
+        }
+    return specs, sliders, scene_cond_cfg, scene_enc_cfg, cond_bridge_cfg
 
 
 def export_hf_automodel(
@@ -978,7 +1021,7 @@ def export_hf_automodel(
     (dst / "LICENSE").write_text(_APACHE_2_0_LICENSE.strip() + "\n", encoding="utf-8")
 
     # 3. Build config.json with auto_map for AutoConfig & AutoModel
-    specs, sliders, scene_cond_cfg, scene_enc_cfg = _inspect_attached_modules(model)
+    specs, sliders, scene_cond_cfg, scene_enc_cfg, cond_bridge_cfg = _inspect_attached_modules(model)
     cfg = model.config
     config_dict: Dict[str, Any] = {
         "architectures": ["UnifiedFlowDiTForConditionalFlow"],
@@ -1000,6 +1043,8 @@ def export_hf_automodel(
         "phase_pairs": cfg.phase_pairs,
         "init_find_gain": cfg.init_find_gain,
         "time_dim": cfg.time_dim or cfg.hidden_dim,
+        "fast_sdpa": bool(getattr(cfg, "fast_sdpa", False)),
+        "flow_shift": float(getattr(cfg, "flow_shift", 1.0)),
         "grid_size": int(grid_size),
         "patch_side": int(patch_side),
         "active_objects": int(active_objects),
@@ -1007,6 +1052,7 @@ def export_hf_automodel(
         "attached_sliders": sliders,
         "attached_scene_conditioner": scene_cond_cfg,
         "attached_scene_encoder": scene_enc_cfg,
+        "attached_cond_bridge": cond_bridge_cfg,
         "vae_id": vae_id,
         "text_encoder_id": text_encoder_id,
         "lora_adapter_id": lora_adapter_id,

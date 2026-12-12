@@ -311,3 +311,107 @@ def test_save_labeled_comparison_grid(tmp_path: Path):
     assert w > 3 * 64 + 30
     assert h > 3 * 64 + 50
 
+
+def test_anima_cond_bridge_flow_shift_grad_loss_and_hf_roundtrip(tmp_path: Path):
+    from transformers import AutoModel
+    from geofractal.model.unified_flow_dit.real_image_pipeline import compute_vae_utilization_metrics
+
+    torch.manual_seed(17)
+    cfg = UnifiedFlowDiTConfig(
+        patch_dim=16,  # C=4, p=2
+        hidden_dim=64,
+        cond_dim=32,
+        num_layers=4,
+        num_heads=4,
+        find_layers=(1, 3),
+        phase_pairs=8,
+        fast_sdpa=True,
+        flow_shift=2.5,
+    )
+    model = UnifiedFlowDiT(cfg).eval()
+    # Simulate a trained trunk (non-zero patch_out so gradients flow into attached bridge)
+    torch.nn.init.normal_(model.patch_out.weight, std=0.05)
+    B, H, W = 2, 4, 4
+    x0 = torch.randn(B, H * W, 16)
+    t = torch.tensor([0.3, 0.7])
+    cond = torch.randn(B, 10, 32)
+    cmask = torch.ones(B, 10, dtype=torch.bool)
+    cmask[:, -2:] = False
+
+    with torch.no_grad():
+        v_base, _ = model(x0, t, H, W, cond=cond, cond_valid_mask=cmask, find_enabled=False)
+
+    # Zero-born AnimaCondBridge (100% T5-free, Qwen/Lucia-native with token-0 sink guard)
+    model.attach_cond_bridge(bridge_dim=48, num_layers=2, num_heads=4)
+    with torch.no_grad():
+        v_born, _ = model(x0, t, H, W, cond=cond, cond_valid_mask=cmask, find_enabled=False)
+    assert float((v_born - v_base).abs().max()) == 0.0
+
+    # Train 2 steps with gradient_checkpointing + flow_shift + 2D latent spatial-gradient loss
+    model.gradient_checkpointing = True
+    model.train()
+    opt = torch.optim.AdamW(model.cond_bridge.parameters(), lr=5e-3)
+    for _ in range(2):
+        opt.zero_grad(set_to_none=True)
+        out = model.rectified_flow_loss(
+            x0, H, W, cond=cond, cond_valid_mask=cmask,
+            find_enabled=False, t_sampling="logit_normal",
+            flow_shift=2.5, grad_weight=0.15, patch_size=2,
+        )
+        assert float(out["grad_loss"].item()) > 0.0
+        out["loss"].backward()
+        opt.step()
+
+    model.gradient_checkpointing = False
+    model.eval()
+    with torch.no_grad():
+        v_on, _ = model(x0, t, H, W, cond=cond, cond_valid_mask=cmask, find_enabled=False, cond_bridge_scale=1.0)
+        v_off, _ = model(x0, t, H, W, cond=cond, cond_valid_mask=cmask, find_enabled=False, cond_bridge_scale=0.0)
+    assert float((v_on - v_base).abs().max()) > 1e-4
+    assert float((v_off - v_base).abs().max()) == 0.0
+
+    # Export with 16-dim (C*p*p) patch stats & verify bit-exact HF AutoModel reload + flow_shift sample parity
+    mean_16 = [0.1 * i for i in range(16)]
+    std_16 = [1.0 + 0.05 * i for i in range(16)]
+    bundle = export_hf_automodel(
+        model,
+        tmp_path / "c006_bundle",
+        grid_size=4,
+        patch_side=2,
+        repo_id="AbstractPhil/test-c006-512",
+        latent_channels=4,
+        latent_patch_size=2,
+        latent_mean=mean_16,
+        latent_std=std_16,
+    )
+    loaded = AutoModel.from_pretrained(str(bundle), trust_remote_code=True).eval()
+    assert loaded.config.flow_shift == 2.5
+    assert loaded.config.attached_cond_bridge is not None
+    with torch.no_grad():
+        v_hf = loaded(x0, t, H, W, cond=cond, cond_valid_mask=cmask, find_enabled=False).velocity
+        s_orig = model.cfg_sample(
+            x0, H, W, steps=3, method="midpoint", cfg_scale=2.0,
+            cond=cond, uncond=torch.zeros_like(cond), cond_valid_mask=cmask, uncond_valid_mask=cmask,
+            find_enabled=False, flow_shift=2.5,
+        )
+        s_hf = loaded.sample_cfg(
+            x0, H, W, steps=3, method="midpoint", cfg_scale=2.0,
+            cond=cond, uncond=torch.zeros_like(cond), cond_valid_mask=cmask, uncond_valid_mask=cmask,
+            find_enabled=False,
+        )
+        lat_unp = loaded.unpatchify_latents(s_hf, denormalize=True)
+    assert float((v_on - v_hf).abs().max()) == 0.0
+    assert float((s_orig - s_hf).abs().max()) == 0.0
+    assert tuple(lat_unp.shape) == (B, 4, 8, 8)
+
+    # Verify VAE channel utilization diagnostics
+    real_z = torch.randn(8, 32, 16, 16)
+    gen_z = real_z.clone()
+    gen_z[:, :4] *= 0.5  # 4 underutilized channels
+    u = compute_vae_utilization_metrics(real_z, gen_z)
+    assert u["n_channels"] == 32
+    assert u["dead_channels_lt_070"] == 4
+    assert u["overshot_channels_gt_130"] == 0
+    assert u["latent_erank_real"] > 25.0
+
+

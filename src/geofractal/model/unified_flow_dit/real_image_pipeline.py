@@ -591,17 +591,24 @@ def build_coco256_latent_cache(
     max_objects: int = 8,
     grid_size: int = 16,
     device: torch.device = torch.device("cuda"),
+    image_size: int = 256,
+    min_side: int = 0,
 ) -> Path:
     """Build reusable FLUX.2-klein-4B latent + BBox-to-Patch Rotary FIND cache from detection-datasets/coco."""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    lat_path = cache_dir / "latents_flux2.pt"
+    lat_name = "latents_flux2.pt" if int(image_size) == 256 else f"latents_flux2_{int(image_size)}.pt"
+    lat_path = cache_dir / lat_name
     if lat_path.exists():
-        print(f"[CACHE] Reusing existing COCO-256 FLUX.2 + BBox cache: {lat_path}", flush=True)
+        print(f"[CACHE] Reusing existing COCO-{image_size} FLUX.2 + BBox cache: {lat_path}", flush=True)
         return lat_path
 
     from datasets import load_dataset
 
-    print(f"[CACHE:COCO256] Streaming {n_train} train + {n_val} val multi-object photos from detection-datasets/coco...", flush=True)
+    print(
+        f"[CACHE:COCO{image_size}] Streaming {n_train} train + {n_val} val multi-object photos "
+        f"(min_side>={min_side}, grid={grid_size}x{grid_size}) from detection-datasets/coco...",
+        flush=True,
+    )
     ds_tr = load_dataset("detection-datasets/coco", split="train", streaming=True)
     try:
         ds_va = load_dataset("detection-datasets/coco", split="val", streaming=True)
@@ -610,6 +617,7 @@ def build_coco256_latent_cache(
     cat_names = _extract_coco_category_names(ds_tr.features)
 
     vae = Flux2VAEWrapper(device=device)
+    vae_bs = 32 if int(image_size) >= 512 else 64
     lat_chunks: List[torch.Tensor] = []
     captions: List[str] = []
     query_key_ids_list: List[torch.Tensor] = []
@@ -628,13 +636,12 @@ def build_coco256_latent_cache(
             cats = objs.get("category") or []
             if im is None or len(bboxes) == 0:
                 continue
-            pil_im, (x0, y0, side, _) = center_crop_resize_pil(im, size=256)
-            # Filter & remap boxes into normalized [0, 1] inside the center crop
-            # detection-datasets/coco bbox format: [x_min, y_min, x_max, y_max] or [x, y, w, h] -> handle cleanly
+            if int(min_side) > 0 and min(im.size) < int(min_side):
+                continue
+            pil_im, (x0, y0, side, _) = center_crop_resize_pil(im, size=int(image_size))
             kept = []
             for bb, cid in zip(bboxes, cats):
                 bx0, by0, b2, b3 = [float(v) for v in bb]
-                # Auto-detect xywh vs xyxy (in detection-datasets/coco, bbox is [x_min, y_min, x_max, y_max])
                 bx1 = b2 if b2 > bx0 else (bx0 + b2)
                 by1 = b3 if b3 > by0 else (by0 + b3)
                 nx0 = max(0.0, min(1.0, (bx0 - x0) / float(side)))
@@ -646,7 +653,6 @@ def build_coco256_latent_cache(
                     kept.append((area, nx0, ny0, nx1, ny1, int(cid)))
             if not kept:
                 continue
-            # Sort largest first for spatial paint, so smaller foreground objects paint OVER larger backgrounds!
             kept.sort(key=lambda t: t[0], reverse=True)
             kept = kept[:max_objects]
 
@@ -672,48 +678,122 @@ def build_coco256_latent_cache(
             if is_val:
                 val_imgs_u8.append(torch.from_numpy(np.asarray(pil_im, dtype=np.uint8)).permute(2, 0, 1))
             count += 1
-            if len(buf_imgs) >= 64:
-                lat_chunks.append(vae.encode_pil_batch(buf_imgs, batch_size=64))
+            if len(buf_imgs) >= vae_bs:
+                lat_chunks.append(vae.encode_pil_batch(buf_imgs, batch_size=vae_bs))
                 buf_imgs.clear()
-                if count % 2000 < 64:
-                    print(f"  encoded {count}/{limit} COCO {'val' if is_val else 'train'} photos...", flush=True)
+                if count % 2000 < vae_bs:
+                    print(f"  encoded {count}/{limit} COCO-{image_size} {'val' if is_val else 'train'} photos...", flush=True)
         return count
 
     actual_train = _process_stream(ds_tr, n_train, is_val=False)
     actual_val = _process_stream(ds_va, n_val, is_val=True)
     if buf_imgs:
-        lat_chunks.append(vae.encode_pil_batch(buf_imgs, batch_size=64))
+        lat_chunks.append(vae.encode_pil_batch(buf_imgs, batch_size=vae_bs))
         buf_imgs.clear()
     vae.unload()
 
     all_lat = torch.cat(lat_chunks, dim=0)
-    tr_f = all_lat[:actual_train].float()
-    ch_mean = tr_f.mean(dim=(0, 2, 3))
-    ch_std = tr_f.std(dim=(0, 2, 3)).clamp_min(1e-5)
+    del lat_chunks
 
-    # Pad obj_cat_ids to [N, max_objects] with -1
+    # Chunked float64 channel (32ch) and 2x2 patch (128ch) mean/std to stay memory-light at 512px+
+    C = int(all_lat.shape[1])
+    sum_c = torch.zeros(C, dtype=torch.float64)
+    sq_c = torch.zeros(C, dtype=torch.float64)
+    n_pix = 0
+    sum_p = torch.zeros(C * 4, dtype=torch.float64)
+    sq_p = torch.zeros(C * 4, dtype=torch.float64)
+    n_tok = 0
+    for s0 in range(0, actual_train, 1024):
+        sl = all_lat[s0 : min(actual_train, s0 + 1024)].to(torch.float64)
+        sum_c += sl.sum(dim=(0, 2, 3))
+        sq_c += sl.pow(2).sum(dim=(0, 2, 3))
+        n_pix += int(sl.shape[0] * sl.shape[2] * sl.shape[3])
+        psl = patchify_latents(sl, patch_size=2)
+        sum_p += psl.sum(dim=(0, 1))
+        sq_p += psl.pow(2).sum(dim=(0, 1))
+        n_tok += int(psl.shape[0] * psl.shape[1])
+    ch_mean = (sum_c / max(n_pix, 1)).float()
+    ch_std = (sq_c / max(n_pix, 1) - (sum_c / max(n_pix, 1)).pow(2)).clamp_min(1e-10).sqrt().float()
+    patch_mean_128 = (sum_p / max(n_tok, 1)).float()
+    patch_std_128 = (sq_p / max(n_tok, 1) - (sum_p / max(n_tok, 1)).pow(2)).clamp_min(1e-10).sqrt().float()
+
     obj_cat_mat = torch.full((len(obj_cat_ids_list), max_objects), -1, dtype=torch.int16)
     for i, row in enumerate(obj_cat_ids_list):
         obj_cat_mat[i, : len(row)] = torch.tensor(row, dtype=torch.int16)
 
     payload = {
-        "track": "coco256",
+        "track": f"coco{image_size}",
+        "image_size": int(image_size),
+        "grid_size": int(grid_size),
         "vae_id": FLUX2_VAE_ID,
         "latents": all_lat,
         "latent_mean": ch_mean,
         "latent_std": ch_std,
+        "patch_mean_128": patch_mean_128,
+        "patch_std_128": patch_std_128,
         "captions": captions,
         "n_train": actual_train,
         "n_val": actual_val,
         "cat_names": cat_names,
-        "query_key_ids": torch.stack(query_key_ids_list, dim=0),  # [N, 256] int8
+        "query_key_ids": torch.stack(query_key_ids_list, dim=0),  # [N, grid*grid] int8
         "obj_cat_ids": obj_cat_mat,                               # [N, max_objects] int16
         "max_objects": max_objects,
         "val_images_uint8": torch.stack(val_imgs_u8, dim=0) if val_imgs_u8 else None,
     }
     torch.save(payload, lat_path)
-    print(f"[CACHE:COCO256] Saved {actual_train} train + {actual_val} val multi-object latents -> {lat_path}", flush=True)
+    print(f"[CACHE:COCO{image_size}] Saved {actual_train} train + {actual_val} val latents -> {lat_path}", flush=True)
     return lat_path
+
+
+def compute_vae_utilization_metrics(real_latents: torch.Tensor, gen_latents: torch.Tensor) -> Dict[str, Any]:
+    """Audit how faithfully a generator utilizes all 32 FLUX.2 VAE channels and spatial high-frequencies.
+
+    Measures:
+      - per-channel variance ratio var(gen_c)/var(real_c) (1.0 = exact match, <0.70 = dead/underutilized, >1.30 = overshot/invented)
+      - channel-covariance effective rank (erank = exp(H(eigvals))) for real vs generated latents
+      - 2D spatial high-frequency gradient energy ratio E[dx^2 + dy^2] (gen / real)
+    """
+    r = real_latents.float()
+    g = gen_latents.float()
+    C = int(r.shape[1])
+
+    var_r = r.var(dim=(0, 2, 3), unbiased=False).clamp_min(1e-8)
+    var_g = g.var(dim=(0, 2, 3), unbiased=False)
+    ratios = (var_g / var_r).cpu().tolist()
+    ratios_t = torch.tensor(ratios, dtype=torch.float32)
+
+    # Effective rank of channel covariance matrix [C, C]
+    def _erank(x: torch.Tensor) -> float:
+        flat = x.permute(0, 2, 3, 1).reshape(-1, C)
+        flat = flat - flat.mean(dim=0, keepdim=True)
+        cov = (flat.T @ flat) / max(flat.shape[0] - 1, 1)
+        evals = torch.linalg.eigvalsh(cov).clamp_min(1e-12)
+        p = evals / evals.sum()
+        return float(torch.exp(-(p * p.log()).sum()).item())
+
+    # 2D finite-difference spatial high-frequency energy
+    def _hf_energy(x: torch.Tensor) -> float:
+        dx = (x[:, :, :, 1:] - x[:, :, :, :-1]).pow(2).mean()
+        dy = (x[:, :, 1:, :] - x[:, :, :-1, :]).pow(2).mean()
+        return float((0.5 * (dx + dy)).item())
+
+    hf_r = max(_hf_energy(r), 1e-8)
+    hf_g = _hf_energy(g)
+    return {
+        "n_channels": C,
+        "per_ch_var_ratio": [round(float(v), 4) for v in ratios],
+        "per_ch_var_ratio_mean": round(float(ratios_t.mean().item()), 4),
+        "per_ch_var_ratio_min": round(float(ratios_t.min().item()), 4),
+        "per_ch_var_ratio_max": round(float(ratios_t.max().item()), 4),
+        "per_ch_log_ratio_mae": round(float(ratios_t.clamp_min(1e-4).log().abs().mean().item()), 4),
+        "dead_channels_lt_070": int((ratios_t < 0.70).sum().item()),
+        "overshot_channels_gt_130": int((ratios_t > 1.30).sum().item()),
+        "latent_erank_real": round(_erank(r), 3),
+        "latent_erank_gen": round(_erank(g), 3),
+        "spatial_hf_energy_real": round(hf_r, 5),
+        "spatial_hf_energy_gen": round(hf_g, 5),
+        "spatial_hf_energy_ratio": round(hf_g / hf_r, 4),
+    }
 
 
 def build_text_cache(

@@ -27,6 +27,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint
 
 from .kl_specialist import (
     ComposableVelocitySlider,
@@ -67,6 +68,8 @@ class UnifiedFlowDiTConfig:
     phase_pairs: int = 16
     init_find_gain: float = 12.0
     time_dim: Optional[int] = None
+    fast_sdpa: bool = False  # bf16 FlashAttention-2 SDPA on CUDA (safe under RMSNorm QK-norm; 3-4x faster at N>=1024)
+    flow_shift: float = 1.0  # SD3/FLUX/Anima resolution SNR shift: t' = s*t / (1 + (s-1)*t)
 
     def resolved_layer_modes(self) -> Tuple[str, ...]:
         if self.layer_modes is None:
@@ -102,6 +105,105 @@ class TimestepEmbedder(nn.Module):
         return self.mlp(emb.to(self.mlp[0].weight.dtype))
 
 
+class _AnimaBridgeLayer(nn.Module):
+    """Single pre-norm bidirectional self-attention + squared-ReLU MLP block for AnimaCondBridge."""
+
+    def __init__(self, dim: int, num_heads: int = 12, mlp_ratio: float = 2.0):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.norm1 = RMSNorm(dim)
+        self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.proj = nn.Linear(dim, dim, bias=False)
+        self.norm2 = RMSNorm(dim)
+        hid = int(round(dim * mlp_ratio))
+        self.w1 = nn.Linear(dim, hid, bias=False)
+        self.w2 = nn.Linear(hid, dim, bias=False)
+
+    def forward(self, x: torch.Tensor, valid_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        B, L, D = x.shape
+        h = self.norm1(x)
+        qkv = self.qkv(h).view(B, L, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        q, k, v = self.q_norm(qkv[0]), self.k_norm(qkv[1]), qkv[2]
+        attn_mask = None
+        if valid_mask is not None:
+            safe_mask = valid_mask.bool()
+            all_pad = ~safe_mask.any(dim=-1, keepdim=True)
+            safe_mask = torch.where(all_pad, torch.ones_like(safe_mask), safe_mask)
+            attn_mask = safe_mask[:, None, None, :]
+        out = F.scaled_dot_product_attention(q.float(), k.float(), v.float(), attn_mask=attn_mask, is_causal=False).to(x.dtype)
+        x = x + self.proj(out.transpose(1, 2).reshape(B, L, D))
+        x = x + self.w2(F.relu(self.w1(self.norm2(x))).square())
+        return x
+
+
+class AnimaCondBridge(nn.Module):
+    """Zero-born bidirectional conditioning bridge with dedicated token-0 attention-sink guard.
+
+    Inspired by Anima's bidirectional LLM adapter and Qwen3/3.5 token-0 sink separation:
+      - Token 0 (causal attention sink) receives its own zero-born residual path (`first_tok_*`).
+      - Bidirectional RMSNorm + QK-norm layers refine causal LLM states into clean DiT context
+        while preserving token order for Rotary FIND phase keys.
+      - Output projections are strictly zero-initialized (`0.0` exact birth & `scale=0.0` skip).
+    """
+
+    def __init__(
+        self,
+        cond_dim: int,
+        bridge_dim: int = 768,
+        num_layers: int = 2,
+        num_heads: int = 12,
+        mlp_ratio: float = 2.0,
+    ):
+        super().__init__()
+        self.cond_dim = int(cond_dim)
+        self.bridge_dim = int(bridge_dim)
+        self.num_layers = int(num_layers)
+        self.num_heads = int(num_heads)
+        self.mlp_ratio = float(mlp_ratio)
+
+        self.first_tok_norm = RMSNorm(cond_dim)
+        self.first_tok_in = nn.Linear(cond_dim, bridge_dim, bias=True)
+        self.first_tok_out = nn.Linear(bridge_dim, cond_dim, bias=True)
+        nn.init.zeros_(self.first_tok_out.weight)
+        nn.init.zeros_(self.first_tok_out.bias)
+
+        self.in_norm = RMSNorm(cond_dim)
+        self.in_proj = nn.Linear(cond_dim, bridge_dim, bias=False)
+        self.layers = nn.ModuleList(
+            [_AnimaBridgeLayer(bridge_dim, num_heads=num_heads, mlp_ratio=mlp_ratio) for _ in range(num_layers)]
+        )
+        self.out_norm = RMSNorm(bridge_dim)
+        self.out_proj = nn.Linear(bridge_dim, cond_dim, bias=True)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(
+        self,
+        cond: torch.Tensor,
+        cond_valid_mask: Optional[torch.Tensor] = None,
+        scale: float = 1.0,
+    ) -> torch.Tensor:
+        if scale == 0.0:
+            return cond
+        z = self.in_proj(self.in_norm(cond))
+        for layer in self.layers:
+            z = layer(z, valid_mask=cond_valid_mask)
+        delta = self.out_proj(self.out_norm(z))
+
+        tok0_delta = self.first_tok_out(F.silu(self.first_tok_in(self.first_tok_norm(cond[:, :1, :]))))
+        if delta.shape[1] > 1:
+            delta = torch.cat((delta[:, :1, :] + tok0_delta, delta[:, 1:, :]), dim=1)
+        else:
+            delta = delta + tok0_delta
+
+        if cond_valid_mask is not None:
+            delta = delta * cond_valid_mask.to(delta.dtype).unsqueeze(-1)
+        return cond + float(scale) * delta
+
+
 class FlowDiTBlock(nn.Module):
     """Uniform adaLN-Zero Rectified Flow DiT block with 2D axial RoPE, QK-norm, and optional FIND cross-attn."""
 
@@ -116,6 +218,7 @@ class FlowDiTBlock(nn.Module):
         use_find_cross_attn: bool = False,
         phase_pairs: int = 16,
         init_find_gain: float = 12.0,
+        fast_sdpa: bool = False,
     ):
         super().__init__()
         self.dim = dim
@@ -123,6 +226,7 @@ class FlowDiTBlock(nn.Module):
         self.head_dim = dim // num_heads
         self.mode = mode
         self.use_find_cross_attn = use_find_cross_attn
+        self.fast_sdpa = bool(fast_sdpa)
 
         self.norm1 = RMSNorm(dim)
         self.qkv = nn.Linear(dim, 3 * dim, bias=False)
@@ -179,13 +283,24 @@ class FlowDiTBlock(nn.Module):
         q, k, v = self.q_norm(qkv[0]), self.k_norm(qkv[1]), qkv[2]
         q, k = axial_rope(q, k, height, width)
 
-        # Strict fp32 SDPA for stability (prevents S-1801 bf16 overflow)
-        if self.mode == "chordal":
-            v_hat = F.normalize(v.float(), dim=-1, eps=1e-6)
-            u_bar = F.scaled_dot_product_attention(q.float(), k.float(), v_hat, is_causal=False)
-            attn_out = (u_bar - self.chord_alpha.float() * v_hat).to(x.dtype)
+        use_flash = self.fast_sdpa and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16)
+        if use_flash:
+            # RMSNorm QK-norm guards logits; FlashAttention-2 accumulates softmax in fp32 internally
+            qf, kf = q.to(x.dtype), k.to(x.dtype)
+            if self.mode == "chordal":
+                v_hat = F.normalize(v.float(), dim=-1, eps=1e-6).to(x.dtype)
+                u_bar = F.scaled_dot_product_attention(qf, kf, v_hat, is_causal=False)
+                attn_out = u_bar - self.chord_alpha.to(x.dtype) * v_hat
+            else:
+                attn_out = F.scaled_dot_product_attention(qf, kf, v.to(x.dtype), is_causal=False)
         else:
-            attn_out = F.scaled_dot_product_attention(q.float(), k.float(), v.float(), is_causal=False).to(x.dtype)
+            # Strict fp32 SDPA for stability (prevents S-1801 bf16 overflow)
+            if self.mode == "chordal":
+                v_hat = F.normalize(v.float(), dim=-1, eps=1e-6)
+                u_bar = F.scaled_dot_product_attention(q.float(), k.float(), v_hat, is_causal=False)
+                attn_out = (u_bar - self.chord_alpha.float() * v_hat).to(x.dtype)
+            else:
+                attn_out = F.scaled_dot_product_attention(q.float(), k.float(), v.float(), is_causal=False).to(x.dtype)
 
         attn_out = self.proj(attn_out.transpose(1, 2).reshape(B, N, D))
         x = x + gate_msa[:, None, :] * attn_out
@@ -242,6 +357,7 @@ class UnifiedFlowDiT(nn.Module):
                     use_find_cross_attn=(i in find_set),
                     phase_pairs=config.phase_pairs,
                     init_find_gain=config.init_find_gain,
+                    fast_sdpa=config.fast_sdpa,
                 )
                 for i in range(config.num_layers)
             ]
@@ -265,6 +381,40 @@ class UnifiedFlowDiT(nn.Module):
         self.scene_scale: float = 1.0
         self.scene_dim: Optional[int] = None
         self.scene_encoder: Optional[LuciaSceneDocumentEncoder] = None
+        # Zero-born Anima-style bidirectional conditioning bridge + token-0 sink guard
+        self.cond_bridge: Optional[AnimaCondBridge] = None
+        self.cond_bridge_scale: float = 1.0
+        self.gradient_checkpointing: bool = False
+
+    def set_fast_sdpa(self, enabled: bool) -> None:
+        """Toggle bf16 FlashAttention-2 SDPA across all transformer blocks (guarded by QK-norm)."""
+        self.config.fast_sdpa = bool(enabled)
+        for blk in self.blocks:
+            blk.fast_sdpa = bool(enabled)
+
+    def attach_cond_bridge(
+        self,
+        bridge_dim: Optional[int] = None,
+        num_layers: int = 2,
+        num_heads: Optional[int] = None,
+        mlp_ratio: float = 2.0,
+    ) -> AnimaCondBridge:
+        """Attach a zero-born AnimaCondBridge (0.0 exact delta at birth & scale=0.0 skip)."""
+        bdim = int(bridge_dim or self.config.hidden_dim)
+        nheads = int(num_heads or self.config.num_heads)
+        self.cond_bridge = AnimaCondBridge(
+            cond_dim=self.config.cond_dim,
+            bridge_dim=bdim,
+            num_layers=int(num_layers),
+            num_heads=nheads,
+            mlp_ratio=float(mlp_ratio),
+        ).to(device=self.patch_in.weight.device, dtype=self.patch_in.weight.dtype)
+        self.cond_bridge_scale = 1.0
+        return self.cond_bridge
+
+    def set_cond_bridge_scale(self, scale: float) -> None:
+        """Set inference scale for AnimaCondBridge (0.0 executes an exact zero-cost skip)."""
+        self.cond_bridge_scale = float(scale)
 
     def attach_specialist(
         self,
@@ -437,6 +587,7 @@ class UnifiedFlowDiT(nn.Module):
         scene_valid_mask: Optional[torch.Tensor] = None,
         scene_global: Optional[torch.Tensor] = None,
         scene_scale: Optional[float] = None,
+        cond_bridge_scale: Optional[float] = None,
     ) -> Tuple[torch.Tensor, Dict[int, torch.Tensor]]:
         """Predict Rectified Flow velocity v(x_t, t) with shape (B, H*W, patch_dim)."""
         if x_t.shape[1] != height * width:
@@ -445,28 +596,76 @@ class UnifiedFlowDiT(nn.Module):
         h = self.patch_in(x_t)
         t_emb = self.time_embed(t)
 
+        eff_cb_scale = self.cond_bridge_scale if cond_bridge_scale is None else float(cond_bridge_scale)
+        if self.cond_bridge is not None and cond is not None and eff_cb_scale != 0.0:
+            cond = self.cond_bridge(cond, cond_valid_mask=cond_valid_mask, scale=eff_cb_scale)
+
         spec_names = list(self.specialists.keys()) if active_specialists is None else list(active_specialists)
         slider_names = list(self.sliders.keys()) if active_sliders is None else list(active_sliders)
         eff_scene_scale = self.scene_scale if scene_scale is None else float(scene_scale)
         use_scene = (scene_cond is not None) and (eff_scene_scale != 0.0) and (len(self.scene_conditioners) > 0)
+        use_ckpt = self.training and self.gradient_checkpointing and (not return_find_attns)
 
         find_attns: Dict[int, torch.Tensor] = {}
         for idx, blk in enumerate(self.blocks):
-            h, fa = blk(
-                h,
-                t_emb,
-                self.axial_rope,
-                height,
-                width,
-                cond=cond,
-                query_phases=query_phases,
-                key_phases=key_phases,
-                query_bound_mask=query_bound_mask,
-                key_bound_mask=key_bound_mask,
-                cond_valid_mask=cond_valid_mask,
-                find_enabled=find_enabled,
-                return_find_attn=return_find_attns,
-            )
+            if use_ckpt:
+                def _run_blk(
+                    h_in: torch.Tensor,
+                    t_in: torch.Tensor,
+                    c_in: Optional[torch.Tensor],
+                    qp_in: Optional[torch.Tensor],
+                    kp_in: Optional[torch.Tensor],
+                    qbm_in: Optional[torch.Tensor],
+                    kbm_in: Optional[torch.Tensor],
+                    cvm_in: Optional[torch.Tensor],
+                    _blk: FlowDiTBlock = blk,
+                ) -> torch.Tensor:
+                    out_h, _ = _blk(
+                        h_in,
+                        t_in,
+                        self.axial_rope,
+                        height,
+                        width,
+                        cond=c_in,
+                        query_phases=qp_in,
+                        key_phases=kp_in,
+                        query_bound_mask=qbm_in,
+                        key_bound_mask=kbm_in,
+                        cond_valid_mask=cvm_in,
+                        find_enabled=find_enabled,
+                        return_find_attn=False,
+                    )
+                    return out_h
+
+                h = torch.utils.checkpoint.checkpoint(
+                    _run_blk,
+                    h,
+                    t_emb,
+                    cond,
+                    query_phases,
+                    key_phases,
+                    query_bound_mask,
+                    key_bound_mask,
+                    cond_valid_mask,
+                    use_reentrant=False,
+                )
+                fa = None
+            else:
+                h, fa = blk(
+                    h,
+                    t_emb,
+                    self.axial_rope,
+                    height,
+                    width,
+                    cond=cond,
+                    query_phases=query_phases,
+                    key_phases=key_phases,
+                    query_bound_mask=query_bound_mask,
+                    key_bound_mask=key_bound_mask,
+                    cond_valid_mask=cond_valid_mask,
+                    find_enabled=find_enabled,
+                    return_find_attn=return_find_attns,
+                )
             if fa is not None:
                 find_attns[idx] = fa
 
@@ -525,14 +724,22 @@ class UnifiedFlowDiT(nn.Module):
         scene_valid_mask: Optional[torch.Tensor] = None,
         scene_global: Optional[torch.Tensor] = None,
         scene_scale: Optional[float] = None,
+        flow_shift: Optional[float] = None,
+        grad_weight: float = 0.0,
+        patch_size: int = 2,
+        cond_bridge_scale: Optional[float] = None,
     ) -> Dict[str, torch.Tensor]:
-        """Rectified Flow velocity MSE + optional linear x0 structural supervision (exp013)."""
+        """Rectified Flow velocity MSE + linear x0 supervision + optional 2D spatial-gradient loss."""
         B = x0.shape[0]
+        eff_shift = float(self.config.flow_shift if flow_shift is None else flow_shift)
         if t is None:
             if t_sampling == "logit_normal":
-                t = torch.sigmoid(torch.randn(B, device=x0.device, dtype=torch.float32)).clamp(1e-3, 1.0 - 1e-3)
+                t = torch.sigmoid(torch.randn(B, device=x0.device, dtype=torch.float32))
             else:
-                t = torch.rand(B, device=x0.device, dtype=torch.float32).clamp(1e-3, 1.0 - 1e-3)
+                t = torch.rand(B, device=x0.device, dtype=torch.float32)
+            if eff_shift != 1.0:
+                t = (eff_shift * t) / (1.0 + (eff_shift - 1.0) * t)
+            t = t.clamp(1e-3, 1.0 - 1e-3)
         if noise is None:
             noise = torch.randn_like(x0)
 
@@ -557,15 +764,29 @@ class UnifiedFlowDiT(nn.Module):
             scene_valid_mask=scene_valid_mask,
             scene_global=scene_global,
             scene_scale=scene_scale,
+            cond_bridge_scale=cond_bridge_scale,
         )
         v_loss = F.mse_loss(v_pred.float(), v_target.float())
         x0_pred = x_t.float() - t[:, None, None].float() * v_pred.float()
         x0_loss = F.mse_loss(x0_pred, x0.float())
         total = v_loss + float(x0_weight) * x0_loss
+
+        grad_loss = v_loss.new_zeros(())
+        if float(grad_weight) > 0.0:
+            p = int(patch_size)
+            c = v_pred.shape[-1] // (p * p)
+            vp = v_pred.float().view(B, height, width, c, p, p).permute(0, 3, 1, 4, 2, 5).reshape(B, c, height * p, width * p)
+            vt = v_target.float().view(B, height, width, c, p, p).permute(0, 3, 1, 4, 2, 5).reshape(B, c, height * p, width * p)
+            dx_l = F.mse_loss(vp[:, :, :, 1:] - vp[:, :, :, :-1], vt[:, :, :, 1:] - vt[:, :, :, :-1])
+            dy_l = F.mse_loss(vp[:, :, 1:, :] - vp[:, :, :-1, :], vt[:, :, 1:, :] - vt[:, :, :-1, :])
+            grad_loss = 0.5 * (dx_l + dy_l)
+            total = total + float(grad_weight) * grad_loss
+
         return {
             "loss": total,
             "v_loss": v_loss,
             "x0_loss": x0_loss,
+            "grad_loss": grad_loss,
             "v_pred": v_pred,
             "x_t": x_t,
             "t": t,
@@ -598,11 +819,14 @@ class UnifiedFlowDiT(nn.Module):
         uncond_scene_cond: Optional[torch.Tensor] = None,
         uncond_scene_valid_mask: Optional[torch.Tensor] = None,
         uncond_scene_global: Optional[torch.Tensor] = None,
+        flow_shift: Optional[float] = None,
+        cond_bridge_scale: Optional[float] = None,
     ) -> torch.Tensor:
-        """Rectified Flow ODE sampler supporting Euler and 2nd-order Midpoint (Lia parity) + dual CFG."""
+        """Rectified Flow ODE sampler supporting Euler, 2nd-order Midpoint, resolution shift, and dual CFG."""
         x = noise.float().clone()
         B = x.shape[0]
         use_cfg = (float(cfg_scale) != 1.0) and (cond is not None) and (uncond is not None)
+        eff_shift = float(self.config.flow_shift if flow_shift is None else flow_shift)
 
         def _vel(x_in: torch.Tensor, t_scalar: float) -> torch.Tensor:
             tb = torch.full((B,), t_scalar, device=x.device, dtype=torch.float32)
@@ -623,6 +847,7 @@ class UnifiedFlowDiT(nn.Module):
                 scene_valid_mask=scene_valid_mask,
                 scene_global=scene_global,
                 scene_scale=scene_scale,
+                cond_bridge_scale=cond_bridge_scale,
             )
             if not use_cfg:
                 return v_c.float()
@@ -643,11 +868,14 @@ class UnifiedFlowDiT(nn.Module):
                 scene_valid_mask=uncond_scene_valid_mask,
                 scene_global=uncond_scene_global,
                 scene_scale=scene_scale if uncond_scene_cond is not None else 0.0,
+                cond_bridge_scale=cond_bridge_scale,
             )
             return v_u.float() + float(cfg_scale) * (v_c.float() - v_u.float())
 
         u = torch.linspace(0.0, 1.0, steps + 1, device=x.device, dtype=torch.float32)
         ts = 1.0 - (u ** float(power))  # t=1 (noise) -> t=0 (data)
+        if eff_shift != 1.0:
+            ts = (eff_shift * ts) / (1.0 + (eff_shift - 1.0) * ts)
         for k in range(steps):
             t0 = float(ts[k])
             t1 = float(ts[k + 1])

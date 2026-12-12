@@ -1,6 +1,7 @@
 """Unified Bedrock Rectified Flow DiT + Explicit Unit-Carrier Rotary FIND + KL-Abstention."""
 
 from .flow_dit import (
+    AnimaCondBridge,
     FlowDiTBlock,
     PostHocEMA,
     TimestepEmbedder,
@@ -63,6 +64,7 @@ from .trainer import (
 )
 
 __all__ = [
+    "AnimaCondBridge",
     "Axial2DRotaryEmbedding",
     "ComposableVelocitySlider",
     "FlowDiTBlock",
