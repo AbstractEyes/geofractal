@@ -52,6 +52,10 @@ from .hf_export import (
     export_hf_automodel,
     upload_hf_automodel,
 )
+from .real_image_pipeline import (
+    save_image_grid,
+    save_labeled_comparison_grid,
+)
 from .trainer import (
     MultiObjectSpatialLayoutGenerator,
     TrainerConfig,
@@ -102,6 +106,8 @@ __all__ = [
     "partition_scoped_weight_decay",
     "render_lucia_document",
     "render_with_section_spans",
+    "save_image_grid",
+    "save_labeled_comparison_grid",
     "unfreeze_modules",
     "upload_hf_automodel",
 ]

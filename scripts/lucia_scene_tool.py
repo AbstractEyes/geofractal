@@ -75,6 +75,7 @@ from geofractal.model.unified_flow_dit.real_image_pipeline import (
     center_crop_resize_pil,
     patchify_latents,
     save_image_grid,
+    save_labeled_comparison_grid,
     unpatchify_latents,
 )
 from geofractal.model.unified_flow_dit.rotary_find import PhaseKeyBank
@@ -378,16 +379,19 @@ def _build_lucia_doc_cache(
     gen_batch_size: int,
     max_sections: int,
     device: torch.device,
+    include_train_specs: bool = False,
 ) -> Path:
     """Run Lucia v1.2 to:
       1. Vision-read all N real photos into organized deep documents + span embeddings.
-      2. Picture-free `spec_full` expand all n_val bare captions (ZERO image input!) + span embeddings.
+      2. Picture-free `spec_full` expand val captions (or ALL train+val captions when
+         `include_train_specs=True`) with ZERO image input + span embeddings.
       3. Encode primary bare captions + COCO category bank via FrozenTextEncoderWrapper.
     """
     actual_tr = int(base_data["n_train"])
     actual_va = int(base_data["n_val"])
     N = actual_tr + actual_va
-    doc_path = cache_dir / f"lucia_docs_{lucia_model}_{depth}_tr{actual_tr}_va{actual_va}.pt"
+    spec_tag = "_specall" if include_train_specs else ""
+    doc_path = cache_dir / f"lucia_docs_{lucia_model}_{depth}_tr{actual_tr}_va{actual_va}{spec_tag}.pt"
     if doc_path.exists():
         print(f"[CACHE:LUCIA] Reusing existing Lucia scene-doc cache: {doc_path}", flush=True)
         return doc_path
@@ -422,29 +426,38 @@ def _build_lucia_doc_cache(
         docs, max_sections=max_sections, exclude_wordings=("caption",), include_unknown=False, batch_size=32
     )
 
-    # 2. Picture-free `spec_full` T2I expansion on the n_val bare captions ONLY (ZERO image seen!)
-    val_captions = base_data["short_captions"][actual_tr : actual_tr + actual_va]
+    # 2. Picture-free `spec_full` T2I expansion (val-only or train+val when mixing spec_full in training!)
+    spec_caps = base_data["short_captions"] if include_train_specs else base_data["short_captions"][actual_tr : actual_tr + actual_va]
+    n_spec = len(spec_caps)
     t_sp0 = time.perf_counter()
-    print(f"[CACHE:LUCIA-SPEC] {lucia_model} picture-free spec_full expanding {actual_va} bare val captions (ZERO image!)...", flush=True)
-    spec_docs: List[LuciaSceneDocument] = []
-    spec_bs = max(gen_batch_size, 16)
-    for s0 in range(0, actual_va, spec_bs):
-        s1 = min(actual_va, s0 + spec_bs)
-        spec_docs.extend(
+    print(f"[CACHE:LUCIA-SPEC] {lucia_model} picture-free spec_full expanding {n_spec} bare captions (ZERO image!)...", flush=True)
+    spec_docs_all: List[LuciaSceneDocument] = []
+    spec_bs = max(gen_batch_size, 24)
+    for s0 in range(0, n_spec, spec_bs):
+        s1 = min(n_spec, s0 + spec_bs)
+        spec_docs_all.extend(
             extractor.predict_documents_from_specs_batch(
-                val_captions[s0:s1], depth=depth, full=True, max_new_tokens=max_toks, batch_size=spec_bs
+                spec_caps[s0:s1], depth=depth, full=True, max_new_tokens=max_toks, batch_size=spec_bs
             )
         )
-        if s1 % max(spec_bs * 4, 64) == 0 or s1 == actual_va:
+        if s1 % max(spec_bs * 4, 64) == 0 or s1 == n_spec:
             el = time.perf_counter() - t_sp0
-            n_ok = sum(1 for d in spec_docs if d.is_well_formed)
-            print(f"  Spec expanded {s1}/{actual_va} ({n_ok}/{s1} well-formed, {s1/max(el,1e-6):.2f} cap/s, {el:.0f}s)", flush=True)
+            n_ok = sum(1 for d in spec_docs_all if d.is_well_formed)
+            print(f"  Spec expanded {s1}/{n_spec} ({n_ok}/{s1} well-formed, {s1/max(el,1e-6):.2f} cap/s, {el:.0f}s)", flush=True)
     spec_gen_sec = time.perf_counter() - t_sp0
 
-    spec_bundle = extractor.encode_documents_to_section_bundle(
-        spec_docs, max_sections=max_sections, exclude_wordings=("caption",), include_unknown=False, batch_size=32
+    spec_bundle_all = extractor.encode_documents_to_section_bundle(
+        spec_docs_all, max_sections=max_sections, exclude_wordings=("caption",), include_unknown=False, batch_size=32
     )
     extractor.unload()
+
+    # Slice val portion cleanly whether we ran val-only or train+val
+    if include_train_specs:
+        spec_val_docs = spec_docs_all[actual_tr : actual_tr + actual_va]
+        spec_val_bundle = {k: v[actual_tr : actual_tr + actual_va] for k, v in spec_bundle_all.items()}
+    else:
+        spec_val_docs = spec_docs_all
+        spec_val_bundle = spec_bundle_all
 
     # 3. Primary bare caption states + COCO category phrases (exact M012 parity!)
     print(f"[CACHE:PRIMARY-TEXT] Encoding primary bare captions + {len(base_data['cat_names'])} COCO categories with {lucia_model}...", flush=True)
@@ -455,7 +468,7 @@ def _build_lucia_doc_cache(
     txt_enc.unload()
 
     vis_stats = _doc_collection_stats(docs, sec_bundle["valid_mask"], vis_gen_sec)
-    spec_stats = _doc_collection_stats(spec_docs, spec_bundle["valid_mask"], spec_gen_sec)
+    spec_stats = _doc_collection_stats(spec_val_docs, spec_val_bundle["valid_mask"], spec_gen_sec)
 
     payload = {
         "lucia_model": lucia_model,
@@ -466,16 +479,22 @@ def _build_lucia_doc_cache(
         "null_mask": null_m[0],
         "cat_embs": cat_embs,
         "lucia_raw_docs": [d.raw_text for d in docs],
-        "lucia_spec_val_raw_docs": [d.raw_text for d in spec_docs],
+        "lucia_spec_val_raw_docs": [d.raw_text for d in spec_val_docs],
         "lucia_doc_stats": vis_stats,
         "lucia_spec_val_stats": spec_stats,
-        "spec_val_section_embs": spec_bundle["section_embs"],
-        "spec_val_role_ids": spec_bundle["role_ids"],
-        "spec_val_facet_ids": spec_bundle["facet_ids"],
-        "spec_val_prov_ids": spec_bundle["prov_ids"],
-        "spec_val_valid_mask": spec_bundle["valid_mask"],
+        "spec_val_section_embs": spec_val_bundle["section_embs"],
+        "spec_val_role_ids": spec_val_bundle["role_ids"],
+        "spec_val_facet_ids": spec_val_bundle["facet_ids"],
+        "spec_val_prov_ids": spec_val_bundle["prov_ids"],
+        "spec_val_valid_mask": spec_val_bundle["valid_mask"],
         **sec_bundle,
     }
+    if include_train_specs:
+        payload["spec_all_section_embs"] = spec_bundle_all["section_embs"]
+        payload["spec_all_role_ids"] = spec_bundle_all["role_ids"]
+        payload["spec_all_facet_ids"] = spec_bundle_all["facet_ids"]
+        payload["spec_all_prov_ids"] = spec_bundle_all["prov_ids"]
+        payload["spec_all_valid_mask"] = spec_bundle_all["valid_mask"]
     torch.save(payload, doc_path)
     print(f"[CACHE:LUCIA] Saved -> {doc_path}", flush=True)
     print(f"  Vision stats: {json.dumps(vis_stats)}", flush=True)
@@ -543,6 +562,7 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
         gen_batch_size=args.gen_batch_size,
         max_sections=args.max_sections,
         device=device,
+        include_train_specs=bool(args.spec_train_mix_prob > 0.0),
     )
     del pil_imgs
     gc.collect()
@@ -583,6 +603,13 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
     spec_provs = doc_data["spec_val_prov_ids"]
     spec_mask = doc_data["spec_val_valid_mask"]
 
+    has_spec_all = "spec_all_section_embs" in doc_data
+    spec_all_embs = doc_data.get("spec_all_section_embs")
+    spec_all_roles = doc_data.get("spec_all_role_ids")
+    spec_all_facets = doc_data.get("spec_all_facet_ids")
+    spec_all_provs = doc_data.get("spec_all_prov_ids")
+    spec_all_mask = doc_data.get("spec_all_valid_mask")
+
     # Freeze base trunk completely & attach compact LuciaSceneDocumentEncoder + Zero-Born Secondary Conditioners
     trunk.freeze_trunk()
     trunk.eval()
@@ -600,7 +627,7 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
     print(
         f"[SECONDARY] Attached LuciaSceneDocumentEncoder ({sum(p.numel() for p in trunk.scene_encoder.parameters())/1e6:.2f}M) "
         f"+ ZeroBornSceneConditioners on layers {scene_layers} | trainable={n_trainable/1e6:.2f}M / total={n_trunk_total/1e6:.2f}M "
-        f"| facet_only_drop_prob={args.facet_only_drop_prob:.2f}",
+        f"| facet_only={args.facet_only_drop_prob:.2f} | co_train_find={args.co_train_find_prob:.2f} | spec_mix={args.spec_train_mix_prob:.2f}",
         flush=True,
     )
 
@@ -630,12 +657,14 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
         print(f"[GATE:ZERO-BIRTH] max |v_born - v_base| = {zero_birth_err}", flush=True)
         assert zero_birth_err == 0.0, f"Zero-birth violated: {zero_birth_err}"
 
-    # Train ONLY secondary Lucia scene encoder & zero-born adapters (Audited F12 Scoped Matrix AdamW, ZERO BBoxes!)
+    # Train ONLY secondary Lucia scene encoder & zero-born adapters (Scoped Matrix AdamW)
     opt = make_scoped_adamw(trunk, lr=args.lr, wd_matrix=0.1)
     gen = torch.Generator().manual_seed(1000 + args.seed)
     t_train0 = time.perf_counter()
     losses: List[float] = []
     fo_prob = float(args.facet_only_drop_prob)
+    find_prob = float(args.co_train_find_prob)
+    spec_mix = float(args.spec_train_mix_prob) if has_spec_all else 0.0
 
     for step in range(steps):
         lr_cur = _cosine_lr(step, steps, args.lr)
@@ -645,14 +674,28 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
         idx = torch.randint(0, actual_tr, (min(args.batch_size, actual_tr),), generator=gen)
         B_cur = idx.shape[0]
         x0 = all_tokens[idx].to(device, dtype=torch.float32, non_blocking=True)
-        c = cap_states[idx].to(device, dtype=torch.float32, non_blocking=True)
-        m = cap_mask[idx].to(device, non_blocking=True)
 
-        # Independent dropout: 10% primary caption, 10% secondary scene, 10% per-facet, fo_prob facet-only!
+        # Independent dropout: 10% primary caption, 10% secondary scene, 10% per-facet, fo_prob facet-only
         drop_cap = (torch.rand((B_cur,), generator=gen) < 0.10).to(device)
         drop_scene = (torch.rand((B_cur,), generator=gen) < 0.10).to(device)
-        c = torch.where(drop_cap[:, None, None], null_h[None].expand(B_cur, -1, -1), c)
-        m = torch.where(drop_cap[:, None], null_m[None].expand(B_cur, -1), m)
+
+        use_find_step = (find_prob > 0.0) and (float(torch.rand((), generator=gen).item()) < find_prob)
+        if use_find_step:
+            fb = _assemble_coco_find_batch(
+                idx, cap_states, cap_mask, cat_embs,
+                base_data["query_key_ids"], base_data["obj_cat_ids"], phase_bank, device,
+            )
+            c = torch.where(drop_cap[:, None, None], null_h_full[None].expand(B_cur, -1, -1), fb["cond"])
+            m = torch.where(drop_cap[:, None], null_m_full[None].expand(B_cur, -1), fb["cond_mask"])
+            q_ph, k_ph = fb["query_phases"], fb["key_phases"]
+            q_bm = fb["query_bound_mask"] & (~drop_cap[:, None])
+            k_bm = fb["key_bound_mask"] & (~drop_cap[:, None])
+        else:
+            c = cap_states[idx].to(device, dtype=torch.float32, non_blocking=True)
+            m = cap_mask[idx].to(device, non_blocking=True)
+            c = torch.where(drop_cap[:, None, None], null_h[None].expand(B_cur, -1, -1), c)
+            m = torch.where(drop_cap[:, None], null_m[None].expand(B_cur, -1), m)
+            q_ph = k_ph = q_bm = k_bm = None
 
         f_scales = (torch.rand((B_cur, 5), generator=gen) > 0.10).float().to(device)
         f_scales = torch.where(f_scales.sum(dim=-1, keepdim=True) > 0, f_scales, torch.ones_like(f_scales))
@@ -662,7 +705,21 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
         r_ids = role_ids[idx].to(device, non_blocking=True)
         f_ids = facet_ids[idx].to(device, non_blocking=True)
         p_ids = prov_ids[idx].to(device, non_blocking=True)
-        s_msk = sec_mask[idx].to(device, non_blocking=True) & (~drop_scene[:, None])
+        s_msk = sec_mask[idx].to(device, non_blocking=True)
+        if spec_mix > 0.0:
+            use_sp = (torch.rand((B_cur,), generator=gen) < spec_mix).to(device)
+            if bool(use_sp.any()):
+                sp_e = spec_all_embs[idx].to(device, dtype=torch.float32, non_blocking=True)
+                sp_r = spec_all_roles[idx].to(device, non_blocking=True)
+                sp_f = spec_all_facets[idx].to(device, non_blocking=True)
+                sp_p = spec_all_provs[idx].to(device, non_blocking=True)
+                sp_m = spec_all_mask[idx].to(device, non_blocking=True)
+                s_embs = torch.where(use_sp[:, None, None], sp_e, s_embs)
+                r_ids = torch.where(use_sp[:, None], sp_r, r_ids)
+                f_ids = torch.where(use_sp[:, None], sp_f, f_ids)
+                p_ids = torch.where(use_sp[:, None], sp_p, p_ids)
+                s_msk = torch.where(use_sp[:, None], sp_m, s_msk)
+        s_msk = s_msk & (~drop_scene[:, None])
 
         trunk.scene_encoder.train()
         trunk.scene_conditioners.train()
@@ -672,7 +729,10 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
                 s_embs, r_ids, f_ids, p_ids, s_msk, facet_scales=f_scales, facet_only_mask=fo_mask
             )
             out = trunk.rectified_flow_loss(
-                x0, 16, 16, cond=c, cond_valid_mask=m, x0_weight=0.1, find_enabled=False,
+                x0, 16, 16, cond=c, cond_valid_mask=m, x0_weight=0.1,
+                query_phases=q_ph, key_phases=k_ph,
+                query_bound_mask=q_bm, key_bound_mask=k_bm,
+                find_enabled=use_find_step,
                 t_sampling="logit_normal",
                 scene_cond=sc.scene_tokens, scene_valid_mask=sc.scene_mask, scene_global=sc.scene_global, scene_scale=1.0,
             )
@@ -850,13 +910,18 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
                     )
                     if scene_mode == "vision_5tok":
                         sc_a = LuciaSceneDocumentEncoder.facet_only_view(sc_a)
-                    elif scene_mode in ("swap_full", "swap_5tok"):
+                    elif scene_mode in ("swap_full", "swap_5tok", "swap_5tok_boost"):
                         assert swap_donor is not None
                         isw = swap_donor[s0:s1]
+                        b_fs = None
+                        if scene_mode == "swap_5tok_boost":
+                            bs = float(args.swap_optics_scale)
+                            b_fs = torch.tensor([1.0, 1.0, bs, bs, 1.0], device=device, dtype=torch.float32)
                         sc_b = trunk.encode_scene_bundle(
                             sec_embs[isw].to(device, dtype=torch.float32),
                             role_ids[isw].to(device), facet_ids[isw].to(device),
                             prov_ids[isw].to(device), sec_mask[isw].to(device),
+                            facet_scales=b_fs,
                         )
                         sc_a = LuciaSceneDocumentEncoder.compose_facets(
                             sc_a, sc_b, from_b_facets=("optics", "affect"),
@@ -891,13 +956,16 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
     tok_on_find = _sample_lucia(ev_idx, s_noise, scene_mode="vision", idx_scene=ev_idx, find_enabled=True)
     tok_cap_shuf_find = _sample_lucia(shuf_ev, s_noise, scene_mode="none", scene_scale=0.0, find_enabled=True)
 
-    # Facet Swap quantitative batch (k_swap = min(32, n_ev), full section-spliced + 5-tok Pentachoron)
+    # Facet Swap quantitative batch (k_swap = min(32, n_ev): full, 5-tok 1.0x, and 5-tok boosted optics!)
     k_swap = min(32, n_ev)
     tok_swap_full = _sample_lucia(
         ev_idx[:k_swap], s_noise[:k_swap], scene_mode="swap_full", idx_scene=ev_idx[:k_swap], swap_donor=shuf_ev[:k_swap]
     )
     tok_swap_5tok = _sample_lucia(
         ev_idx[:k_swap], s_noise[:k_swap], scene_mode="swap_5tok", idx_scene=ev_idx[:k_swap], swap_donor=shuf_ev[:k_swap]
+    )
+    tok_swap_5tok_boost = _sample_lucia(
+        ev_idx[:k_swap], s_noise[:k_swap], scene_mode="swap_5tok_boost", idx_scene=ev_idx[:k_swap], swap_donor=shuf_ev[:k_swap]
     )
 
     # Optional direct apples-to-apples FLAN-T5 comparator on the EXACT SAME n_ev val photos & noise seeds!
@@ -930,7 +998,6 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
         t5_nh_full = torch.cat((t5_nh, torch.zeros((K_obj, t5_cd), device=device)), dim=0)
         t5_nm_full = torch.cat((t5_nm, torch.zeros((K_obj,), dtype=torch.bool, device=device)), dim=0)
 
-        # Slice query_key_ids / obj_cat_ids for the n_ev val items so indices 0..n_ev-1 align cleanly
         val_qkids = base_data["query_key_ids"][ev_idx]
         val_ocids = base_data["obj_cat_ids"][ev_idx]
         loc_idx = torch.arange(n_ev)
@@ -994,6 +1061,7 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
     imgs_cap_shuf_find = _dec(tok_cap_shuf_find)
     imgs_swap_full = _dec(tok_swap_full)
     imgs_swap_5tok = _dec(tok_swap_5tok)
+    imgs_swap_5tok_boost = _dec(tok_swap_5tok_boost)
 
     imgs_t5: Dict[str, torch.Tensor] = {}
     if t5_tokens and t5_mean_std is not None:
@@ -1004,29 +1072,62 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
     real_val_u8 = base_data["val_images_uint8"][:n_ev]
     vae.unload()
 
-    # Build visual proof contact sheets (8 rows x 4 cols each)
+    # Build crisp COLUMN-LABELED visual proof contact sheets
     n_vis = min(8, n_ev)
-    ablation_panel, spec_panel, swap_full_panel, swap_5tok_panel, vs_t5_panel = [], [], [], [], []
-    for i in range(n_vis):
-        b_rel = int(shuf_rel[i].item())
-        ablation_panel.extend([real_val_u8[i], imgs_on[i], imgs_off[i], imgs_shuf[i]])
-        spec_panel.extend([real_val_u8[i], imgs_spec[i], imgs_off[i], imgs_on[i]])
-        swap_full_panel.extend([real_val_u8[i], real_val_u8[b_rel], imgs_on[i], imgs_swap_full[i]])
-        swap_5tok_panel.extend([real_val_u8[i], real_val_u8[b_rel], imgs_on[i], imgs_swap_5tok[i]])
-        if "find_off" in imgs_t5:
-            vs_t5_panel.extend([real_val_u8[i], imgs_on[i], imgs_spec[i], imgs_t5["find_off"][i]])
+    r_lbls = [f"#{i + 1}" for i in range(n_vis)]
+    donor_vis = real_val_u8[shuf_rel[:n_vis]]
+    m_tag = args.lucia_model.replace("_", " ").upper()
+    t5_tag = (args.compare_t5_key or "FLAN-T5").replace("_", "-").upper()
+    bs_str = f"{float(args.swap_optics_scale):.2f}x"
 
     saved_pngs = [
-        save_image_grid(imgs_on[:16], out_dir / "samples_scene_on.png", nrow=4),
-        save_image_grid(imgs_spec[:16], out_dir / "samples_spec_t2i.png", nrow=4),
-        save_image_grid(torch.stack(ablation_panel, dim=0), out_dir / "lucia_scene_ablation_gt_on_off_shuf.png", nrow=4),
-        save_image_grid(torch.stack(spec_panel, dim=0), out_dir / "lucia_spec_t2i_gt_spec_off_vision.png", nrow=4),
-        save_image_grid(torch.stack(swap_full_panel, dim=0), out_dir / "lucia_scene_facet_swap_full_a_b_on_hybrid.png", nrow=4),
-        save_image_grid(torch.stack(swap_5tok_panel, dim=0), out_dir / "lucia_scene_facet_swap_5tok_a_b_on_hybrid.png", nrow=4),
+        save_image_grid(imgs_on[:16], out_dir / "samples_scene_on.png", nrow=4, title=f"{m_tag} | VISION_ON (0 BBox) | CFG=3.0"),
+        save_image_grid(imgs_spec[:16], out_dir / "samples_spec_t2i.png", nrow=4, title=f"{m_tag} | SPEC_T2I (0 Img, 0 BBox) | CFG=3.0"),
+        save_labeled_comparison_grid(
+            None,
+            out_dir / "lucia_scene_ablation_gt_on_off_shuf.png",
+            col_labels=["Ground Truth", f"{m_tag}\nVISION_ON (0 BBox)", "Frozen Base\n(SCENE_OFF)", "Wrong Scene\n(SCENE_SHUFFLED)"],
+            columns=[real_val_u8[:n_vis], imgs_on[:n_vis], imgs_off[:n_vis], imgs_shuf[:n_vis]],
+            row_labels=r_lbls,
+            title=f"Causal Scene Document Ablation ({m_tag}, Zero BBoxes)",
+        ),
+        save_labeled_comparison_grid(
+            None,
+            out_dir / "lucia_spec_t2i_gt_spec_off_vision.png",
+            col_labels=["Ground Truth", f"{m_tag} SPEC_T2I\n(0 Img, 0 BBox)", "Frozen Base\n(SCENE_OFF)", f"{m_tag} VISION_ON\n(Image Read)"],
+            columns=[real_val_u8[:n_vis], imgs_spec[:n_vis], imgs_off[:n_vis], imgs_on[:n_vis]],
+            row_labels=r_lbls,
+            title=f"Picture-Free Prompt Expansion (SPEC_T2I) vs Base & Vision ({m_tag})",
+        ),
+        save_labeled_comparison_grid(
+            None,
+            out_dir / "lucia_scene_facet_swap_optics_compare.png",
+            col_labels=["Scene A\nGround Truth", "Donor B\n(Optics + Affect)", "Scene A\nVISION_ON", "5-Tok Swap\n(1.0x Optics)", f"5-Tok Swap\n({bs_str} Optics)"],
+            columns=[real_val_u8[:n_vis], donor_vis, imgs_on[:n_vis], imgs_swap_5tok[:n_vis], imgs_swap_5tok_boost[:n_vis]],
+            row_labels=r_lbls,
+            title=f"Pentachoron Cross-Scene OPTICS+AFFECT Transfer ({m_tag})",
+        ),
     ]
-    if vs_t5_panel:
+    if "find_off" in imgs_t5:
         saved_pngs.append(
-            save_image_grid(torch.stack(vs_t5_panel, dim=0), out_dir / "lucia_vs_t5_gt_vision_spec_t5.png", nrow=4)
+            save_labeled_comparison_grid(
+                None,
+                out_dir / "lucia_vs_t5_zero_bbox.png",
+                col_labels=["Ground Truth", f"{m_tag}\nVISION_ON (0 BBox)", f"{m_tag} SPEC_T2I\n(0 Img, 0 BBox)", f"{t5_tag}\n(0 BBox)"],
+                columns=[real_val_u8[:n_vis], imgs_on[:n_vis], imgs_spec[:n_vis], imgs_t5["find_off"][:n_vis]],
+                row_labels=r_lbls,
+                title=f"Zero-BBox Head-to-Head: {m_tag} SceneDoc vs {t5_tag}",
+            )
+        )
+        saved_pngs.append(
+            save_labeled_comparison_grid(
+                None,
+                out_dir / "lucia_vs_t5_find_on.png",
+                col_labels=["Ground Truth", f"{m_tag} VISION_ON\n+ FIND_ON", f"{m_tag} SPEC_T2I\n+ FIND_ON", f"{t5_tag}\n+ FIND_ON"],
+                columns=[real_val_u8[:n_vis], imgs_on_find[:n_vis], imgs_spec_find[:n_vis], imgs_t5["find_on"][:n_vis]],
+                row_labels=r_lbls,
+                title=f"BBox Rotary FIND_ON Head-to-Head: {m_tag} SceneDoc + FIND vs {t5_tag}",
+            )
         )
 
     # ---------------- FULL QUANTITATIVE EVALUATION ----------------
@@ -1038,6 +1139,9 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
         "n_val": actual_va,
         "n_eval": n_ev,
         "facet_only_drop_prob": fo_prob,
+        "co_train_find_prob": find_prob,
+        "spec_train_mix_prob": spec_mix,
+        "swap_optics_scale": float(args.swap_optics_scale),
         "zero_birth_max_err": zero_birth_err,
         "toggle_off_max_err": toggle_off_err,
         "val_v_mse_vision_on": mse_on,
@@ -1060,6 +1164,9 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
     )
     eval_metrics["facet_swap_5tok_optics"] = compute_facet_swap_optics_metrics(
         imgs_on[:k_swap], donor_gt_swap, imgs_swap_5tok
+    )
+    eval_metrics["facet_swap_5tok_boost_optics"] = compute_facet_swap_optics_metrics(
+        imgs_on[:k_swap], donor_gt_swap, imgs_swap_5tok_boost
     )
 
     try:
@@ -1152,6 +1259,11 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
             "clip_hybrid_to_caption_a": round(float(judge.clip_score(imgs_swap_5tok, swap_caps_a)["mean"]), 3),
             "clip_hybrid_to_caption_b": round(float(judge.clip_score(imgs_swap_5tok, swap_caps_b)["mean"]), 3),
         }
+        eval_metrics["facet_swap_5tok_boost_clip"] = {
+            "clip_base_a": clip_a_base,
+            "clip_hybrid_to_caption_a": round(float(judge.clip_score(imgs_swap_5tok_boost, swap_caps_a)["mean"]), 3),
+            "clip_hybrid_to_caption_b": round(float(judge.clip_score(imgs_swap_5tok_boost, swap_caps_b)["mean"]), 3),
+        }
 
         del judge
         gc.collect()
@@ -1197,7 +1309,7 @@ def cmd_train_secondary(args: argparse.Namespace) -> int:
         latent_patch_size=2,
         latent_mean=list(cfg.latent_mean),
         latent_std=list(cfg.latent_std),
-        track_name=f"coco256_{args.lucia_model}_scene_doc_v2",
+        track_name=f"coco256_{args.lucia_model}_scene_doc",
     )
     receipt["hf_bundle_dir"] = str(bundle_dir)
     (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
@@ -1230,9 +1342,9 @@ def main() -> int:
     p_ex.add_argument("--out-dir", type=str, required=True)
 
     p_tr = sub.add_parser("train-secondary", help="Train & evaluate frozen-trunk secondary Lucia scene conditioning")
-    p_tr.add_argument("--experiment-id", type=str, default="M014_lucia_scene_doc_v2")
-    p_tr.add_argument("--base-repo", type=str, default="AbstractPhil/unified-flow-dit-coco256-lucia-0.8b-v1.2")
-    p_tr.add_argument("--lucia-model", type=str, default="lucia_08b_v12")
+    p_tr.add_argument("--experiment-id", type=str, default="M015_lucia_2b_scene_doc_v3")
+    p_tr.add_argument("--base-repo", type=str, default="AbstractPhil/unified-flow-dit-coco256-lucia-2b-v1.2")
+    p_tr.add_argument("--lucia-model", type=str, default="lucia_2b_v12")
     p_tr.add_argument("--compare-t5-repo", type=str, default="", help="Optional published FLAN-T5 HF repo for 1:1 eval")
     p_tr.add_argument("--compare-t5-key", type=str, default="", help="e.g. flan_t5_large or flan_t5_xl")
     p_tr.add_argument("--depth", type=str, default="deep", choices=["simple", "medium", "deep"])
@@ -1244,15 +1356,18 @@ def main() -> int:
     p_tr.add_argument("--scene-layers", type=int, default=2)
     p_tr.add_argument("--all-layers", action="store_true")
     p_tr.add_argument("--facet-only-drop-prob", type=float, default=0.30)
+    p_tr.add_argument("--co-train-find-prob", type=float, default=0.0, help="Prob of FIND_ON co-training step (e.g. 0.50)")
+    p_tr.add_argument("--spec-train-mix-prob", type=float, default=0.0, help="Prob of mixing picture-free spec_full into train")
+    p_tr.add_argument("--swap-optics-scale", type=float, default=1.75, help="Boosted optics+affect scale for facet swap")
     p_tr.add_argument("--steps", type=int, default=4000)
     p_tr.add_argument("--batch-size", type=int, default=32)
     p_tr.add_argument("--lr", type=float, default=3e-4)
     p_tr.add_argument("--eval-samples", type=int, default=256)
     p_tr.add_argument("--ode-steps", type=int, default=25)
     p_tr.add_argument("--seed", type=int, default=1)
-    p_tr.add_argument("--cache-dir", type=str, default="/content/cache/m014_lucia_scene")
-    p_tr.add_argument("--out-dir", type=str, default="/content/runs/m014_lucia_scene")
-    p_tr.add_argument("--hf-repo", type=str, default="AbstractPhil/unified-flow-dit-coco256-lucia-0.8b-scene-doc-v2")
+    p_tr.add_argument("--cache-dir", type=str, default="/content/cache/m015_lucia_scene")
+    p_tr.add_argument("--out-dir", type=str, default="/content/runs/m015_lucia_scene")
+    p_tr.add_argument("--hf-repo", type=str, default="AbstractPhil/unified-flow-dit-coco256-lucia-2b-scene-doc-v3")
     p_tr.add_argument("--push-hf", action="store_true")
     p_tr.add_argument("--smoke", action="store_true")
 

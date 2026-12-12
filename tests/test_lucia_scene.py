@@ -274,3 +274,40 @@ def test_zero_born_secondary_scene_conditioning_and_hf_roundtrip(tmp_path: Path)
         )
     assert float((v_on - v_hf).abs().max()) == 0.0
     assert float((s_orig - s_hf).abs().max()) == 0.0
+
+    # Verify proper Apache-2.0 ML licensing and ZERO internal mind mentions in exported bundle
+    assert (bundle / "LICENSE").exists()
+    assert "Apache License" in (bundle / "LICENSE").read_text(encoding="utf-8")
+    readme_txt = (bundle / "README.md").read_text(encoding="utf-8")
+    assert "license: apache-2.0" in readme_txt
+    for fp in bundle.iterdir():
+        if fp.suffix in (".md", ".py", ".json", ".txt") or fp.name == "LICENSE":
+            txt = fp.read_text(encoding="utf-8", errors="ignore").lower()
+            assert "gemini-mind" not in txt and "claude-mind" not in txt, f"Internal ref leaked into {fp.name}"
+
+
+def test_save_labeled_comparison_grid(tmp_path: Path):
+    from PIL import Image
+    from geofractal.model.unified_flow_dit.real_image_pipeline import save_labeled_comparison_grid
+
+    cols = [
+        torch.full((3, 3, 64, 64), 40, dtype=torch.uint8),
+        torch.full((3, 3, 64, 64), 120, dtype=torch.uint8),
+        torch.full((3, 3, 64, 64), 210, dtype=torch.uint8),
+    ]
+    out_png = tmp_path / "labeled_grid.png"
+    save_labeled_comparison_grid(
+        None,
+        out_png,
+        col_labels=["Ground Truth", "Lucia 2B SPEC_T2I\n(0 Img, 0 BBox)", "FLAN-T5-XL\n(0 BBox)"],
+        columns=cols,
+        row_labels=["#1", "#2", "#3"],
+        title="Comparison Display Header Test",
+    )
+    assert out_png.exists()
+    with Image.open(out_png) as im:
+        w, h = im.size
+    # Must include left row gutter + 3x64 tiles + header & title banners
+    assert w > 3 * 64 + 30
+    assert h > 3 * 64 + 50
+

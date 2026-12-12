@@ -2,14 +2,13 @@
 Rotary Frequency Banks & Explicit Unit-Carrier Cross-Attention FIND Bus
 =======================================================================
 
-Implements the audited rotary and phase-coded addressing primitives from:
-  - rotary_catalogue.md (ScaledRoPE NTK x4, orthonormal simplex anchors)
-  - ALHENA-E / E25 (key-in-rotation FIND binding)
-  - gemini-mind M007 (T1 CaptionBERT-8192-Rotary foreign-word swap):
+Implements the audited rotary and phase-coded addressing primitives:
+  - ScaledRoPE NTK x4, golden-irrational Weyl frequencies, and orthonormal simplex anchors
+  - Key-in-rotation FIND cross-attention binding:
       1. Cross-attention eliminates self-twin collisions automatically, so pure
          phase locks without needing an external rho=2.18 key-length hack.
       2. An explicit unit carrier on the FIND phase channels removes token-class
-         angle tilt completely (curing CaptionBERT's function-word dip).
+         angle tilt completely.
       3. Token-level residual write-in preserves bound payload (never mean-pool
          washout).
 """

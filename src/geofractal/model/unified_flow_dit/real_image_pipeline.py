@@ -118,8 +118,181 @@ def unpatchify_latents(tokens: torch.Tensor, grid_size: int = 16, channels: int 
     return tokens.view(B, grid_size, grid_size, channels, p, p).permute(0, 3, 1, 4, 2, 5).reshape(B, channels, grid_size * p, grid_size * p)
 
 
-def save_image_grid(imgs_uint8: torch.Tensor, out_path: Path, nrow: int = 4) -> str:
-    """Save [N, 3, H, W] uint8 tensor as a crisp nrow-column PNG contact sheet."""
+def _load_grid_font(size: int) -> Any:
+    """Load a clean sans-serif TrueType font at `size` px, falling back safely on any OS."""
+    from PIL import ImageFont
+
+    candidates = (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "C:/Windows/Fonts/arialbd.ttf",
+    )
+    for fp in candidates:
+        if Path(fp).exists():
+            try:
+                return ImageFont.truetype(fp, size=size)
+            except Exception:
+                pass
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _wrap_label_lines(text: str, font: Any, max_width_px: int, draw: Any) -> List[str]:
+    """Wrap a column header onto at most 2–3 readable lines fitting inside `max_width_px`."""
+    out: List[str] = []
+    for raw_line in str(text).split("\n"):
+        words = raw_line.split()
+        if not words:
+            continue
+        cur = words[0]
+        for w in words[1:]:
+            cand = f"{cur} {w}"
+            bbox = draw.textbbox((0, 0), cand, font=font)
+            if (bbox[2] - bbox[0]) <= max_width_px:
+                cur = cand
+            else:
+                out.append(cur)
+                cur = w
+        out.append(cur)
+    return out or [str(text)]
+
+
+def save_labeled_comparison_grid(
+    imgs_uint8: Optional[torch.Tensor],
+    out_path: Path,
+    col_labels: Sequence[str],
+    *,
+    columns: Optional[Sequence[torch.Tensor]] = None,
+    row_labels: Optional[Sequence[str]] = None,
+    title: Optional[str] = None,
+    gutter: int = 3,
+) -> str:
+    """Save a comparison contact sheet with crisp dark-header column labels, optional title, and row labels.
+
+    Accepts EITHER:
+      - `imgs_uint8`: row-major `[R * C, 3, H, W]` uint8 tensor where `C = len(col_labels)`, OR
+      - `columns`: sequence of `C` tensors each shaped `[R, 3, H, W]` uint8 (interleaved cleanly).
+    """
+    from PIL import ImageDraw
+
+    if columns is not None:
+        if len(columns) != len(col_labels):
+            raise ValueError(f"len(columns)={len(columns)} != len(col_labels)={len(col_labels)}")
+        R = int(columns[0].shape[0])
+        stacked = []
+        for r in range(R):
+            for col_t in columns:
+                stacked.append(col_t[r])
+        imgs_uint8 = torch.stack(stacked, dim=0)
+    if imgs_uint8 is None:
+        raise ValueError("Provide either `imgs_uint8` or `columns`.")
+
+    arr = imgs_uint8.detach().cpu().permute(0, 2, 3, 1).numpy()
+    n, H, W, C_ch = arr.shape
+    ncol = len(col_labels)
+    if ncol <= 0:
+        raise ValueError("col_labels must be non-empty.")
+    nrows = math.ceil(n / ncol)
+
+    col_font_sz = max(13, min(20, int(round(W * 0.068))))
+    title_font_sz = max(15, min(24, int(round(W * 0.082))))
+    row_font_sz = max(12, min(18, int(round(W * 0.060))))
+    col_font = _load_grid_font(col_font_sz)
+    title_font = _load_grid_font(title_font_sz)
+    row_font = _load_grid_font(row_font_sz)
+
+    # Measure header & optional left row-label gutter heights/widths cleanly
+    probe = Image.new("RGB", (64, 64))
+    pdraw = ImageDraw.Draw(probe)
+    wrapped_cols = [_wrap_label_lines(lbl, col_font, W - 12, pdraw) for lbl in col_labels]
+    max_col_lines = max(len(ls) for ls in wrapped_cols)
+    line_h = col_font_sz + 5
+    col_bar_h = max(32, max_col_lines * line_h + 14)
+
+    title_bar_h = (title_font_sz + 20) if title else 0
+    left_gutter = 0
+    if row_labels:
+        max_rw = max(
+            (pdraw.textbbox((0, 0), str(rl), font=row_font)[2] - pdraw.textbbox((0, 0), str(rl), font=row_font)[0])
+            for rl in row_labels[:nrows]
+        )
+        left_gutter = max(44, max_rw + 18)
+
+    total_w = left_gutter + ncol * W + (ncol + 1) * gutter
+    total_h = title_bar_h + col_bar_h + nrows * H + (nrows + 1) * gutter
+
+    canvas = Image.new("RGB", (total_w, total_h), (20, 24, 32))
+    draw = ImageDraw.Draw(canvas)
+
+    # Optional title bar
+    y_cursor = 0
+    if title:
+        draw.rectangle([0, 0, total_w, title_bar_h], fill=(15, 19, 27))
+        tb = draw.textbbox((0, 0), title, font=title_font)
+        tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        draw.text(((total_w - tw) // 2, (title_bar_h - th) // 2 - tb[1]), title, fill=(238, 242, 250), font=title_font)
+        draw.line([(0, title_bar_h - 1), (total_w, title_bar_h - 1)], fill=(48, 56, 72), width=1)
+        y_cursor = title_bar_h
+
+    # Column header bar
+    draw.rectangle([0, y_cursor, total_w, y_cursor + col_bar_h], fill=(28, 34, 46))
+    for ci, lines in enumerate(wrapped_cols):
+        x0 = left_gutter + gutter + ci * (W + gutter)
+        if ci > 0 or left_gutter > 0:
+            draw.line([(x0 - gutter // 2 - 1, y_cursor + 4), (x0 - gutter // 2 - 1, y_cursor + col_bar_h - 4)], fill=(58, 68, 88), width=1)
+        block_h = len(lines) * line_h
+        y_line = y_cursor + (col_bar_h - block_h) // 2
+        for ln in lines:
+            lb = draw.textbbox((0, 0), ln, font=col_font)
+            lw = lb[2] - lb[0]
+            draw.text((x0 + (W - lw) // 2, y_line - lb[1]), ln, fill=(244, 247, 252), font=col_font)
+            y_line += line_h
+    draw.line([(0, y_cursor + col_bar_h - 1), (total_w, y_cursor + col_bar_h - 1)], fill=(66, 78, 100), width=1)
+    y_grid0 = y_cursor + col_bar_h
+
+    # Paste image tiles + optional row labels
+    for i in range(n):
+        r, c = divmod(i, ncol)
+        x0 = left_gutter + gutter + c * (W + gutter)
+        y0 = y_grid0 + gutter + r * (H + gutter)
+        canvas.paste(Image.fromarray(arr[i]), (x0, y0))
+
+    if row_labels:
+        for r in range(min(nrows, len(row_labels))):
+            rl = str(row_labels[r])
+            y0 = y_grid0 + gutter + r * (H + gutter)
+            rb = draw.textbbox((0, 0), rl, font=row_font)
+            rw, rh = rb[2] - rb[0], rb[3] - rb[1]
+            draw.text(((left_gutter - rw) // 2, y0 + (H - rh) // 2 - rb[1]), rl, fill=(210, 218, 232), font=row_font)
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path)
+    return str(out_path)
+
+
+def save_image_grid(
+    imgs_uint8: torch.Tensor,
+    out_path: Path,
+    nrow: int = 4,
+    *,
+    col_labels: Optional[Sequence[str]] = None,
+    row_labels: Optional[Sequence[str]] = None,
+    title: Optional[str] = None,
+) -> str:
+    """Save [N, 3, H, W] uint8 tensor as an `nrow`-column PNG contact sheet (with optional column headers)."""
+    if col_labels is not None or row_labels is not None or title is not None:
+        n = int(imgs_uint8.shape[0])
+        ncol = len(col_labels) if col_labels is not None else min(nrow, n)
+        labels = list(col_labels) if col_labels is not None else [f"Col {i + 1}" for i in range(ncol)]
+        return save_labeled_comparison_grid(
+            imgs_uint8, out_path, labels, row_labels=row_labels, title=title
+        )
     arr = imgs_uint8.detach().cpu().permute(0, 2, 3, 1).numpy()
     n, H, W, C = arr.shape
     ncol = min(nrow, n)
@@ -128,6 +301,7 @@ def save_image_grid(imgs_uint8: torch.Tensor, out_path: Path, nrow: int = 4) -> 
     for i in range(n):
         r, c = divmod(i, ncol)
         canvas[r * H : (r + 1) * H, c * W : (c + 1) * W] = arr[i]
+    out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(canvas).save(out_path)
     return str(out_path)
@@ -925,9 +1099,9 @@ def run_real_image_arm(
         real_val_u8 = real_val_u8[:n_eval]
 
     saved_pngs: List[str] = [
-        save_image_grid(imgs_g3[:16], out_dir / "samples_cfg3.png", nrow=4),
-        save_image_grid(imgs_g1[:16], out_dir / "samples_cfg1.png", nrow=4),
-        save_image_grid(real_val_u8[:16], out_dir / "val_ground_truth.png", nrow=4),
+        save_image_grid(imgs_g3[:16], out_dir / "samples_cfg3.png", nrow=4, title=f"{cfg.track} | {cfg.encoder_key} | CFG=3.0"),
+        save_image_grid(imgs_g1[:16], out_dir / "samples_cfg1.png", nrow=4, title=f"{cfg.track} | {cfg.encoder_key} | CFG=1.0"),
+        save_image_grid(real_val_u8[:16], out_dir / "val_ground_truth.png", nrow=4, title=f"{cfg.track} | Held-Out Ground Truth"),
     ]
 
     # On Track 2 (COCO-256), also decode FIND_ON vs FIND_OFF vs WRONG_PHASE side-by-side!
@@ -937,11 +1111,22 @@ def run_real_image_arm(
         tok_wrg = _sample_tokens(ev_idx[:64], sample_noise[:64], cfg_scale=3.0, find_enabled=True, wrong_phase=True)
         imgs_find_off = _decode_toks(tok_off)
         imgs_find_wrong = _decode_toks(tok_wrg)
-        # 4 rows x [GT | FIND_ON | FIND_OFF | WRONG_PHASE]
-        panel = []
-        for i in range(min(8, imgs_find_off.shape[0])):
-            panel.extend([real_val_u8[i], imgs_g3[i], imgs_find_off[i], imgs_find_wrong[i]])
-        saved_pngs.append(save_image_grid(torch.stack(panel, dim=0), out_dir / "coco_find_ablation_gt_on_off_wrong.png", nrow=4))
+        k_vis = min(8, imgs_find_off.shape[0])
+        saved_pngs.append(
+            save_labeled_comparison_grid(
+                None,
+                out_dir / "coco_find_ablation_gt_on_off_wrong.png",
+                col_labels=[
+                    "Ground Truth",
+                    "FIND_ON\n(Matched BBox Phase)",
+                    "FIND_OFF\n(No Spatial Phase)",
+                    "WRONG_PHASE\n(Shifted Slot +1)",
+                ],
+                columns=[real_val_u8[:k_vis], imgs_g3[:k_vis], imgs_find_off[:k_vis], imgs_find_wrong[:k_vis]],
+                row_labels=[f"#{i + 1}" for i in range(k_vis)],
+                title=f"COCO-256 Unit-Carrier Rotary FIND Ablation ({cfg.encoder_key})",
+            )
+        )
 
     # ---------------- STAGE 2: FROZEN-TRUNK ZERO-BORN E10 REAL-PHOTO SPECIALIST ----------------
     stage2_res: Dict[str, Any] = {}

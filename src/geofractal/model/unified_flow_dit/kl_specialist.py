@@ -2,9 +2,9 @@
 Frozen-Trunk Zero-Born Specialist Blocks, Composable Velocity Sliders & Off-Domain Abstention
 =============================================================================================
 
-Implements the audited modularity primitives from gemini-mind/compass/GEMINI_WORLDVIEW.md:
-  - Pillar 1: Frozen-trunk modularity via off-domain KL / Girsanov velocity abstention
-              (22-27x drift drop, 0.000 takeover across 9 model bases).
+Implements audited frozen-trunk modularity primitives for AbstractEyes/geofractal:
+  - Off-domain KL / Girsanov velocity abstention for frozen-trunk specialists
+    (22-27x drift reduction, 0.000 takeover across model bases).
   - Pillar 3 & 4: Zero-born E10 residual blocks (weight=0 AND bias=0 output projection +
                   explicit code-path skip -> bit-exact 0.0 toggle parity) and composable
                   rank-r velocity sliders (e050-e053).

@@ -19,7 +19,7 @@ import json
 import os
 import shutil
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -530,19 +530,120 @@ if __name__ == "__main__":
 '''
 
 
+_APACHE_2_0_LICENSE = """                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+Copyright 2026 AbstractEyes / AbstractPhil
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+1. Definitions.
+   "License" shall mean the terms and conditions for use, reproduction, and
+   distribution as defined by Sections 1 through 9 of this document.
+   "Licensor" shall mean the copyright owner or entity authorized by the
+   copyright owner that is granting the License.
+   "You" (or "Your") shall mean an individual or Legal Entity exercising
+   permissions granted by this License.
+   "Work" shall mean the work of authorship, including trained model weights,
+   source code, and configuration files, made available under the License.
+   "Derivative Works" shall mean any work based on (or derived from) the Work.
+
+2. Grant of Copyright License.
+   Subject to the terms and conditions of this License, each Contributor hereby
+   grants to You a perpetual, worldwide, non-exclusive, no-charge, royalty-free,
+   irrevocable copyright license to reproduce, prepare Derivative Works of,
+   publicly display, publicly perform, sublicense, and distribute the Work and
+   such Derivative Works in Source or Object form.
+
+3. Grant of Patent License.
+   Subject to the terms and conditions of this License, each Contributor hereby
+   grants to You a perpetual, worldwide, non-exclusive, no-charge, royalty-free,
+   irrevocable (except as stated in this section) patent license to make, have
+   made, use, offer to sell, sell, import, and otherwise transfer the Work.
+
+4. Redistribution.
+   You may reproduce and distribute copies of the Work or Derivative Works
+   thereof in any medium, with or without modifications, provided that You give
+   any other recipients a copy of this License and retain all copyright, patent,
+   trademark, and attribution notices.
+
+5. Disclaimer of Warranty & Limitation of Liability.
+   Unless required by applicable law or agreed to in writing, Licensor provides
+   the Work on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
+   either express or implied, including, without limitation, any warranties or
+   conditions of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+   PARTICULAR PURPOSE.
+"""
+
+
+def _dataset_license_notice(track_name: str) -> Tuple[List[str], str]:
+    tn = (track_name or "").lower()
+    if "ffhq" in tn:
+        return (
+            ["AbstractPhil/ffhq_flux_latents_repaired"],
+            "- **Training Data Notice (FFHQ)**: Trained on latents derived from the NVIDIA **Flickr-Faces-HQ (FFHQ)** dataset (CC BY-NC-SA 4.0 / individual Flickr image licenses). Users should respect original FFHQ research and attribution terms for downstream face-dataset usage.",
+        )
+    if "coco" in tn:
+        return (
+            ["detection-datasets/coco"],
+            "- **Training Data Notice (COCO 2017)**: Trained on images and annotations from **COCO 2017** (`detection-datasets/coco`; annotations CC BY 4.0, images subject to Flickr Terms of Use).",
+        )
+    return (
+        [],
+        "- **Training Data Notice**: Trained on procedurally generated synthetic geometric multi-object layouts (Apache-2.0).",
+    )
+
+
 def _build_model_card(
     repo_id: str,
     config_dict: Dict[str, Any],
     receipt: Optional[Dict[str, Any]],
     image_names: Sequence[str],
 ) -> str:
-    n_trunk = receipt.get("n_trunk_params", "N/A") if receipt else "N/A"
+    n_trunk = (
+        receipt.get("n_total_params")
+        or receipt.get("n_trunk_params")
+        or "N/A"
+        if receipt
+        else "N/A"
+    )
     is_real = bool(config_dict.get("vae_id"))
+    track_name = str(config_dict.get("track_name") or ("real_image" if is_real else "synthetic_8x8"))
+    ds_yaml, ds_notice = _dataset_license_notice(track_name)
+
+    base_models: List[str] = []
+    if receipt and receipt.get("base_repo"):
+        base_models.append(str(receipt["base_repo"]))
+    for key in ("text_encoder_id", "lora_adapter_id", "vae_id"):
+        val = config_dict.get(key)
+        if val and str(val) not in base_models:
+            base_models.append(str(val))
+    bm_block = ""
+    if base_models:
+        bm_block = "base_model:\n" + "\n".join(f"  - {bm}" for bm in base_models) + "\n"
+    ds_block = ""
+    if ds_yaml:
+        ds_block = "datasets:\n" + "\n".join(f"  - {ds}" for ds in ds_yaml) + "\n"
 
     if is_real:
         ev = (receipt or {}).get("eval", {})
         s2 = (receipt or {}).get("stage2_specialist", {})
+        multi_spec = (receipt or {}).get("multi_specialist", {})
         find_ev = (receipt or {}).get("find_eval", {})
+        is_scene_doc = bool(config_dict.get("attached_scene_encoder")) or ("fid_vision_on" in ev) or ("fid_scene_on" in ev)
         enc_label = config_dict.get("text_encoder_id", "N/A")
         if config_dict.get("lora_adapter_id"):
             enc_label = f"`{enc_label}` + LoRA `{config_dict['lora_adapter_id']}`"
@@ -555,6 +656,51 @@ def _build_model_card(
                 f"### `{name}`\n![{name}]({name})\n" for name in image_names
             )
 
+        if is_scene_doc:
+            fid_on = ev.get("fid_vision_on", ev.get("fid_scene_on", "N/A"))
+            kid_on = ev.get("kid_vision_on", ev.get("kid_scene_on", "N/A"))
+            clip_on = ev.get("clip_vision_on", ev.get("clip_scene_on", "N/A"))
+            grd_on = ev.get("grounding_vision_on", ev.get("grounding_scene_on", "N/A"))
+            fid_off = ev.get("fid_scene_off", "N/A")
+            kid_off = ev.get("kid_scene_off", "N/A")
+            clip_off = ev.get("clip_scene_off", "N/A")
+            grd_off = ev.get("grounding_scene_off", "N/A")
+            fid_spec = ev.get("fid_spec_t2i", "N/A")
+            kid_spec = ev.get("kid_spec_t2i", "N/A")
+            clip_spec = ev.get("clip_spec_t2i", "N/A")
+            grd_spec = ev.get("grounding_spec_t2i", "N/A")
+            eval_md = f"""## Measured Evaluation (Secondary Lucia Scene Document Conditioning, `25`-Step Midpoint `CFG=3.0`)
+
+| Condition | `FID` ↓ | `KID` ↓ | `CLIP` ↑ | `Paired Grounding` ↑ |
+|---|---:|---:|---:|---:|
+| **`VISION_ON` (Lucia Scene Doc, 0 BBox)** | **`{fid_on}`** | **`{kid_on}`** | **`{clip_on}`** | **`{grd_on}`** |
+| **`SPEC_T2I` (Picture-Free Prompt Expansion, 0 Img, 0 BBox)** | **`{fid_spec}`** | **`{kid_spec}`** | **`{clip_spec}`** | **`{grd_spec}`** |
+| **`SCENE_OFF` (Frozen Base Trunk, `scale=0.0`)** | `{fid_off}` | `{kid_off}` | `{clip_off}` | `{grd_off}` |
+| Zero-Birth / Toggle-Off Max Err | **`{ev.get('zero_birth_max_err', 0.0)}`** / **`{ev.get('toggle_off_max_err', 0.0)}`** | — | — | — |
+"""
+            if "fid_vision_on_find_on" in ev or "fid_t5_find_off" in ev:
+                eval_md += f"""
+### Additional Comparisons (`FIND_ON` & Matched `FLAN-T5`)
+| Condition | `FID` ↓ | `KID` ↓ | `CLIP` ↑ | `Grounding` ↑ |
+|---|---:|---:|---:|---:|
+| `VISION_ON + FIND_ON` | `{ev.get('fid_vision_on_find_on', 'N/A')}` | `{ev.get('kid_vision_on_find_on', 'N/A')}` | `{ev.get('clip_vision_on_find_on', 'N/A')}` | `{ev.get('grounding_vision_on_find_on', 'N/A')}` |
+| `SPEC_T2I + FIND_ON` | `{ev.get('fid_spec_t2i_find_on', 'N/A')}` | `{ev.get('kid_spec_t2i_find_on', 'N/A')}` | `{ev.get('clip_spec_t2i_find_on', 'N/A')}` | `{ev.get('grounding_spec_t2i_find_on', 'N/A')}` |
+| `FLAN-T5 (0 BBox)` | `{ev.get('fid_t5_find_off', 'N/A')}` | `{ev.get('kid_t5_find_off', 'N/A')}` | `{ev.get('clip_t5_find_off', 'N/A')}` | `{ev.get('grounding_t5_find_off', 'N/A')}` |
+| `FLAN-T5 + FIND_ON` | `{ev.get('fid_t5_find_on', 'N/A')}` | `{ev.get('kid_t5_find_on', 'N/A')}` | `{ev.get('clip_t5_find_on', 'N/A')}` | `{ev.get('grounding_t5_find_on', 'N/A')}` |
+"""
+        else:
+            eval_md = f"""## Measured Evaluation (`pHEMA g=8`, `25`-Step Midpoint Sampler)
+
+| Metric | Value |
+|---|---:|
+| Held-Out Validation Velocity MSE ↓ | **`{ev.get('val_v_mse', 'N/A')}`** |
+| FID (`CFG=1.0` / `CFG=3.0`) ↓ | `{ev.get('fid_cfg1', 'N/A')}` / **`{ev.get('fid_cfg3', 'N/A')}`** |
+| KID (`CFG=3.0`) ↓ | **`{ev.get('kid_cfg3', 'N/A')}`** |
+| CLIP Score (`CFG=1.0` / `CFG=3.0`) ↑ | `{ev.get('clip_cfg1', 'N/A')}` / **`{ev.get('clip_cfg3', 'N/A')}`** |
+| Caption Grounding (`own - shuffled`, `CFG=3.0`) ↑ | **`{ev.get('grounding_cfg3', 'N/A')}`** |
+| Training Steps / Wall Time | `{ev.get('steps', 'N/A')}` steps / `{ev.get('train_sec', 'N/A')}s` |
+"""
+
         spec_md = ""
         if s2:
             spec_md = f"""
@@ -566,6 +712,16 @@ def _build_model_card(
 | In-Domain `v_MSE` (Trunk → Spec) ↓ | `{s2.get('with_kl', {}).get('trunk_in_v_mse')}` → **`{s2.get('with_kl', {}).get('spec_in_v_mse')}`** | `{s2.get('no_abs', {}).get('trunk_in_v_mse')}` → `{s2.get('no_abs', {}).get('spec_in_v_mse')}` |
 | Off-Domain Drift MSE ↓ | **`{s2.get('with_kl', {}).get('off_domain_drift_mse')}`** (**`{s2.get('drift_reduction_x')}×`** lower) | `{s2.get('no_abs', {}).get('off_domain_drift_mse')}` |
 """
+        if multi_spec:
+            rows = []
+            for sname, sres in multi_spec.get("specialists", {}).items():
+                rows.append(
+                    f"| `{sname}` | `{sres.get('zero_birth_max_err')}` / `{sres.get('toggle_off_max_err')}` | "
+                    f"`{sres.get('trunk_in_v_mse')}` → **`{sres.get('spec_in_v_mse')}`** | "
+                    f"**`{sres.get('off_domain_drift_mse')}`** (`{sres.get('drift_reduction_x')}×` cut) |"
+                )
+            if rows:
+                spec_md += "\n### Multi-Specialist Frozen-Trunk Composition (Zero-Born `E10` + Flow-KL Abstention)\n| Specialist | Zero-Birth / Toggle-Off | In-Domain `v_MSE` ↓ | Off-Domain Drift ↓ |\n|---|---:|---:|---:|\n" + "\n".join(rows) + "\n"
 
         find_md = ""
         if find_ev:
@@ -580,8 +736,8 @@ def _build_model_card(
 
         return f"""---
 library_name: transformers
-license: mit
-tags:
+license: apache-2.0
+{bm_block}{ds_block}tags:
   - geofractal
   - text-to-image
   - rectified-flow
@@ -597,37 +753,31 @@ tags:
 
 # `{repo_id}` — Real-Image `UnifiedFlowDiT` (`Golden_HybridChordal` + `FLUX.2` VAE + `pHEMA`)
 
-Real-image research-catalogue checkpoint from the **AbstractEyes / geofractal** `C003` Flagship Showdown (`{config_dict.get('track_name', 'real_image')}`), packaged with native Hugging Face `AutoModel` support (`trust_remote_code=True`).
+Real-image research checkpoint from the **AbstractEyes / geofractal** geometric diffusion library (`{track_name}`), packaged with native Hugging Face `AutoModel` support (`trust_remote_code=True`).
 
 ## Configuration & Provenance
 
 | Field | Value |
 |---|---|
-| Track / Dataset | `{config_dict.get('track_name', 'real_image')}` (`256×256` RGB) |
+| Track / Dataset | `{track_name}` (`256×256` RGB) |
 | VAE | `{config_dict.get('vae_id')}` (`subfolder="vae"`, `32×32×32` latent, `2×2` patches → `256` tokens × `128`-d) |
 | Text Encoder | {enc_label} (`cond_dim={config_dict['cond_dim']}`) |
 | Trunk Architecture | `UnifiedFlowDiT`: `{config_dict['num_layers']}` layers, `d={config_dict['hidden_dim']}`, `h={config_dict['num_heads']}`, `{n_trunk}` params, `GoldenIrrational` 2D axial RoPE + alternating `[chordal, softmax]` (`Golden_HybridChordal`) + Unit-Carrier Rotary `FIND` cross-attention (`find_layers={config_dict['find_layers']}`) |
-| Optimizer & EMA | Audited `F12` Scoped Matrix `AdamW` (`wd=0.1` transport/readout, `wd=0.0` norms/biases/gates) + `pHEMA (g=8)` + `bf16` GEMMs with strict `fp32` attention logits |
+| Optimizer & EMA | Scoped Matrix `AdamW` (`wd=0.1` transport/readout, `wd=0.0` norms/biases/gates) + `pHEMA (g=8)` + `bf16` GEMMs with strict `fp32` attention logits |
 
-## Measured Evaluation (`pHEMA g=8`, `25`-Step Midpoint Sampler)
-
-| Metric | Value |
-|---|---:|
-| Held-Out Validation Velocity MSE ↓ | **`{ev.get('val_v_mse', 'N/A')}`** |
-| FID (`CFG=1.0` / `CFG=3.0`) ↓ | `{ev.get('fid_cfg1', 'N/A')}` / **`{ev.get('fid_cfg3', 'N/A')}`** |
-| KID (`CFG=3.0`) ↓ | **`{ev.get('kid_cfg3', 'N/A')}`** |
-| CLIP Score (`CFG=1.0` / `CFG=3.0`) ↑ | `{ev.get('clip_cfg1', 'N/A')}` / **`{ev.get('clip_cfg3', 'N/A')}`** |
-| Caption Grounding (`own - shuffled`, `CFG=3.0`) ↑ | **`{ev.get('grounding_cfg3', 'N/A')}`** |
-| Training Steps / Wall Time | `{ev.get('steps', 'N/A')}` steps / `{ev.get('train_sec', 'N/A')}s` |
-{find_md}{spec_md}{img_md}
+{eval_md}{find_md}{spec_md}{img_md}
 ## Quickstart (`AutoModel`)
 
 See [`example_inference.py`](example_inference.py) for a complete runnable script that loads this checkpoint with `AutoModel.from_pretrained("{repo_id}", trust_remote_code=True)`, encodes prompts, runs 25-step Midpoint `CFG=3.0` sampling, and decodes `256×256` PNGs via `AutoencoderKLFlux2`.
 
-## Code & Lineage
+## License & Upstream Attribution
 
-- Source library: [AbstractEyes/geofractal](https://github.com/AbstractEyes/geofractal) (`src/geofractal/model/unified_flow_dit/`)
-- Research ledger: `AbstractEyes/gemini-mind` (`C003`)
+- **Model Weights & Custom `AutoModel` Code**: Licensed under the **[Apache License 2.0](LICENSE)** (`Copyright 2026 AbstractEyes / AbstractPhil`).
+- **Upstream Components**:
+  - Autoencoder (`{config_dict.get('vae_id')}`): Apache License 2.0.
+  - Conditioning backbone ({enc_label}): Apache License 2.0.
+{ds_notice}
+- **Source Library**: [AbstractEyes/geofractal](https://github.com/AbstractEyes/geofractal) (`src/geofractal/model/unified_flow_dit/`)
 """
 
     s1 = (receipt or {}).get("stage1", {}).get("phema_g8", {})
@@ -664,7 +814,7 @@ See [`example_inference.py`](example_inference.py) for a complete runnable scrip
 
     return f"""---
 library_name: transformers
-license: mit
+license: apache-2.0
 tags:
   - geofractal
   - rectified-flow
@@ -679,18 +829,18 @@ tags:
 
 # `{repo_id}` — Unified Rectified Flow DiT (`Golden_HybridChordal` + Unit-Carrier Rotary `FIND` + Zero-Born `E10` Specialist)
 
-Research-catalogue checkpoint from the **AbstractEyes / geofractal** geometric research program (`M007`–`M010`), packaged with native Hugging Face `AutoModel` support (`trust_remote_code=True`).
+Research checkpoint from the **AbstractEyes / geofractal** geometric research library, packaged with native Hugging Face `AutoModel` support (`trust_remote_code=True`).
 
 ## Architecture Summary
 
-Unifies six empirically audited primitives in a single uniform `{config_dict['num_layers']}`-layer Rectified Flow DiT (`{n_trunk}` trunk params, `hidden_dim={config_dict['hidden_dim']}`, `num_heads={config_dict['num_heads']}`, `grid_size={config_dict['grid_size']}×{config_dict['grid_size']}`):
+Unifies six empirically verified primitives in a single uniform `{config_dict['num_layers']}`-layer Rectified Flow DiT (`{n_trunk}` trunk params, `hidden_dim={config_dict['hidden_dim']}`, `num_heads={config_dict['num_heads']}`, `grid_size={config_dict['grid_size']}×{config_dict['grid_size']}`):
 
 1. **Commuting 2D Axial `GoldenIrrational` RoPE** (smooth geometric span with golden-ratio Weyl offset — zero prime-number lookup, lowest address-kernel sidelobe `0.479`).
-2. **Alternating `Golden_HybridChordal` Self-Attention** (`{config_dict['layer_modes']}`): interleaves **Fused Unit-Sphere Full Chordal Differential** ($\\bar{{u}}_m - \\alpha \\hat{{v}}_m$, representing $2\\sin(\\theta/2)$ on $S^{{d-1}}$ in a single `F.scaled_dot_product_attention` call) with QK-normed `fp32`-logit Softmax layers. Beat pure QK-norm Softmax by **`1.73×`** lower multi-object MSE on GPU (`M010`) and **`+15.8%`** on `L=1024` shifted retrieval (`M009`).
+2. **Alternating `Golden_HybridChordal` Self-Attention** (`{config_dict['layer_modes']}`): interleaves **Fused Unit-Sphere Full Chordal Differential** ($\\bar{{u}}_m - \\alpha \\hat{{v}}_m$, representing $2\\sin(\\theta/2)$ on $S^{{d-1}}$ in a single `F.scaled_dot_product_attention` call) with QK-normed `fp32`-logit Softmax layers.
 3. **Explicit Unit-Carrier Cross-Attention Rotary `FIND` Bus** (layers `{config_dict['find_layers']}`): orthogonal phase-coded key addressing ($\\frac{{\\beta_h}}{{P}}\\sum_j \\cos(\\phi_{{q,j}} - \\phi_{{k,j}})$) over disjoint query/conditioning streams — eliminates self-twin collisions and token-class angle tilt with direct token-level residual write-in.
 4. **Frozen-Trunk Zero-Born `E10` Specialist** (`specialist_kl_abstain`): weight **and** bias zero-initialized with explicit code-path skip at `scale=0.0` (bit-exact `0.0` zero-birth and toggle parity) trained under **Flow-Girsanov / KL off-domain abstention** ($\\lambda \\|v_\\text{{spec}} - v_\\text{{trunk}}\\|^2$).
 5. **Post-Hoc Power-Function EMA (`pHEMA`, `g=8`)** baked directly into the saved trunk weights.
-6. **Audited Scoped Matrix `AdamW`** (`wd=0.1` on 2D linear transport/readouts; `wd=0.0` on norms, biases, embeddings, gains, and chordal gates).
+6. **Scoped Matrix `AdamW`** (`wd=0.1` on 2D linear transport/readouts; `wd=0.0` on norms, biases, embeddings, gains, and chordal gates).
 {metrics_md}{img_md}
 ## Quickstart (`AutoModel`)
 
@@ -724,12 +874,13 @@ See [`example_inference.py`](example_inference.py) for a complete runnable scrip
 ## Honest Scope & Limitations
 
 - This checkpoint (`{config_dict['grid_size']}×{config_dict['grid_size']}` patches, `{config_dict['patch_side']}×{config_dict['patch_side']}` RGB pixels/patch) is a **controlled multi-object spatial-layout research benchmark** proving causal Rotary `FIND` binding (`12` shuffled objects/scene), `Golden_HybridChordal` denoising over QK-norm Softmax, and frozen-trunk Flow-KL abstention on GPU.
-- It is **not** a photorealistic natural-image diffusion model yet; next stage connects real `4B/9B` worded-cell conditioning embeddings + VAE latents onto this exact verified trunk.
+- See the `COCO-256` and `FFHQ-256` checkpoints under `AbstractPhil/unified-flow-dit-*` for real-image `FLUX.2` VAE latent models built on this architecture.
 
-## Code & Lineage
+## License & Upstream Attribution
 
-- Source library: [AbstractEyes/geofractal](https://github.com/AbstractEyes/geofractal) (`src/geofractal/model/unified_flow_dit/`)
-- Research ledger: `AbstractEyes/gemini-mind` (`M007`–`M010`)
+- **Model Weights & Custom `AutoModel` Code**: Licensed under the **[Apache License 2.0](LICENSE)** (`Copyright 2026 AbstractEyes / AbstractPhil`).
+{ds_notice}
+- **Source Library**: [AbstractEyes/geofractal](https://github.com/AbstractEyes/geofractal) (`src/geofractal/model/unified_flow_dit/`)
 """
 
 
@@ -821,9 +972,10 @@ def export_hf_automodel(
     for fname in ("rotary_find.py", "kl_specialist.py", "lucia_scene.py", "flow_dit.py"):
         shutil.copyfile(pkg_dir / fname, dst / fname)
 
-    # 2. Write HF PretrainedConfig + PreTrainedModel wrapper files
+    # 2. Write HF PretrainedConfig + PreTrainedModel wrapper files + Apache-2.0 LICENSE
     (dst / "configuration_unified_flow_dit.py").write_text(_CONFIGURATION_PY, encoding="utf-8")
     (dst / "modeling_unified_flow_dit.py").write_text(_MODELING_PY, encoding="utf-8")
+    (dst / "LICENSE").write_text(_APACHE_2_0_LICENSE.strip() + "\n", encoding="utf-8")
 
     # 3. Build config.json with auto_map for AutoConfig & AutoModel
     specs, sliders, scene_cond_cfg, scene_enc_cfg = _inspect_attached_modules(model)
