@@ -111,7 +111,7 @@ def main() -> int:
     # 1. Shared 50k COCO-256 FLUX.2 VAE + BBox Rotary FIND cache & Lucia 2B text cache
     lat_path = build_coco256_latent_cache(cache_dir, n_train=n_train, n_val=n_val, device=device)
     lat_data = torch.load(lat_path, map_location="cpu", weights_only=False)
-    txt_path = build_text_cache(cache_dir, lat_data, args.encoder_key, max_len=80, device=device)
+    txt_path = build_text_cache(cache_dir, lat_data, args.encoder_key, max_len=64, device=device)
     txt_data = torch.load(txt_path, map_location="cpu", weights_only=False)
 
     actual_tr = int(lat_data["n_train"])
@@ -120,7 +120,15 @@ def main() -> int:
     ch_mean = lat_data["latent_mean"].float().view(1, 32, 1, 1)
     ch_std = lat_data["latent_std"].float().view(1, 32, 1, 1)
 
-    all_tokens = patchify_latents((lat_data["latents"].float() - ch_mean) / ch_std, patch_size=2).to(torch.float16)
+    raw_lat = lat_data.pop("latents")
+    sc_tr_latents = raw_lat[: min(scene_n_train, actual_tr)].clone()
+    tok_chunks = []
+    for s0 in range(0, raw_lat.shape[0], 4096):
+        sl = raw_lat[s0 : s0 + 4096].float()
+        tok_chunks.append(patchify_latents((sl - ch_mean) / ch_std, patch_size=2).to(torch.float16))
+    all_tokens = torch.cat(tok_chunks, dim=0)
+    del raw_lat, tok_chunks
+    gc.collect()
     text_states = txt_data["states"]
     text_mask = txt_data["mask"]
     cat_embs = txt_data["cat_embs"]
@@ -283,8 +291,9 @@ def main() -> int:
 
         from PIL import Image
         vae_tmp = Flux2VAEWrapper(device=device)
-        tr_u8 = vae_tmp.decode_latents_uint8(lat_data["latents"][sc_tr_idx].float(), batch_size=32)
+        tr_u8 = vae_tmp.decode_latents_uint8(sc_tr_latents.float(), batch_size=32)
         vae_tmp.unload()
+        del sc_tr_latents
         va_u8 = lat_data["val_images_uint8"][:n_ev_sc]
         all_sc_u8 = torch.cat((tr_u8, va_u8), dim=0)
         pil_sc = [Image.fromarray(all_sc_u8[i].permute(1, 2, 0).numpy()) for i in range(n_sc_all)]
