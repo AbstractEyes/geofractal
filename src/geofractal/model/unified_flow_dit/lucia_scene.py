@@ -612,8 +612,10 @@ class LuciaVisionDocumentExtractor:
             dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
         self.dtype = dtype
 
-        from peft import PeftModel
+        import importlib
         from transformers import AutoModelForMultimodalLM, AutoProcessor
+
+        PeftModel = importlib.import_module("peft").PeftModel
 
         self.processor = AutoProcessor.from_pretrained(self.spec["lora_adapter"])
         self.tokenizer = getattr(self.processor, "tokenizer", self.processor)
