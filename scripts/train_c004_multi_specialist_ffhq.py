@@ -210,8 +210,9 @@ def main() -> int:
                 assert zb_err == 0.0, f"Zero-birth violated on {arm_name}: {zb_err}"
 
             s_opt = make_scoped_adamw(trunk.specialists[arm_name], lr=args.lr, wd_matrix=0.1)
-            # Match RNG stream, batch order, CFG drop, and RF (t, noise) identically across lam>0 and lam=0 arms
+            # Match RNG stream, batch order, CFG drop, and RF (t, noise) bit-identically across lam>0 and lam=0 arms
             sg = torch.Generator().manual_seed(4200 + s_i * 100)
+            sg_off = torch.Generator().manual_seed(9200 + s_i * 100)
             t0 = time.perf_counter()
             trunk.specialists[arm_name].train()
             bs_s = min(args.batch_size, int(in_tr.numel()), int(off_tr.numel()))
@@ -220,7 +221,7 @@ def main() -> int:
                 for pgrp in s_opt.param_groups:
                     pgrp["lr"] = lr_c
                 ii = in_tr[torch.randint(0, in_tr.numel(), (bs_s,), generator=sg)]
-                io = off_tr[torch.randint(0, off_tr.numel(), (bs_s,), generator=sg)]
+                io = off_tr[torch.randint(0, off_tr.numel(), (bs_s,), generator=sg_off)]
                 xi = all_tokens[ii].to(device, dtype=torch.float32)
                 ci, mi = text_states[ii].to(device, dtype=torch.float32), text_mask[ii].to(device)
                 xo = all_tokens[io].to(device, dtype=torch.float32)
@@ -240,8 +241,8 @@ def main() -> int:
                         t=t_in_step, noise=ns_in_step,
                     )["loss"]
                     if lam > 0.0:
-                        t_o = torch.sigmoid(torch.randn((bs_s,), generator=sg)).clamp(1e-3, 1.0 - 1e-3).to(device)
-                        ns_o = torch.randn(xo.shape, generator=sg).to(device)
+                        t_o = torch.sigmoid(torch.randn((bs_s,), generator=sg_off)).clamp(1e-3, 1.0 - 1e-3).to(device)
+                        ns_o = torch.randn(xo.shape, generator=sg_off).to(device)
                         xt_o = (1.0 - t_o[:, None, None]) * xo + t_o[:, None, None] * ns_o
                         with torch.no_grad():
                             v_base_o, _ = trunk(xt_o, t_o, 16, 16, cond=co, cond_valid_mask=mo, find_enabled=False, active_specialists=[])
