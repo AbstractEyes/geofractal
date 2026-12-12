@@ -210,7 +210,8 @@ def main() -> int:
                 assert zb_err == 0.0, f"Zero-birth violated on {arm_name}: {zb_err}"
 
             s_opt = make_scoped_adamw(trunk.specialists[arm_name], lr=args.lr, wd_matrix=0.1)
-            sg = torch.Generator().manual_seed(4200 + s_i * 100 + (0 if lam > 0 else 1))
+            # Match RNG stream, batch order, CFG drop, and RF (t, noise) identically across lam>0 and lam=0 arms
+            sg = torch.Generator().manual_seed(4200 + s_i * 100)
             t0 = time.perf_counter()
             trunk.specialists[arm_name].train()
             bs_s = min(args.batch_size, int(in_tr.numel()), int(off_tr.numel()))
@@ -228,16 +229,19 @@ def main() -> int:
                 dr = (torch.rand((bs_s,), generator=sg) < 0.10).to(device)
                 ci = torch.where(dr[:, None, None], null_h[None].expand(bs_s, -1, -1), ci)
                 mi = torch.where(dr[:, None], null_m[None].expand(bs_s, -1), mi)
+                t_in_step = torch.sigmoid(torch.randn((bs_s,), generator=sg)).clamp(1e-3, 1.0 - 1e-3).to(device)
+                ns_in_step = torch.randn(xi.shape, generator=sg).to(device)
 
                 s_opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                     l_in = trunk.rectified_flow_loss(
                         xi, 16, 16, cond=ci, cond_valid_mask=mi, x0_weight=0.1,
-                        find_enabled=False, active_specialists=[arm_name], t_sampling="logit_normal",
+                        find_enabled=False, active_specialists=[arm_name],
+                        t=t_in_step, noise=ns_in_step,
                     )["loss"]
                     if lam > 0.0:
-                        t_o = torch.sigmoid(torch.randn(bs_s, device=device)).clamp(1e-3, 1.0 - 1e-3)
-                        ns_o = torch.randn_like(xo)
+                        t_o = torch.sigmoid(torch.randn((bs_s,), generator=sg)).clamp(1e-3, 1.0 - 1e-3).to(device)
+                        ns_o = torch.randn(xo.shape, generator=sg).to(device)
                         xt_o = (1.0 - t_o[:, None, None]) * xo + t_o[:, None, None] * ns_o
                         with torch.no_grad():
                             v_base_o, _ = trunk(xt_o, t_o, 16, 16, cond=co, cond_valid_mask=mo, find_enabled=False, active_specialists=[])
@@ -277,7 +281,7 @@ def main() -> int:
 
         print(f"\n[C004 SPEC {s_i+1}/{len(active_names)}] Training `{sname}` (n_in={in_tr.numel()}, n_val_in={in_va.numel()})...", flush=True)
         res_kl, sd_kl = _train_arm(f"{sname}_kl", lam=args.lambda_abs, arm_steps=steps)
-        res_no, _ = _train_arm(f"{sname}_noabs", lam=0.0, arm_steps=max(20, steps // 2))
+        res_no, _ = _train_arm(f"{sname}_noabs", lam=0.0, arm_steps=steps)
         drift_x = round(res_no["off_domain_drift_mse"] / max(res_kl["off_domain_drift_mse"], 1e-12), 2)
         saved_kl_states[sname] = sd_kl
         per_spec_results[sname] = {
