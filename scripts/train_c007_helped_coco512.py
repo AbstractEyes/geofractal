@@ -71,7 +71,6 @@ from geofractal.model.unified_flow_dit.real_image_pipeline import (
     Flux2VAEWrapper,
     _cosine_lr,
     compute_vae_utilization_metrics,
-    evaluate_generated_images,
     patchify_latents,
     save_labeled_comparison_grid,
     unpatchify_latents,
@@ -838,7 +837,14 @@ def main() -> int:
     print(f"[C007 VAL MSE DIAGNOSTICS] {json.dumps(val_diag)}", flush=True)
 
     # 7. Sample all 512x512 eval conditions (evaluated on REAL human COCO captions!)
-    print(f"\n[C007 EVAL] Sampling 9 conditions ({n_ev} x {img_size}px, {ode_steps}-step Midpoint)...", flush=True)
+    print(f"\n[C007 EVAL] Sampling 10 conditions + shifted grounding control ({n_ev} x {img_size}px, {ode_steps}-step Midpoint)...", flush=True)
+    shuf_human_h = human_h.clone()
+    shuf_human_m = human_m.clone()
+    shuf_perm = ev_idx.roll(shifts=1, dims=0)
+    shuf_human_h[ev_idx] = human_h[shuf_perm]
+    shuf_human_m[ev_idx] = human_m[shuf_perm]
+
+    lat_shuf_cfg5 = _sample_cond(shuf_human_h, shuf_human_m, cfg_scale=5.0, find_on=False, scene_src=None, scene_scale=0.0)
     lat_bare_cfg3 = _sample_cond(human_h, human_m, cfg_scale=3.0, find_on=True, scene_src=None, scene_scale=0.0)
     lat_bare_cfg5 = _sample_cond(human_h, human_m, cfg_scale=5.0, find_on=True, scene_src=None, scene_scale=0.0)
     lat_0bbox_cfg5 = _sample_cond(human_h, human_m, cfg_scale=5.0, find_on=False, scene_src=None, scene_scale=0.0)
@@ -886,6 +892,7 @@ def main() -> int:
     def _dec(lat: torch.Tensor) -> torch.Tensor:
         return vae.decode_latents_uint8(lat.float(), batch_size=8)
 
+    imgs_shuf = _dec(lat_shuf_cfg5)
     imgs = {
         "step0_c006": _dec(step0_lat),
         "bare_cfg3": _dec(lat_bare_cfg3),
@@ -900,24 +907,42 @@ def main() -> int:
     }
     vae.unload()
 
+    from geofractal.router.prefab.agatha_v2.metrics import (
+        ClipJudge,
+        frechet_distance,
+        gaussian_stats,
+        inception_extractor,
+        kernel_inception_distance,
+    )
+
+    inc = inception_extractor(device=str(device))
+    def _ext(u8: torch.Tensor) -> torch.Tensor:
+        return torch.cat([inc(u8[i : i + 16]).cpu() for i in range(0, u8.shape[0], 16)], dim=0)
+
+    f_real = _ext(real_val_u8)
+    mu_r, sig_r = gaussian_stats(f_real)
+    ksub = min(120, n_ev)
     metrics_by_cond: Dict[str, Dict[str, Any]] = {}
     for k, im_u8 in imgs.items():
-        metrics_by_cond[k] = evaluate_generated_images(real_val_u8, im_u8, ev_human_caps, device=device)
+        f = _ext(im_u8)
+        fid = round(float(frechet_distance(mu_r, sig_r, *gaussian_stats(f))), 3)
+        kid = round(float(kernel_inception_distance(f_real, f, subsets=50, subset_size=ksub)["kid_mean"]), 5)
+        metrics_by_cond[k] = {"fid": fid, "kid_mean": kid}
+    del inc
+
+    judge = ClipJudge(device=str(device))
+    for k, im_u8 in imgs.items():
+        metrics_by_cond[k]["clip_score"] = round(float(judge.clip_score(im_u8, ev_human_caps)["mean"]), 3)
+        metrics_by_cond[k]["caption_grounding"] = round(float(judge.paired_grounding(im_u8, imgs_shuf, real_val_u8)["mean"]), 4)
         print(f"  [METRIC:{k}] {metrics_by_cond[k]}", flush=True)
+    del judge
 
     # Save 3 crisp column-labeled 512px comparison grids
     k_vis = min(6, n_ev)
-    row_lbls = [f"Val #{i}: {ev_human_caps[i][:34]}..." for i in range(k_vis)]
-
-    def _interleave(cols: Sequence[torch.Tensor]) -> torch.Tensor:
-        rows = []
-        for r in range(k_vis):
-            for c in cols:
-                rows.append(c[r])
-        return torch.stack(rows, dim=0)
+    row_lbls = [f"Val #{i + 1}" for i in range(k_vis)]
 
     g1 = save_labeled_comparison_grid(
-        _interleave([real_val_u8, imgs["step0_c006"], imgs["bare_cfg5"], imgs["helper_cap_cfg5"], imgs["vis_fused_cfg5"]]),
+        None,
         out_dir / "c007_before_vs_after_real_captions.png",
         col_labels=[
             "Real COCO-512\n(Ground Truth)",
@@ -926,11 +951,12 @@ def main() -> int:
             "C007 Helper Cap\n+ GT Boxes (CFG=5)",
             "C007 Fused Scene\n+ GT Boxes (CFG=5)",
         ],
+        columns=[real_val_u8[:k_vis], imgs["step0_c006"][:k_vis], imgs["bare_cfg5"][:k_vis], imgs["helper_cap_cfg5"][:k_vis], imgs["vis_fused_cfg5"][:k_vis]],
         row_labels=row_lbls,
         title="C007: Real Apache-2.0 Helped-Look Captions + Guaranteed COCO GT Boxes vs Step-0 C006 (512x512)",
     )
     g2 = save_labeled_comparison_grid(
-        _interleave([real_val_u8, imgs["vis_fused_cfg5"], imgs["vis_nofuse_cfg5"], imgs["spec_find_cfg5"], imgs["spec_0bbox_cfg5"]]),
+        None,
         out_dir / "c007_fused_bridge_and_spec_t2i.png",
         col_labels=[
             "Real COCO-512\n(Ground Truth)",
@@ -939,11 +965,12 @@ def main() -> int:
             "SPEC_T2I + GT Box\n(0 Img, Prompt Only)",
             "SPEC_T2I 0-BBox\n(0 Img, 0 Box T2I)",
         ],
+        columns=[real_val_u8[:k_vis], imgs["vis_fused_cfg5"][:k_vis], imgs["vis_nofuse_cfg5"][:k_vis], imgs["spec_find_cfg5"][:k_vis], imgs["spec_0bbox_cfg5"][:k_vis]],
         row_labels=row_lbls,
         title="C007: T5-Free Fused Scene-Solidified Bridge Ablation & Picture-Free SPEC_T2I (512x512, CFG=5.0)",
     )
     g3 = save_labeled_comparison_grid(
-        _interleave([real_val_u8, imgs["bare_cfg3"], imgs["bare_cfg5"], imgs["zero_bbox_cfg5"], imgs["wrong_phase_cfg5"]]),
+        None,
         out_dir / "c007_find_grounding_and_modes.png",
         col_labels=[
             "Real COCO-512\n(Ground Truth)",
@@ -952,6 +979,7 @@ def main() -> int:
             "C007 0-BBox T2I\n(Human Prompt Only)",
             "WRONG_PHASE\n(Shifted FIND Keys)",
         ],
+        columns=[real_val_u8[:k_vis], imgs["bare_cfg3"][:k_vis], imgs["bare_cfg5"][:k_vis], imgs["zero_bbox_cfg5"][:k_vis], imgs["wrong_phase_cfg5"][:k_vis]],
         row_labels=row_lbls,
         title="C007: Guaranteed COCO GT Box Rotary-FIND Grounding & CFG=3 vs 5 Comparison (512x512)",
     )
