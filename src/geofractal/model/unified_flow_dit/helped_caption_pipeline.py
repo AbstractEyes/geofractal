@@ -1597,7 +1597,8 @@ def _reopen_mmap_tensor(path: Path, shape: Tuple[int, ...], dtype: torch.dtype) 
 def load_recaptioned_coco_scene_docs(
     repo_id: str = RECAPTIONED_DATASET_REPO,
 ) -> Dict[Tuple[str, int], Dict[str, Any]]:
-    """Load all existing COCO-2017 Lucia scene documents from `AbstractPhil/thought-symbolic-image-recaptioned`.
+    """Load existing COCO-2017 symbolic scene documents from `AbstractPhil/thought-symbolic-image-recaptioned`
+    (teacher rows written primarily by GPT-6 Luna, reviewed by Claude Haiku — the corpus Lucia v1.2 learned from).
 
     Returns a dict keyed by `(split, image_id)` (`split` in `{'train2017', 'val2017'}`), retaining the
     deepest structured `LuciaSceneDocument` (`deep > medium > simple`) alongside its drawable plain-text
@@ -1699,8 +1700,9 @@ def build_coco_all92k_recaptioned_cache(
     compute_val_inception: bool = True,
     device: torch.device = torch.device("cuda"),
 ) -> Dict[str, Any]:
-    """Build (or resume from disk!) the All-92.6k COCO-512 cache joined with ALL existing Lucia
-    scene documents from `AbstractPhil/thought-symbolic-image-recaptioned` (~58.5k train + ~3.1k val).
+    """Build (or resume from disk!) the All-92.6k COCO-512 cache joined with existing symbolic scene
+    documents from `AbstractPhil/thought-symbolic-image-recaptioned` (~58.5k train + ~3.1k val,
+    written primarily by GPT-6 Luna and reviewed by Claude Haiku — the teacher corpus Lucia learned from).
 
     Eliminates redundant 12k photo-in-view captioning wait & over-sampling while providing 5x broader
     scene coverage (`63.2%` of all high-res COCO photos) across `deep`, `medium`, and `simple` rows,

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
 C007: Warm-Start 512x512 UnifiedFlowDiT-Base on ALL ~92.6k High-Res COCO-2017 Captions +
-ALL ~58.5k Existing Lucia Scene Documents (`thought-symbolic-image-recaptioned`), Guaranteed
-COCO GT Boxes, Fused Pentachoron Scene-Solidified Bridge, Better Lucia Causal/Detector/Pose
-Audit, and Streaming Full COCO-5k Evaluation
-============================================================================================
+ALL ~58.5k Existing GPT-6 Luna Teacher Scene Documents (`thought-symbolic-image-recaptioned`,
+reviewed by Claude Haiku), Guaranteed COCO GT Boxes, Fused Pentachoron Scene-Solidified Bridge,
+Better Lucia Causal/Detector/Pose Audit, and Streaming Full COCO-5k Evaluation
+===============================================================================================
 """
 
 from __future__ import annotations
@@ -1237,12 +1237,12 @@ def main() -> int:
             "Real COCO-512\n(Ground Truth)",
             "Step-0 C006\n(Template-Trained)",
             "C007 Human Cap\n+ GT Boxes (CFG=5)",
-            "C007 Lucia Main\nDesc + GT (CFG=5)",
-            "C007 Fused Scene\n+ GT Boxes (CFG=5)",
+            "C007 Scene Main\n(GPT-6 Luna Doc)",
+            "C007 Fused Scene\n(GPT-6 Luna Doc)",
         ],
         columns=[real_val_u8[:k_vis], imgs["step0_c006"][:k_vis], imgs["bare_cfg5"][:k_vis], imgs["scene_desc_main_cfg5"][:k_vis], imgs["vis_fused_cfg5"][:k_vis]],
         row_labels=row_lbls,
-        title="C007: All-92.6k Real Captions + 58.5k Lucia Scene Docs vs Step-0 C006 (512x512)",
+        title="C007: All-92.6k Real Captions + 58.5k GPT-6 Luna Teacher Scene Docs vs Step-0 C006 (512x512)",
     )
     g2 = save_labeled_comparison_grid(
         None,
@@ -1250,27 +1250,27 @@ def main() -> int:
         col_labels=[
             "Real COCO-512\n(Ground Truth)",
             "C007 Human+GT\n(No Scene Doc)",
-            "C007 RIGHT Doc\n(Matched Lucia)",
-            "C007 WRONG Doc\n(Photo i-1 Lucia)",
+            "C007 RIGHT Doc\n(GPT-6 Luna Doc)",
+            "C007 WRONG Doc\n(Photo i-1 Doc)",
             "Bridge Fusion OFF\n(Sidecar Only)",
         ],
         columns=[real_val_u8[:k_vis], imgs["bare_cfg5"][:k_vis], imgs["vis_fused_cfg5"][:k_vis], imgs["vis_wrong_doc_cfg5"][:k_vis], imgs["vis_nofuse_cfg5"][:k_vis]],
         row_labels=row_lbls,
-        title="C007: Lucia Scene Wrong-Document Causal Control & Fused Bridge Ablation (512x512, CFG=5.0)",
+        title="C007: Scene Wrong-Document Causal Control & Fused Bridge Ablation (512x512, CFG=5.0)",
     )
     g3 = save_labeled_comparison_grid(
         None,
         out_dir / "c007_fused_bridge_and_spec_t2i.png",
         col_labels=[
             "Real COCO-512\n(Ground Truth)",
-            "Fused Bridge ON\n(Val Lucia Doc)",
-            "Lucia Main Text\n(Describing Doc)",
-            "SPEC_T2I + GT Box\n(0 Img, Prompt Only)",
-            "SPEC_T2I 0-BBox\n(0 Img, 0 Box T2I)",
+            "Fused Bridge ON\n(GPT-6 Luna Doc)",
+            "Scene Main Text\n(Describing Doc)",
+            "SPEC_T2I + GT Box\n(Lucia 2B, 0 Img)",
+            "SPEC_T2I 0-BBox\n(Lucia 2B, 0 Box)",
         ],
         columns=[real_val_u8[:k_vis], imgs["vis_fused_cfg5"][:k_vis], imgs["scene_desc_main_cfg5"][:k_vis], imgs["spec_find_cfg5"][:k_vis], imgs["spec_0bbox_cfg5"][:k_vis]],
         row_labels=row_lbls,
-        title="C007: T5-Free Lucia Scene Conditioning & Picture-Free SPEC_T2I (512x512, CFG=5.0)",
+        title="C007: GPT-6 Luna Scene Conditioning & Lucia 2B Picture-Free SPEC_T2I (512x512, CFG=5.0)",
     )
     g4 = save_labeled_comparison_grid(
         None,

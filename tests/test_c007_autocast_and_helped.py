@@ -460,3 +460,33 @@ def test_hf_export_example_uses_single_space_uncond_and_dynamic_res():
     assert "512x512" in script
 
 
+def test_combo_pack_audit_markdown_credits_gpt6_luna_and_rows_c_d():
+    """Verify eval_c007_combo_pack_audit.py accurately names GPT-6 Luna and renders Rows (c) & (d)."""
+    import importlib.util
+    from pathlib import Path
+
+    p = Path(__file__).resolve().parents[1] / "scripts" / "eval_c007_combo_pack_audit.py"
+    spec = importlib.util.spec_from_file_location("eval_c007_combo_pack_audit", str(p))
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+
+    md = mod.render_combo_pack_markdown_section(
+        audit_rows={
+            "luna_teacher_fused": {"clip_own": 24.1, "clip_own_scene": 25.2, "clip_wrong_doc": 8.1, "box_hit_rate": 0.72, "box_mean_iou": 0.51, "crop_clip_mean": 22.1, "pose_valid_rate": 0.90},
+            "combo_chain_fused": {"clip_own": 23.9, "clip_own_scene": 25.0, "clip_wrong_doc": 8.0, "box_hit_rate": 0.71, "box_mean_iou": 0.50, "crop_clip_mean": 22.0, "pose_valid_rate": 0.89},
+            "lucia_solo_fused": {"clip_own": 22.8, "clip_own_scene": 23.1, "clip_wrong_doc": 8.4, "box_hit_rate": 0.65, "box_mean_iou": 0.45, "crop_clip_mean": 21.4, "pose_valid_rate": 0.84},
+            "combo_wrong_doc": {"clip_own": 21.0, "clip_own_scene": 18.0, "clip_wrong_doc": 14.5, "box_hit_rate": 0.58, "box_mean_iou": 0.41, "crop_clip_mean": 20.5, "pose_valid_rate": 0.80},
+        },
+        val_mse_rows={"luna_teacher_fused": 0.881, "combo_chain_fused": 0.884, "lucia_solo_fused": 0.895, "combo_wrong_doc": 0.912},
+        meta={"n_eval": 256, "combo_well_formed_pct": 98.4, "solo_well_formed_pct": 94.1},
+    )
+    assert "GPT-6 Luna" in md
+    assert "Claude Haiku" in md
+    assert "combo_chain_fused" in md
+    assert "lucia_solo_fused" in md
+    assert "combo_wrong_doc" in md
+    assert "c007_combo_pack_vs_solo_vs_luna.png" in md
+
+
+
