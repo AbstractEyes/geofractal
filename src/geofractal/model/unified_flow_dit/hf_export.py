@@ -2,7 +2,7 @@
 Hugging Face AutoModel Exporter & Research Model Card Generator for UnifiedFlowDiT
 ==================================================================================
 
-Exports any trained `UnifiedFlowDiT` (pHEMA trunk + zero-born E10 specialists / sliders)
+Exports any trained `UnifiedFlowDiT` (pHEMA trunk + zero-born modular specialists / sliders)
 as a self-contained Hugging Face `transformers` `AutoModel` repository (`trust_remote_code=True`):
   - `config.json` (with `auto_map` -> `AutoConfig` & `AutoModel`)
   - `configuration_unified_flow_dit.py` (`PretrainedConfig`)
@@ -421,7 +421,7 @@ def _build_example_script(repo_id: str) -> str:
 Demonstrates:
   1. Direct loading via `AutoModel.from_pretrained(..., trust_remote_code=True)`
   2. Shuffled 8x8 multi-object causal Rotary FIND sampling (`FIND_ON` vs `FIND_OFF` vs `WRONG_PHASE`)
-  3. Frozen-trunk zero-born E10 specialist activation & bit-exact `0.0` toggle skip
+  3. Frozen-trunk zero-born modular specialist activation & bit-exact `0.0` toggle skip
 """
 
 import torch
@@ -484,6 +484,9 @@ def _build_real_image_example_script(repo_id: str, config_dict: Dict[str, Any]) 
     vae_id = config_dict.get("vae_id") or "black-forest-labs/FLUX.2-klein-4B"
     enc_id = config_dict.get("text_encoder_id") or "Qwen/Qwen3.5-0.8B"
     lora_id = config_dict.get("lora_adapter_id") or ""
+    g_sz = int(config_dict.get("grid_size", 16))
+    p_sd = int(config_dict.get("latent_patch_size", 2))
+    img_px = g_sz * p_sd * 8
     is_t5 = "t5" in enc_id.lower()
     if is_t5:
         enc_block = f'''    from transformers import AutoTokenizer, T5EncoderModel
@@ -491,7 +494,8 @@ def _build_real_image_example_script(repo_id: str, config_dict: Dict[str, Any]) 
     enc = T5EncoderModel.from_pretrained("{enc_id}", torch_dtype=torch.bfloat16).to(device).eval()
 
     def encode_prompts(prompts):
-        batch = tok(prompts, padding=True, truncation=True, max_length=96, return_tensors="pt").to(device)
+        clean = [p if (p and p.strip()) else " " for p in prompts]
+        batch = tok(clean, padding=True, truncation=True, max_length=128, return_tensors="pt").to(device)
         with torch.no_grad():
             h = enc(input_ids=batch.input_ids, attention_mask=batch.attention_mask).last_hidden_state
         return h.float(), batch.attention_mask.bool()'''
@@ -509,7 +513,9 @@ def _build_real_image_example_script(repo_id: str, config_dict: Dict[str, Any]) 
 {lora_line}    enc.eval()
 
     def encode_prompts(prompts):
-        batch = tok(prompts, padding=True, truncation=True, max_length=96, return_tensors="pt").to(device)
+        # Use a single space for unconditional prompts (empty string produces 0 tokens in Qwen3.5)
+        clean = [p if (p and p.strip()) else " " for p in prompts]
+        batch = tok(clean, padding=True, truncation=True, max_length=128, return_tensors="pt").to(device)
         with torch.no_grad():
             out = enc(input_ids=batch.input_ids, attention_mask=batch.attention_mask, output_hidden_states=True, use_cache=False)
             h = out.hidden_states[-2]
@@ -520,7 +526,7 @@ def _build_real_image_example_script(repo_id: str, config_dict: Dict[str, Any]) 
 
 Loads the published UnifiedFlowDiT via `AutoModel.from_pretrained(..., trust_remote_code=True)`,
 encodes text prompts with `{enc_id}`{f" + `{lora_id}`" if lora_id else ""}, samples latents
-with 25-step Midpoint CFG=3.0, and decodes 256x256 RGB photos through `{vae_id}` VAE.
+with 25-step Midpoint CFG=5.0, and decodes {img_px}x{img_px} RGB photos through `{vae_id}` VAE.
 """
 
 import torch
@@ -541,7 +547,7 @@ def main() -> None:
         "A studio portrait of an older man wearing round eyeglasses and a dark jacket.",
     ]
     cond, cond_mask = encode_prompts(prompts)
-    uncond, uncond_mask = encode_prompts([""] * len(prompts))
+    uncond, uncond_mask = encode_prompts([" "] * len(prompts))
 
     cfg = model.config
     H = W = cfg.grid_size
@@ -688,9 +694,15 @@ def _build_model_card(
         else:
             enc_label = f"`{enc_label}`"
 
+        g_sz = int(config_dict.get("grid_size", 16))
+        p_sd = int(config_dict.get("latent_patch_size", 2))
+        lat_side = g_sz * p_sd
+        img_px = lat_side * 8
+        n_tok_card = g_sz * g_sz
+
         img_md = ""
         if image_names:
-            img_md = "\n## Decoded Real-Image Samples (`256×256`, `FLUX.2-klein-4B` VAE)\n\n" + "\n".join(
+            img_md = f"\n## Decoded Real-Image Samples (`{img_px}×{img_px}`, `FLUX.2-klein-4B` VAE)\n\n" + "\n".join(
                 f"### `{name}`\n![{name}]({name})\n" for name in image_names
             )
 
@@ -707,13 +719,13 @@ def _build_model_card(
             kid_spec = ev.get("kid_spec_t2i", "N/A")
             clip_spec = ev.get("clip_spec_t2i", "N/A")
             grd_spec = ev.get("grounding_spec_t2i", "N/A")
-            eval_md = f"""## Measured Evaluation (Secondary Lucia Scene Document Conditioning, `25`-Step Midpoint `CFG=3.0`)
+            eval_md = f"""## Measured Evaluation (Secondary Lucia Scene Document Conditioning, `25`-Step Midpoint)
 
 | Condition | `FID` ↓ | `KID` ↓ | `CLIP` ↑ | `Paired Grounding` ↑ |
 |---|---:|---:|---:|---:|
-| **`VISION_ON` (Lucia Scene Doc, 0 BBox)** | **`{fid_on}`** | **`{kid_on}`** | **`{clip_on}`** | **`{grd_on}`** |
-| **`SPEC_T2I` (Picture-Free Prompt Expansion, 0 Img, 0 BBox)** | **`{fid_spec}`** | **`{kid_spec}`** | **`{clip_spec}`** | **`{grd_spec}`** |
-| **`SCENE_OFF` (Frozen Base Trunk, `scale=0.0`)** | `{fid_off}` | `{kid_off}` | `{clip_off}` | `{grd_off}` |
+| **`VISION_ON` (Lucia Scene Doc)** | **`{fid_on}`** | **`{kid_on}`** | **`{clip_on}`** | **`{grd_on}`** |
+| **`SPEC_T2I` (Picture-Free Prompt Expansion)** | **`{fid_spec}`** | **`{kid_spec}`** | **`{clip_spec}`** | **`{grd_spec}`** |
+| **`SCENE_OFF` (No Scene Branch)** | `{fid_off}` | `{kid_off}` | `{clip_off}` | `{grd_off}` |
 | Zero-Birth / Toggle-Off Max Err | **`{ev.get('zero_birth_max_err', 0.0)}`** / **`{ev.get('toggle_off_max_err', 0.0)}`** | — | — | — |
 """
             if "fid_vision_on_find_on" in ev or "fid_t5_find_off" in ev:
@@ -742,7 +754,7 @@ def _build_model_card(
         spec_md = ""
         if s2:
             spec_md = f"""
-### Stage 2 — Frozen-Trunk Zero-Born `E10` Real-Photo Specialist (`{s2.get('subset_name', 'glasses')}`)
+### Stage 2 — Frozen-Trunk Zero-Born Real-Photo Specialist (`{s2.get('subset_name', 'glasses')}`)
 | Metric | With Flow-KL Abstention | Failing Control (No Abstention `λ=0`) |
 |---|---:|---:|
 | Zero-Birth Max Err | **`{s2.get('with_kl', {}).get('zero_birth_max_err')}`** | `{s2.get('no_abs', {}).get('zero_birth_max_err')}` |
@@ -759,7 +771,7 @@ def _build_model_card(
                     f"**`{sres.get('off_domain_drift_mse')}`** (`{sres.get('drift_reduction_x')}×` cut) |"
                 )
             if rows:
-                spec_md += "\n### Multi-Specialist Frozen-Trunk Composition (Zero-Born `E10` + Flow-KL Abstention)\n| Specialist | Zero-Birth / Toggle-Off | In-Domain `v_MSE` ↓ | Off-Domain Drift ↓ |\n|---|---:|---:|---:|\n" + "\n".join(rows) + "\n"
+                spec_md += "\n### Multi-Specialist Frozen-Trunk Composition (Zero-Born + Flow-KL Abstention)\n| Specialist | Zero-Birth / Toggle-Off | In-Domain `v_MSE` ↓ | Off-Domain Drift ↓ |\n|---|---:|---:|---:|\n" + "\n".join(rows) + "\n"
 
         find_md = ""
         if find_ev:
@@ -790,11 +802,23 @@ def _build_model_card(
                 + "\n"
             )
 
-        g_sz = int(config_dict.get("grid_size", 16))
-        p_sd = int(config_dict.get("latent_patch_size", 2))
-        lat_side = g_sz * p_sd
-        img_px = lat_side * 8
-        n_tok_card = g_sz * g_sz
+        lucia_audit = (receipt or {}).get("lucia_scene_audit") or {}
+        if lucia_audit:
+            arows = []
+            for cname, ares in lucia_audit.items():
+                arows.append(
+                    f"| `{cname}` | `{ares.get('clip_own', 'N/A')}` | `{ares.get('clip_wrong_doc', 'N/A')}` | "
+                    f"`{ares.get('box_hit_rate', 'N/A')}` | `{ares.get('box_mean_iou', 'N/A')}` | "
+                    f"`{ares.get('crop_clip_mean', 'N/A')}` | `{ares.get('pose_valid_rate', 'N/A')}` |"
+                )
+            coco5k_md += (
+                "\n### Lucia Scene Causal Control, Per-Box Detector Grounding & Human Pose Audit\n"
+                "| Condition | `CLIP(own)` ↑ | `CLIP(wrong doc)` | `Detector Hit` ↑ | `Box Mean IoU` ↑ | `Crop CLIP` ↑ | `Pose Face/Torso` ↑ |\n"
+                "|---|---:|---:|---:|---:|---:|---:|\n"
+                + "\n".join(arows)
+                + "\n"
+            )
+
         if "ffhq" in str(track_name).lower():
             lic_block = "license: cc-by-nc-sa-4.0\n"
             weights_lic_note = "Model weights inherit **CC BY-NC-SA 4.0** (non-commercial) from the FFHQ training corpus; custom `AutoModel` code files remain licensed under **[Apache License 2.0](LICENSE)**."
@@ -875,7 +899,7 @@ See [`example_inference.py`](example_inference.py) for a complete runnable scrip
 | Failing Control: `FIND_OFF` | `{s1.get('find_off_mse')}` | `{s1.get('occ_find_off_mse')}` | 1.0× |
 | Failing Control: `WRONG_PHASE` | `{s1.get('wrong_phase_mse')}` | `{s1.get('occ_wrong_phase_mse')}` | — |
 
-### Stage 2 — Frozen-Trunk Zero-Born `E10` Specialist (`specialist_kl_abstain`)
+### Stage 2 — Frozen-Trunk Zero-Born Specialist (`specialist_kl_abstain`)
 | Arm | Zero-Birth Max Err | Toggle-Off (`scale=0`) Max Err | In-Domain `v_MSE` (Trunk → Spec) ↓ | Off-Domain Drift MSE ↓ |
 |---|---:|---:|---:|---:|
 | **With Flow-KL Abstention** | **`{s2_abs.get('zero_birth_max_err')}`** | **`{s2_abs.get('toggle_off_max_err')}`** | `{s2_abs.get('trunk_in_domain_v_mse')}` → **`{s2_abs.get('spec_in_domain_v_mse')}`** | **`{s2_abs.get('off_domain_drift_mse')}`** (**`{drift_x}×`** lower) |
@@ -897,18 +921,18 @@ tags:
   - custom_code
 ---
 
-# `{repo_id}` — Unified Rectified Flow DiT (`Golden_HybridChordal` + Unit-Carrier Rotary `FIND` + Zero-Born `E10` Specialist)
+# `{repo_id}` — Unified Rectified Flow DiT (`Golden_HybridChordal` + Unit-Carrier Rotary `FIND` + Zero-Born Specialist)
 
 Research checkpoint from the **AbstractEyes / geofractal** geometric research library, packaged with native Hugging Face `AutoModel` support (`trust_remote_code=True`).
 
 ## Architecture Summary
 
-Unifies six empirically verified primitives in a single uniform `{config_dict['num_layers']}`-layer Rectified Flow DiT (`{n_trunk}` trunk params, `hidden_dim={config_dict['hidden_dim']}`, `num_heads={config_dict['num_heads']}`, `grid_size={config_dict['grid_size']}×{config_dict['grid_size']}`):
+Unifies six modular primitives in a single uniform `{config_dict['num_layers']}`-layer Rectified Flow DiT (`{n_trunk}` trunk params, `hidden_dim={config_dict['hidden_dim']}`, `num_heads={config_dict['num_heads']}`, `grid_size={config_dict['grid_size']}×{config_dict['grid_size']}`):
 
-1. **Commuting 2D Axial `GoldenIrrational` RoPE** (smooth geometric span with golden-ratio Weyl offset — zero prime-number lookup, lowest address-kernel sidelobe `0.479`).
-2. **Alternating `Golden_HybridChordal` Self-Attention** (`{config_dict['layer_modes']}`): interleaves **Fused Unit-Sphere Full Chordal Differential** ($\\bar{{u}}_m - \\alpha \\hat{{v}}_m$, representing $2\\sin(\\theta/2)$ on $S^{{d-1}}$ in a single `F.scaled_dot_product_attention` call) with QK-normed `fp32`-logit Softmax layers.
-3. **Explicit Unit-Carrier Cross-Attention Rotary `FIND` Bus** (layers `{config_dict['find_layers']}`): orthogonal phase-coded key addressing ($\\frac{{\\beta_h}}{{P}}\\sum_j \\cos(\\phi_{{q,j}} - \\phi_{{k,j}})$) over disjoint query/conditioning streams — eliminates self-twin collisions and token-class angle tilt with direct token-level residual write-in.
-4. **Frozen-Trunk Zero-Born `E10` Specialist** (`specialist_kl_abstain`): weight **and** bias zero-initialized with explicit code-path skip at `scale=0.0` (bit-exact `0.0` zero-birth and toggle parity) trained under **Flow-Girsanov / KL off-domain abstention** ($\\lambda \\|v_\\text{{spec}} - v_\\text{{trunk}}\\|^2$).
+1. **Commuting 2D Axial `GoldenIrrational` RoPE** (smooth geometric span with golden-ratio Weyl offset — zero prime-number lookup).
+2. **Alternating `Golden_HybridChordal` Self-Attention** (`{config_dict['layer_modes']}`): interleaves **Fused Unit-Sphere Full Chordal Differential** ($\\bar{{u}}_m - \\alpha \\hat{{v}}_m$, representing $2\\sin(\\theta/2)$ on $S^{{d-1}}$ in a single `F.scaled_dot_product_attention` call) with QK-normed Softmax layers.
+3. **Explicit Unit-Carrier Cross-Attention Rotary `FIND` Bus** (layers `{config_dict['find_layers']}`): orthogonal phase-coded key addressing ($\\frac{{\\beta_h}}{{P}}\\sum_j \\cos(\\phi_{{q,j}} - \\phi_{{k,j}})$) over disjoint query/conditioning streams with direct token-level residual write-in.
+4. **Frozen-Trunk Zero-Born Specialist** (`specialist_kl_abstain`): weight **and** bias zero-initialized with explicit code-path skip at `scale=0.0` (bit-exact `0.0` zero-birth and toggle parity) trained under **Flow-Girsanov / KL off-domain abstention** ($\\lambda \\|v_\\text{{spec}} - v_\\text{{trunk}}\\|^2$).
 5. **Post-Hoc Power-Function EMA (`pHEMA`, `g=8`)** baked directly into the saved trunk weights.
 6. **Scoped Matrix `AdamW`** (`wd=0.1` on 2D linear transport/readouts; `wd=0.0` on norms, biases, embeddings, gains, and chordal gates).
 {metrics_md}{img_md}

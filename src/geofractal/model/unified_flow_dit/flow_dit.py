@@ -1,19 +1,17 @@
 """
-Unified Rectified Flow DiT (`Lia` Lineage) + Explicit Unit-Carrier Rotary FIND + KL-Abstention + pHEMA
-======================================================================================================
+Unified Rectified Flow DiT + Explicit Unit-Carrier Rotary FIND + KL-Abstention + pHEMA
+======================================================================================
 
-Unifies the six bedrock pillars that survived our 2026-12-11 forensic audit and M007 verification:
-  1. Uniform deep Rectified Flow DiT (Lia lineage — no multi-tower Agatha drift) with linear
-     x0 structural supervision and front-loaded Euler ODE sampling.
-  2. Commuting 2D axial rotary embeddings (ScaledRoPE NTK x4 default; pluggable for C001 winner)
-     with mandatory QK-norm + strict fp32 attention logits (immune to bf16 S-1801 blowups) and
-     optional hybrid Fused Unit-Sphere Chordal Differential layers.
+Unifies modular geometric diffusion primitives in a uniform Rectified Flow DiT:
+  1. Uniform deep Rectified Flow DiT with linear x0 weighting and front-loaded Euler / Midpoint
+     ODE sampling.
+  2. Commuting 2D axial rotary embeddings with QK-norm + strict fp32 or normalized bf16 SDPA
+     and optional alternating Fused Unit-Sphere Chordal Differential attention layers.
   3. Explicit Unit-Carrier Cross-Attention Rotary FIND Bus + Token-Level Payload Reader
-     (M007-verified: zero self-twin collisions, zero token-class tilt, direct per-patch write-in).
-  4. Frozen-trunk modularity via zero-born specialist blocks (E10, weight+bias zero-init + exact
+     (disjoint Q/K streams with direct per-patch residual write-in).
+  4. Frozen-trunk modularity via zero-born specialist blocks (weight+bias zero-init + exact
      0.0 code-path skip), composable velocity sliders, and off-domain flow-KL abstention.
-  5. Post-Hoc Power-Function EMA (pHEMA, g=8) eliminating last-weights evaluation jitter (39x
-     FID std reduction) and audited Scoped Matrix AdamW (175/177 wins over blanket wd=0).
+  5. Post-Hoc Power-Function EMA (pHEMA, g=4/8/16) and Scoped Matrix AdamW.
 """
 
 from __future__ import annotations
@@ -62,9 +60,9 @@ class UnifiedFlowDiTConfig:
     num_layers: int = 6
     num_heads: int = 4
     mlp_ratio: float = 4.0
-    rotary_kind: str = "golden_irrational"  # C001 Stage 1 undefeated winner (0.952 +- 0.002 REL 1024 w/ hybrid chordal); also supports 'scaled_ntk4'
+    rotary_kind: str = "golden_irrational"  # geometric span + golden-ratio Weyl offset; also supports 'scaled_ntk4'
     rotary_theta: float = 10000.0
-    layer_modes: Optional[Tuple[str, ...]] = None  # default: alternating ('chordal', 'softmax', ...) per C001 Stage 1
+    layer_modes: Optional[Tuple[str, ...]] = None  # default: alternating ('chordal', 'softmax', ...)
     find_layers: Tuple[int, ...] = (1, 3, 5)
     phase_pairs: int = 16
     init_find_gain: float = 12.0
@@ -74,7 +72,7 @@ class UnifiedFlowDiTConfig:
 
     def resolved_layer_modes(self) -> Tuple[str, ...]:
         if self.layer_modes is None:
-            # C001 Stage 1 winner: alternating Unit-Sphere Chordal + QK-Norm Softmax (0.932 +- 0.003 REL 1024)
+            # Default: alternating Unit-Sphere Chordal + QK-Norm Softmax
             return tuple("chordal" if (i % 2 == 0 and self.num_layers > 1) else "softmax" for i in range(self.num_layers))
         if len(self.layer_modes) != self.num_layers:
             raise ValueError(f"layer_modes len ({len(self.layer_modes)}) != num_layers ({self.num_layers})")
@@ -152,7 +150,7 @@ class _ZeroBornSceneSolidifier(nn.Module):
     receives scene-solidified, 100% T5-free VLM context:
       - Bit-exact `0.0` output delta at birth (`out_proj` & `global_ada` zero-initialized).
       - Bit-exact `0.0` code-path skip when `scene_cond is None`, `scale == 0.0`, or all masked.
-      - Strict `fp32_guard` around SDPA logits (F18).
+      - Strict `fp32_guard` around SDPA logits.
     """
 
     def __init__(self, dim: int, scene_dim: int, num_heads: int = 12):
@@ -424,7 +422,7 @@ class FlowDiTBlock(nn.Module):
             else:
                 attn_out = F.scaled_dot_product_attention(qf, kf, v.to(x.dtype), is_causal=False)
         else:
-            # Strict fp32 SDPA guarded against silent bf16 autocast (prevents S-1801 overflow)
+            # Strict fp32 SDPA guarded against silent bf16 autocast
             with fp32_guard(x.device):
                 if self.mode == "chordal":
                     v_hat = F.normalize(v.float(), dim=-1, eps=1e-6)
@@ -1115,7 +1113,7 @@ class UnifiedFlowDiT(nn.Module):
 
 
 class PostHocEMA:
-    """Power-Function Post-Hoc EMA (pHEMA, EDM2 / Bedrock Pillar 3: 39x FID std reduction).
+    """Power-Function Post-Hoc EMA (pHEMA, EDM2).
 
     Tracks one or more power-law EMA shadows (`gamma` exponents, default `(4.0, 8.0, 16.0)`)
     with step-dependent decay `beta(n) = (1 - 1 / n)^(gamma + 1)` so early transient weights

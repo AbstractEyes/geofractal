@@ -1,6 +1,6 @@
 """
-Real-Image Flagship Showdown Pipeline (`C003`) for UnifiedFlowDiT
-=================================================================
+Real-Image Training & Evaluation Pipeline for UnifiedFlowDiT
+============================================================
 
 Unified real-photo training, evaluation, and Hugging Face AutoModel publishing pipeline:
   - Autoencoder: `black-forest-labs/FLUX.2-klein-4B` (`subfolder="vae"`, 32x32x32 latents at 256px)
@@ -12,10 +12,10 @@ Unified real-photo training, evaluation, and Hugging Face AutoModel publishing p
           - `lucia_2b_v12`:  Qwen/Qwen3.5-2B + LoRA AbstractPhil/qwen3.5-2b-think-symbolic-image
           - `flan_t5_xl`:    google/flan-t5-xl (T5EncoderModel)
   - Track 1 (`ffhq256`): Real portraits from `AbstractPhil/ffhq_flux_latents_repaired` + Stage-2
-    frozen-trunk zero-born `E10` real-photo specialist (`glasses` subset with Flow-KL abstention).
+    frozen-trunk zero-born real-photo specialist (`glasses` subset with Flow-KL abstention).
   - Track 2 (`coco256`): Real multi-object photos + bounding boxes from `detection-datasets/coco`
     with per-object BBox-to-Patch Unit-Carrier Rotary `FIND` binding (`FIND_ON` vs `FIND_OFF` vs `WRONG_PHASE`).
-  - Evaluation (`Lia` parity via `agatha_v2.metrics`): held-out velocity MSE, 25-step Midpoint CFG=1/3,
+  - Evaluation (via `agatha_v2.metrics`): held-out velocity MSE, 25-step Midpoint CFG=1/3,
     FID, KID, CLIP Score (`openai/clip-vit-large-patch14`), Caption Grounding (`own - shuffled`),
     decoded 4x4 real-photo PNG grids, and automatic HF Hub `AutoModel` publishing.
 """
@@ -867,7 +867,7 @@ class RealImageShowdownConfig:
     x0_weight: float = 0.1
     cfg_drop_prob: float = 0.10
     t_sampling: str = "logit_normal"
-    # Stage 2 frozen-trunk E10 specialist (Track 1)
+    # Stage 2 frozen-trunk zero-born specialist (Track 1)
     run_stage2_specialist: bool = True
     stage2_steps: int = 1200
     stage2_lambda_abs: float = 3.0
@@ -875,7 +875,7 @@ class RealImageShowdownConfig:
     eval_samples: int = 256
     ode_steps: int = 25
     seed: int = 1
-    out_dir: str = "/content/runs/c003"
+    out_dir: str = "/content/runs/real_image"
     hf_repo: str = ""
 
 
@@ -942,7 +942,7 @@ def run_real_image_arm(
     txt_data: Dict[str, Any],
     device: torch.device,
 ) -> Dict[str, Any]:
-    """Train, evaluate (FID/KID/CLIP/Grounding + real PNG grids + Stage-2 E10), and export HF AutoModel."""
+    """Train, evaluate (FID/KID/CLIP/Grounding + real PNG grids + Stage-2 specialist), and export HF AutoModel."""
     torch.manual_seed(cfg.seed)
     if device.type == "cuda":
         torch.cuda.manual_seed_all(cfg.seed)
@@ -1225,7 +1225,7 @@ def run_real_image_arm(
             )
         )
 
-    # ---------------- STAGE 2: FROZEN-TRUNK ZERO-BORN E10 REAL-PHOTO SPECIALIST ----------------
+    # ---------------- STAGE 2: FROZEN-TRUNK ZERO-BORN REAL-PHOTO SPECIALIST ----------------
     stage2_res: Dict[str, Any] = {}
     if cfg.run_stage2_specialist and ("specialist_mask" in lat_data):
         spec_mask_tr = lat_data["specialist_mask"][:n_train]
@@ -1235,7 +1235,7 @@ def run_real_image_arm(
         in_va_idx = val_indices[spec_mask_va]
         off_va_idx = val_indices[~spec_mask_va]
         if in_tr_idx.numel() >= 16 and off_tr_idx.numel() >= 16 and in_va_idx.numel() >= 4 and off_va_idx.numel() >= 4:
-            print(f"[STAGE 2] Freezing trunk & training Zero-Born E10 real-photo specialist ({lat_data.get('specialist_name')}: {in_tr_idx.numel()} in-domain faces)...", flush=True)
+            print(f"[STAGE 2] Freezing trunk & training Zero-Born real-photo specialist ({lat_data.get('specialist_name')}: {in_tr_idx.numel()} in-domain faces)...", flush=True)
             model.freeze_trunk()
             model.eval()
             spec_layers = list(range(cfg.num_layers))

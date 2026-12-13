@@ -60,9 +60,8 @@ def build_rotary_frequencies(
     """Return exact float64-derived pair frequencies (radians / unit step) as float32 tensor.
 
     Supported kinds:
-      - 'scaled_ntk4':       ScaledRoPE NTK x4 (rotary_catalogue.md house champion)
-      - 'golden_irrational': Smooth geometric span + golden-ratio Weyl irrational offset (zero primes;
-                             lowest kernel sidelobe 0.479 and 0.819 +- 0.013 REL 1024 in C001 Stage 1)
+      - 'scaled_ntk4':       ScaledRoPE NTK x4
+      - 'golden_irrational': Smooth geometric span + golden-ratio Weyl irrational offset (zero primes)
       - 'rope':              Standard RoPE theta^(-j/P)
       - 'residue':           Co-prime / prime moduli 2*pi / m_j
       - 'simplex':           Orthonormal simplex anchors 2*pi*k / (2*P + 1)
@@ -211,20 +210,20 @@ class PhaseKeyBank(nn.Module):
 class UnitCarrierRotaryFindCrossAttention(nn.Module):
     """Explicit Unit-Carrier Cross-Attention Rotary FIND Bus + Token-Level Payload Reader.
 
-    Architecture (directly derived from M007):
+    Architecture:
       - Q comes from target stream (e.g., spatial DiT patch tokens) with shape (B, N_q, D).
-      - K, V come from conditioning stream (e.g., 4B/9B worded cell layout tokens) with shape (B, N_k, D_cond).
-      - Disjoint Q/K streams eliminate self-twin collisions by construction (no rho=2.18 hold needed).
+      - K, V come from conditioning stream (e.g., text/object layout tokens) with shape (B, N_k, D_cond).
+      - Disjoint Q/K streams eliminate self-twin collisions by construction.
       - Each head combines:
-          1. QK-normed learned content similarity (strict fp32 logits), AND
+          1. QK-normed learned content similarity, AND
           2. An explicit unit-carrier rotary phase channel:
                  s_find(m, n) = (beta_h / P) * sum_{j=1}^P cos(phi_q,j(m) - phi_k,j(n))
              which equals +beta_h on exact phase match regardless of token class
              (nouns, numbers, function words, visual patches, or zero-mean vectors),
-             and ~0 with std 1/sqrt(2P) on mismatched phases!
+             and ~0 with std 1/sqrt(2P) on mismatched phases.
       - Token-level output writes the bound value payload directly into each query token's
         residual stream (zero mean-pool washout).
-      - Built-in causal toggles (`find_enabled`) & sham verification (`return_attn`) for Law D/E checks.
+      - Built-in causal toggles (`find_enabled`) & inspection (`return_attn`) for grounding checks.
     """
 
     def __init__(

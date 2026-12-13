@@ -1,33 +1,10 @@
 #!/usr/bin/env python3
 """
-C007: Warm-Start 512x512 UnifiedFlowDiT-Base on ALL ~92.6k Real High-Res COCO-2017 Captions +
-12k Apache-2.0 Multi-Model Helped-Look Captions, Guaranteed COCO GT Boxes, Fused Pentachoron
-Scene-Solidified Bridge, and Streaming Full COCO-5k Evaluation
-==================================================================================================
-
-Builds directly on `AbstractPhil/unified-flow-dit-base-coco512-lucia-2b` (`C006`, 273.5M params,
-0/32 dead/overshot FLUX.2 VAE channels) with 100% weight reuse (zero from-scratch retraining):
-  1. Reuses 100% of C006 trunk (206.7M), T5-free AnimaCondBridge (18.0M), and Lucia SceneDoc
-     encoder/conditioners (48.8M), then attaches zero-born `_ZeroBornSceneSolidifier` layers
-     directly inside `AnimaCondBridge` (`0.0` exact birth delta from C006!).
-  2. Streams ALL ~92,618 high-res (`min_side >= 420`) COCO-2017 train photos + ALL ~4,952 COCO-2017
-     val photos (`val_min_side = 0`) into disk-backed (`UntypedStorage.from_file`) normalized `fp16`
-     patch tokens & `bf16` official MS-COCO human caption states (zero host-RAM OOM!), and runs the
-     exact Apache-2.0 3-pass Helped-Look chain (`WD-EVA02-large v3` -> base `Qwen3.5-2B` DRAFT ->
-     merged `Lucia 2B v1.2`) on `12,000` train + `256` val photos, banking the reusable Apache-2.0
-     JSONL dataset (`AbstractPhil/coco512-lucia-helped-captions`) to HF IMMEDIATELY after Pass 3
-     BEFORE training begins!
-  3. Trains jointly at Blackwell large batch (`B=128`, `30,000` steps = `3.84M` new real-caption
-     512x512 image views across ALL ~92.6k photos) with checkpointed `FlowDiTBlock` +
-     `scene_conditioners`, differential Scoped AdamW, `70%` uniform all-92.6k human captions + GT
-     boxes / `30%` 12k helped-look dense captions + Fused Pentachoron SceneDoc, and verified
-     `fp32_guard` precision on FIND logits, strict-fp32 SDPA, Gram dets, and velocity head.
-  4. Evaluates Step-0 C006 vs C007 on:
-     - 10-condition `N=256` held-out real COCO-512 ablation + 32-channel FLUX.2 VAE audit + 3
-       column-labeled `512x512` comparison grids
-     - Streaming full `COCO-5k` (`~4,952` val prompts!) FID / KID (`100x1000`) / CLIP ViT-L/14 for
-       BOTH GT-box-guided (`bare_cfg5`) and pure 0-BBox T2I (`zero_bbox_cfg5`).
-  5. Exports zero-`peft` HF `AutoModel` bundle + reusable Apache-2.0 helped-look dataset repo.
+C007: Warm-Start 512x512 UnifiedFlowDiT-Base on ALL ~92.6k High-Res COCO-2017 Captions +
+ALL ~58.5k Existing Lucia Scene Documents (`thought-symbolic-image-recaptioned`), Guaranteed
+COCO GT Boxes, Fused Pentachoron Scene-Solidified Bridge, Better Lucia Causal/Detector/Pose
+Audit, and Streaming Full COCO-5k Evaluation
+============================================================================================
 """
 
 from __future__ import annotations
@@ -55,13 +32,17 @@ from geofractal.model.unified_flow_dit.flow_dit import (
     UnifiedFlowDiTConfig,
 )
 from geofractal.model.unified_flow_dit.helped_caption_pipeline import (
+    RECAPTIONED_DATASET_REPO,
     WD_EVA02_TAGGER_REPO,
+    build_coco_all92k_recaptioned_cache,
     build_coco_all92k_with_helped_cache,
 )
 from geofractal.model.unified_flow_dit.hf_export import (
-    _APACHE_2_0_LICENSE,
     export_hf_automodel,
     upload_hf_automodel,
+)
+from geofractal.model.unified_flow_dit.lucia_eval_audit import (
+    evaluate_lucia_scene_and_anatomy,
 )
 from geofractal.model.unified_flow_dit.lucia_scene import (
     LUCIA_ADAPTER_SPECS,
@@ -353,6 +334,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-repo", type=str, default="AbstractPhil/unified-flow-dit-base-coco512-lucia-2b")
     parser.add_argument("--encoder-key", type=str, default="lucia_2b_v12")
+    parser.add_argument("--scene-source", type=str, default="recaptioned", choices=["recaptioned", "helped"])
+    parser.add_argument("--recaptioned-repo", type=str, default=RECAPTIONED_DATASET_REPO)
     parser.add_argument("--image-size", type=int, default=512)
     parser.add_argument("--min-side", type=int, default=420)
     parser.add_argument("--val-min-side", type=int, default=0)
@@ -364,28 +347,30 @@ def main() -> int:
     parser.add_argument("--lucia-depth", type=str, default="medium")
     parser.add_argument("--max-len-human", type=int, default=32)
     parser.add_argument("--max-len-dense", type=int, default=128)
-    parser.add_argument("--vlm-batch-size", type=int, default=48)
+    parser.add_argument("--max-len-wording", type=int, default=48)
+    parser.add_argument("--vlm-batch-size", type=int, default=64)
     parser.add_argument("--tagger-batch-size", type=int, default=64)
-    parser.add_argument("--steps", type=int, default=35000)
+    parser.add_argument("--steps", type=int, default=42000)
     parser.add_argument("--batch-size", type=int, default=96)
     parser.add_argument("--lr-trunk", type=float, default=9e-5)
     parser.add_argument("--lr-bridge-scene", type=float, default=2.8e-4)
     parser.add_argument("--helped-mix-prob", type=float, default=0.30)
     parser.add_argument("--flow-shift", type=float, default=2.5)
     parser.add_argument("--grad-weight", type=float, default=0.15)
-    parser.add_argument("--find-train-prob", type=float, default=0.65)
+    parser.add_argument("--find-train-prob", type=float, default=0.55)
     parser.add_argument("--eval-samples", type=int, default=256)
     parser.add_argument("--ode-steps", type=int, default=25)
     parser.add_argument("--coco5k-batch-size", type=int, default=64)
     parser.add_argument("--skip-coco5k", action="store_true")
+    parser.add_argument("--skip-detectors", action="store_true")
     parser.add_argument("--checkpoint-every", type=int, default=15000)
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--grad-ckpt", type=str, default="auto", choices=["auto", "on", "off"])
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--cache-dir", type=str, default="/content/cache/c007_all92k_coco512")
+    parser.add_argument("--cache-dir", type=str, default="/content/cache/c007_all92k_recaptioned_coco512")
     parser.add_argument("--out-dir", type=str, default="/content/runs/c007_all92k_coco512")
     parser.add_argument("--hf-repo", type=str, default="AbstractPhil/unified-flow-dit-base-coco512-lucia-2b-c007")
-    parser.add_argument("--dataset-hf-repo", type=str, default="AbstractPhil/coco512-lucia-helped-captions")
+    parser.add_argument("--dataset-hf-repo", type=str, default="AbstractPhil/coco512-lucia-spec-t2i-docs")
     parser.add_argument("--push-hf", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
@@ -399,7 +384,7 @@ def main() -> int:
         torch.backends.cudnn.allow_tf32 = True
         gpu_name = torch.cuda.get_device_name(0)
         vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-        print(f"[C007 HW] GPU={gpu_name} | VRAM={vram_gb:.1f} GiB | native bf16 + fp32_guard", flush=True)
+        print(f"[C007 HW] GPU={gpu_name} | VRAM={vram_gb:.1f} GiB | scene_source={args.scene_source} | native bf16 + fp32_guard", flush=True)
     else:
         gpu_name, vram_gb = "CPU", 0.0
 
@@ -429,37 +414,60 @@ def main() -> int:
         coco5k_bs = min(coco5k_bs, 32)
         print(f"[C007 HW AUTO-TUNE] VRAM={vram_gb:.1f} GiB -> bs_train={bs_train}, vlm_bs={vlm_bs}, coco5k_bs={coco5k_bs}", flush=True)
 
-    # 1. Stream ALL ~92.6k high-res COCO-512 + ~4.95k val photos & 12k Apache-2.0 Helped-Look overlay
-    #    Immediately banks `AbstractPhil/coco512-lucia-helped-captions` to HF right after Pass 3 (before training!).
+    # 1. Build/reuse ALL-92.6k COCO-512 cache (Option A: 58.5k existing Lucia scene docs, or legacy helped)
     t_all0 = time.perf_counter()
-    data = build_coco_all92k_with_helped_cache(
-        cache_dir,
-        n_train=n_train,
-        n_val=n_val,
-        n_helped_train=n_helped_train,
-        n_helped_val=n_helped_val,
-        image_size=img_size,
-        min_side=int(args.min_side),
-        val_min_side=int(args.val_min_side),
-        grid_size=grid,
-        max_objects=8,
-        lucia_model=args.encoder_key,
-        lucia_depth=args.lucia_depth,
-        max_len_human=int(args.max_len_human),
-        max_len_dense=int(args.max_len_dense),
-        spec_n_train=spec_n_train,
-        vlm_batch_size=vlm_bs,
-        tagger_batch_size=tag_bs,
-        dataset_hf_repo=args.dataset_hf_repo if not args.smoke else "",
-        bank_dataset_now=(not args.smoke),
-        compute_val_inception=True,
-        device=device,
-    )
+    if args.scene_source == "recaptioned":
+        data = build_coco_all92k_recaptioned_cache(
+            cache_dir,
+            n_train=n_train,
+            n_val=n_val,
+            eval_val_cap=eval_samples,
+            image_size=img_size,
+            min_side=int(args.min_side),
+            val_min_side=int(args.val_min_side),
+            grid_size=grid,
+            max_objects=8,
+            lucia_model=args.encoder_key,
+            lucia_depth=args.lucia_depth,
+            max_len_human=int(args.max_len_human),
+            max_len_dense=int(args.max_len_dense),
+            max_len_wording=int(args.max_len_wording),
+            spec_n_train=spec_n_train,
+            vlm_batch_size=vlm_bs,
+            recaptioned_repo=args.recaptioned_repo,
+            dataset_hf_repo=args.dataset_hf_repo if not args.smoke else "",
+            bank_dataset_now=(not args.smoke) and bool(args.push_hf),
+            compute_val_inception=True,
+            device=device,
+        )
+    else:
+        data = build_coco_all92k_with_helped_cache(
+            cache_dir,
+            n_train=n_train,
+            n_val=n_val,
+            n_helped_train=n_helped_train,
+            n_helped_val=n_helped_val,
+            image_size=img_size,
+            min_side=int(args.min_side),
+            val_min_side=int(args.val_min_side),
+            grid_size=grid,
+            max_objects=8,
+            lucia_model=args.encoder_key,
+            lucia_depth=args.lucia_depth,
+            max_len_human=int(args.max_len_human),
+            max_len_dense=int(args.max_len_dense),
+            spec_n_train=spec_n_train,
+            vlm_batch_size=vlm_bs,
+            tagger_batch_size=tag_bs,
+            dataset_hf_repo=args.dataset_hf_repo if not args.smoke else "",
+            bank_dataset_now=(not args.smoke) and bool(args.push_hf),
+            compute_val_inception=True,
+            device=device,
+        )
 
     actual_tr = int(data["n_train"])
     actual_va = int(data["n_val"])
-    n_h_tr = int(data["n_helped_train"])
-    n_h_va = int(data["n_helped_val"])
+    N_all = actual_tr + actual_va
     n_spec_tr = int(data["spec_n_train"])
     all_tokens = data["all_tokens"]
     val_raw_latents = data["val_raw_latents"]
@@ -472,17 +480,50 @@ def main() -> int:
     L_dense = int(data["max_len_dense"])
     human_h, human_m = data["human_states"], data["human_mask"]
     alt_human_h, alt_human_m = data["alt_human_states"], data["alt_human_mask"]
-    helper_h, helper_m = data["helper_states"], data["helper_mask"]
-    lucia_h, lucia_m = data["lucia_states"], data["lucia_mask"]
     cat_embs = data["cat_embs"]
+    cat_names = data["cat_names"]
     vis_bundle = data["vis_bundle"]
     spec_bundle = data["spec_bundle"]
     query_key_ids = data["query_key_ids"]
     obj_cat_ids = data["obj_cat_ids"]
+    bboxes_norm = data["bboxes_norm"]
     primary_human_captions = data["primary_human_captions"]
     K_obj = int(data["max_objects"])
     cond_dim = int(human_h.shape[-1])
     S_sec = int(vis_bundle["section_embs"].shape[1])
+
+    # Normalize both `recaptioned` and `helped` cache formats into unified slot lookup tables
+    if args.scene_source == "recaptioned":
+        n_scene_tr = int(data["n_scene_train"])
+        n_scene_va = int(data["n_scene_val"])
+        scene_slot_of_global = data["scene_slot_of_global"]
+        spec_slot_of_global = data["spec_slot_of_global"]
+        ev_idx = data["eval_val_global_indices"][:eval_samples].long()
+        scene_desc_h, scene_desc_m = data["scene_desc_states"], data["scene_desc_mask"]
+        scene_word_h, scene_word_m = data["scene_word_states"], data["scene_word_mask"]
+        L_word = int(data["max_len_wording"])
+        scene_captions_list = data["scene_captions"]
+    else:
+        n_scene_tr = int(data["n_helped_train"])
+        n_scene_va = int(data["n_helped_val"])
+        scene_slot_of_global = torch.full((N_all,), -1, dtype=torch.int32)
+        for pos, gi in enumerate(data["helped_global_indices"].tolist()):
+            scene_slot_of_global[int(gi)] = pos
+        spec_slot_of_global = torch.full((N_all,), -1, dtype=torch.int32)
+        for s_i in range(n_spec_tr):
+            spec_slot_of_global[s_i] = s_i
+        for s_i in range(n_scene_va):
+            spec_slot_of_global[actual_tr + s_i] = n_spec_tr + s_i
+        ev_idx = torch.arange(actual_tr, actual_tr + min(eval_samples, n_scene_va), dtype=torch.long)
+        scene_desc_h, scene_desc_m = data["helper_states"], data["helper_mask"]
+        scene_word_h, scene_word_m = data["lucia_states"], data["lucia_mask"]
+        L_word = L_dense
+        scene_captions_list = data["helper_captions"]
+
+    n_ev = int(ev_idx.numel())
+    ev_vis_slots = scene_slot_of_global[ev_idx].long()
+    ev_vis_slots_wrong = ev_vis_slots.roll(shifts=1, dims=0)
+    ev_spec_slots = spec_slot_of_global[ev_idx].long()
 
     comp_dtype = torch.bfloat16 if use_amp else torch.float32
     null_dense_h = data["null_dense_states"].to(device=device, dtype=comp_dtype)
@@ -506,7 +547,6 @@ def main() -> int:
     elif args.grad_ckpt == "off":
         full_grad_ckpt = False
     else:
-        # On 80+ GiB Blackwell with --compile and B<=96, ckpt=False uses ~68.6 GiB and hits 177+ img/s (4.7x faster!)
         if args.compile and use_amp and vram_gb >= 80.0 and target_bs <= 96:
             full_grad_ckpt = False
         else:
@@ -521,27 +561,50 @@ def main() -> int:
     print(
         f"[C007 MODEL] total={n_total_params/1e6:.2f}M | bridge={n_bridge_params/1e6:.2f}M "
         f"(new zero-born scene_fusers={n_fusion_params/1e6:.2f}M) | scene_stack={n_scene_params/1e6:.2f}M "
-        f"| grad_ckpt={model.gradient_checkpointing} | compile={use_compile} | train_pool={actual_tr:,} (helped={n_h_tr:,}) | val_pool={actual_va:,} (helped={n_h_va:,})",
+        f"| grad_ckpt={model.gradient_checkpointing} | compile={use_compile} "
+        f"| train_pool={actual_tr:,} (scene_docs={n_scene_tr:,}) | val_pool={actual_va:,} (scene_docs={n_scene_va:,}, eval_slice={n_ev})",
         flush=True,
     )
+
+    def _gather_scene_bundle(
+        bundle: Dict[str, torch.Tensor],
+        slots: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        bsz = int(slots.shape[0])
+        valid_row = slots >= 0
+        safe_s = slots.clamp_min(0).long()
+        se = torch.zeros((bsz, S_sec, cond_dim), dtype=torch.bfloat16)
+        ri = torch.zeros((bsz, S_sec), dtype=torch.long)
+        fi = torch.zeros((bsz, S_sec), dtype=torch.long)
+        pi = torch.zeros((bsz, S_sec), dtype=torch.long)
+        sm = torch.zeros((bsz, S_sec), dtype=torch.bool)
+        if valid_row.any() and bundle["section_embs"].shape[0] > 0:
+            vp = torch.nonzero(valid_row, as_tuple=False).squeeze(-1)
+            vs = safe_s[vp]
+            se[vp] = bundle["section_embs"][vs]
+            ri[vp] = bundle["role_ids"][vs]
+            fi[vp] = bundle["facet_ids"][vs]
+            pi[vp] = bundle["prov_ids"][vs]
+            sm[vp] = bundle["valid_mask"][vs]
+        return se, ri, fi, pi, sm
 
     # 3. Verify bit-exact 0.0 birth delta of new `_ZeroBornSceneSolidifier` under bf16 autocast!
     model.eval()
     val_indices = torch.arange(actual_tr, actual_tr + actual_va)
-    n_ev = min(eval_samples, n_h_va)
-    ev_idx = val_indices[:n_ev]
+    n_probe = min(4, n_ev)
     with torch.no_grad():
-        px = all_tokens[ev_idx[:4]].to(device, dtype=comp_dtype)
-        pt = torch.full((4,), 0.5, device=device, dtype=torch.float32)
-        pc, pm = _pad_to_len(human_h[ev_idx[:4]], human_m[ev_idx[:4]], L_dense)
+        px = all_tokens[ev_idx[:n_probe]].to(device, dtype=comp_dtype)
+        pt = torch.full((n_probe,), 0.5, device=device, dtype=torch.float32)
+        pc, pm = _pad_to_len(human_h[ev_idx[:n_probe]], human_m[ev_idx[:n_probe]], L_dense)
         pc, pm = pc.to(device, dtype=comp_dtype), pm.to(device)
+        p_se, p_ri, p_fi, p_pi, p_sm = _gather_scene_bundle(vis_bundle, ev_vis_slots[:n_probe])
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
             sc_probe = model.encode_scene_bundle(
-                vis_bundle["section_embs"][n_h_tr : n_h_tr + 4].to(device, dtype=comp_dtype),
-                vis_bundle["role_ids"][n_h_tr : n_h_tr + 4].to(device),
-                vis_bundle["facet_ids"][n_h_tr : n_h_tr + 4].to(device),
-                vis_bundle["prov_ids"][n_h_tr : n_h_tr + 4].to(device),
-                vis_bundle["valid_mask"][n_h_tr : n_h_tr + 4].to(device),
+                p_se.to(device, dtype=comp_dtype),
+                p_ri.to(device),
+                p_fi.to(device),
+                p_pi.to(device),
+                p_sm.to(device),
             )
             v_f0, _ = model(px, pt, grid, grid, cond=pc, cond_valid_mask=pm, find_enabled=False,
                             scene_cond=sc_probe.scene_tokens, scene_valid_mask=sc_probe.scene_mask,
@@ -554,11 +617,19 @@ def main() -> int:
         assert birth_fusion_diff == 0.0, f"Expected exact 0.0 scene-fusion birth diff, got {birth_fusion_diff}"
     print(f"[C007 ZERO-BIRTH CHECK] scene_fusion birth_diff={birth_fusion_diff:.1e} | v_pred.dtype={v_f1.dtype}", flush=True)
 
-    # Pre-slice compact N=256 eval text views (avoids cloning 13 GB human_h!)
+    # Pre-slice compact N=256 eval text views (human + Lucia describing main text + shuffled control)
     ev_human_h = human_h[ev_idx].clone()
     ev_human_m = human_m[ev_idx].clone()
-    ev_helper_h = helper_h[n_h_tr : n_h_tr + n_ev].clone()
-    ev_helper_m = helper_m[n_h_tr : n_h_tr + n_ev].clone()
+    ev_scene_desc_h = torch.zeros((n_ev, L_dense, cond_dim), dtype=torch.bfloat16)
+    ev_scene_desc_m = torch.zeros((n_ev, L_dense), dtype=torch.bool)
+    for bi in range(n_ev):
+        sl = int(ev_vis_slots[bi].item())
+        if sl >= 0 and scene_desc_h.shape[0] > sl:
+            ev_scene_desc_h[bi] = scene_desc_h[sl]
+            ev_scene_desc_m[bi] = scene_desc_m[sl]
+        else:
+            ev_scene_desc_h[bi, :L_human] = ev_human_h[bi]
+            ev_scene_desc_m[bi, :L_human] = ev_human_m[bi]
     ev_shuf_human_h = ev_human_h.roll(shifts=1, dims=0)
     ev_shuf_human_m = ev_human_m.roll(shifts=1, dims=0)
 
@@ -573,7 +644,7 @@ def main() -> int:
         find_on: bool = True,
         wrong_phase: bool = False,
         scene_src: Optional[Dict[str, torch.Tensor]] = None,
-        scene_loc_offset: int = 0,
+        scene_slots: Optional[torch.Tensor] = None,
         scene_scale: float = 1.0,
         scene_fusion_scale: Optional[float] = None,
         cond_bridge_scale: float = 1.0,
@@ -602,14 +673,14 @@ def main() -> int:
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 sc_t = sc_m = sc_g = None
-                if scene_src is not None and scene_scale != 0.0:
-                    sl0, sl1 = scene_loc_offset + s0, scene_loc_offset + s1
+                if scene_src is not None and scene_slots is not None and scene_scale != 0.0:
+                    b_se, b_ri, b_fi, b_pi, b_sm = _gather_scene_bundle(scene_src, scene_slots[s0:s1])
                     sc_enc = model.encode_scene_bundle(
-                        scene_src["section_embs"][sl0:sl1].to(device, dtype=comp_dtype),
-                        scene_src["role_ids"][sl0:sl1].to(device),
-                        scene_src["facet_ids"][sl0:sl1].to(device),
-                        scene_src["prov_ids"][sl0:sl1].to(device),
-                        scene_src["valid_mask"][sl0:sl1].to(device),
+                        b_se.to(device, dtype=comp_dtype),
+                        b_ri.to(device),
+                        b_fi.to(device),
+                        b_pi.to(device),
+                        b_sm.to(device),
                     )
                     sc_t, sc_m, sc_g = sc_enc.scene_tokens, sc_enc.scene_mask, sc_enc.scene_global
 
@@ -674,35 +745,43 @@ def main() -> int:
                 print(f"  [COCO-5k SAMPLE find={find_on}] {s1:,}/{n5k:,} ({s1/max(el,1e-6):.1f} img/s, {el:.0f}s)", flush=True)
         return out_lat
 
-    # Helper to build one joint All-92.6k (70%) + 12k Helped-Look (30%) training step
+    # Uniform all-92.6k photo sampling (zero subset over-sampling!) with mixed real captions + 58.5k Lucia scene docs
     def _run_train_step(
         b: int,
         gen_rng: torch.Generator,
         opt_obj: torch.optim.Optimizer,
         force_find: Optional[bool] = None,
     ) -> Tuple[float, float, float]:
-        is_helped = torch.rand((b,), generator=gen_rng) < float(args.helped_mix_prob)
-        idx_all = torch.randint(0, actual_tr, (b,), generator=gen_rng)
-        idx_help = torch.randint(0, n_h_tr, (b,), generator=gen_rng)
-        idx = torch.where(is_helped, idx_help, idx_all)
-        x0 = all_tokens[idx].to(device, dtype=torch.float32, non_blocking=True)
+        if args.scene_source == "recaptioned":
+            # 100% uniform over ALL ~92,618 high-res COCO photos (~63.2% have a real Lucia scene document!)
+            idx = torch.randint(0, actual_tr, (b,), generator=gen_rng)
+        else:
+            is_helped = torch.rand((b,), generator=gen_rng) < float(args.helped_mix_prob)
+            idx_all = torch.randint(0, actual_tr, (b,), generator=gen_rng)
+            idx_help = torch.randint(0, max(1, n_scene_tr), (b,), generator=gen_rng)
+            idx = torch.where(is_helped, idx_help, idx_all)
 
-        # Vectorized multi-view natural-language caption mix (ZERO synthetic templates!):
-        #   - 70% All-92.6k pool: 60% primary human / 40% alternate human
-        #   - 30% 12k Helped pool: 15% primary human / 10% alt human / 40% Helper cap / 35% Lucia wording
+        x0 = all_tokens[idx].to(device, dtype=torch.float32, non_blocking=True)
+        sc_slots = scene_slot_of_global[idx].long()
+        sp_slots = spec_slot_of_global[idx].long()
+        has_sc = sc_slots >= 0
+
+        # Mixed-length natural caption draw into main text stream (ZERO synthetic templates!):
+        #   - Photos WITH Lucia scene doc (~63.2%): 27% primary human / 18% alt human / 35% Lucia describing doc (<=128 tok) / 20% Lucia wording
+        #   - Photos WITHOUT scene doc (~36.8%): 60% primary human / 40% alt human
         u_view = torch.rand((b,), generator=gen_rng)
         cap_h_cpu = torch.zeros((b, L_dense, cond_dim), dtype=torch.bfloat16)
         cap_m_cpu = torch.zeros((b, L_dense), dtype=torch.bool)
 
-        m_all_prim = (~is_helped) & (u_view < 0.60)
-        m_all_alt = (~is_helped) & (~m_all_prim)
-        m_h_prim = is_helped & (u_view < 0.15)
-        m_h_alt = is_helped & (u_view >= 0.15) & (u_view < 0.25)
-        m_h_help = is_helped & (u_view >= 0.25) & (u_view < 0.65)
-        m_h_luc = is_helped & (u_view >= 0.65)
+        m_no_prim = (~has_sc) & (u_view < 0.60)
+        m_no_alt = (~has_sc) & (~m_no_prim)
+        m_sc_prim = has_sc & (u_view < 0.27)
+        m_sc_alt = has_sc & (u_view >= 0.27) & (u_view < 0.45)
+        m_sc_desc = has_sc & (u_view >= 0.45) & (u_view < 0.80)
+        m_sc_word = has_sc & (u_view >= 0.80)
 
-        m_prim = m_all_prim | m_h_prim
-        m_alt = m_all_alt | m_h_alt
+        m_prim = m_no_prim | m_sc_prim
+        m_alt = m_no_alt | m_sc_alt
         if m_prim.any():
             p = torch.nonzero(m_prim, as_tuple=False).squeeze(-1)
             gi = idx[p]
@@ -713,16 +792,16 @@ def main() -> int:
             gi = idx[p]
             cap_h_cpu[p, :L_human] = alt_human_h[gi]
             cap_m_cpu[p, :L_human] = alt_human_m[gi]
-        if m_h_help.any():
-            p = torch.nonzero(m_h_help, as_tuple=False).squeeze(-1)
-            hi = idx[p]  # guaranteed < n_h_tr (1-to-1 with helped pool!)
-            cap_h_cpu[p] = helper_h[hi]
-            cap_m_cpu[p] = helper_m[hi]
-        if m_h_luc.any():
-            p = torch.nonzero(m_h_luc, as_tuple=False).squeeze(-1)
-            hi = idx[p]
-            cap_h_cpu[p] = lucia_h[hi]
-            cap_m_cpu[p] = lucia_m[hi]
+        if m_sc_desc.any():
+            p = torch.nonzero(m_sc_desc, as_tuple=False).squeeze(-1)
+            sl = sc_slots[p]
+            cap_h_cpu[p] = scene_desc_h[sl]
+            cap_m_cpu[p] = scene_desc_m[sl]
+        if m_sc_word.any():
+            p = torch.nonzero(m_sc_word, as_tuple=False).squeeze(-1)
+            sl = sc_slots[p]
+            cap_h_cpu[p, :L_word] = scene_word_h[sl]
+            cap_m_cpu[p, :L_word] = scene_word_m[sl]
 
         cap_h_dev = cap_h_cpu.to(device, dtype=comp_dtype, non_blocking=True)
         cap_m_dev = cap_m_cpu.to(device, non_blocking=True)
@@ -742,9 +821,9 @@ def main() -> int:
             cmask = torch.where(drop_c[:, None], null_dense_m[None].expand(b, -1), cap_m_dev)
             q_ph = k_ph = q_bm = k_bm = None
 
-        # Fused SceneDoc selection: active for non-dropped helped rows (70% bare pool -> all-False mask = exact 0.0 delta!)
-        active_scene = is_helped & (~drop_c_cpu) & (torch.rand((b,), generator=gen_rng) >= 0.15)
-        want_spec = active_scene & (torch.rand((b,), generator=gen_rng) < 0.30) & (idx < n_spec_tr)
+        # Fused Pentachoron SceneDoc conditioning: active on 65% of non-dropped scene-matched rows
+        active_scene = has_sc & (~drop_c_cpu) & (torch.rand((b,), generator=gen_rng) < 0.65)
+        want_spec = active_scene & (sp_slots >= 0) & (torch.rand((b,), generator=gen_rng) < 0.25)
         want_vis = active_scene & (~want_spec)
 
         se = torch.zeros((b, S_sec, cond_dim), dtype=torch.bfloat16)
@@ -754,20 +833,20 @@ def main() -> int:
         sm = torch.zeros((b, S_sec), dtype=torch.bool)
         if want_vis.any():
             vp = torch.nonzero(want_vis, as_tuple=False).squeeze(-1)
-            vi = idx[vp]
-            se[vp] = vis_bundle["section_embs"][vi]
-            ri[vp] = vis_bundle["role_ids"][vi]
-            fi[vp] = vis_bundle["facet_ids"][vi]
-            pi[vp] = vis_bundle["prov_ids"][vi]
-            sm[vp] = vis_bundle["valid_mask"][vi]
+            vs = sc_slots[vp]
+            se[vp] = vis_bundle["section_embs"][vs]
+            ri[vp] = vis_bundle["role_ids"][vs]
+            fi[vp] = vis_bundle["facet_ids"][vs]
+            pi[vp] = vis_bundle["prov_ids"][vs]
+            sm[vp] = vis_bundle["valid_mask"][vs]
         if want_spec.any():
-            sp = torch.nonzero(want_spec, as_tuple=False).squeeze(-1)
-            si = idx[sp]
-            se[sp] = spec_bundle["section_embs"][si]
-            ri[sp] = spec_bundle["role_ids"][si]
-            fi[sp] = spec_bundle["facet_ids"][si]
-            pi[sp] = spec_bundle["prov_ids"][si]
-            sm[sp] = spec_bundle["valid_mask"][si]
+            sp_p = torch.nonzero(want_spec, as_tuple=False).squeeze(-1)
+            ss = sp_slots[sp_p]
+            se[sp_p] = spec_bundle["section_embs"][ss]
+            ri[sp_p] = spec_bundle["role_ids"][ss]
+            fi[sp_p] = spec_bundle["facet_ids"][ss]
+            pi[sp_p] = spec_bundle["prov_ids"][ss]
+            sm[sp_p] = spec_bundle["valid_mask"][ss]
 
         se = se.to(device, dtype=comp_dtype, non_blocking=True)
         ri = ri.to(device, non_blocking=True)
@@ -855,7 +934,7 @@ def main() -> int:
     losses: List[float] = []
 
     print(
-        f"\n[C007 TRAIN] Joint warm-start on ALL {actual_tr:,} real COCO-{img_size} photos (helped={n_h_tr:,} @ {args.helped_mix_prob*100:.0f}%) | "
+        f"\n[C007 TRAIN] Uniform All-{actual_tr:,} COCO-{img_size} ({args.scene_source}: {n_scene_tr:,} scene docs) | "
         f"steps={steps:,}, B={bs_train} ({steps*bs_train/1e6:.2f}M img-views), lr_trunk={args.lr_trunk}, "
         f"lr_bridge_scene={args.lr_bridge_scene}, flow_shift={args.flow_shift}, grad_w={args.grad_weight}, find_p={args.find_train_prob}",
         flush=True,
@@ -894,34 +973,43 @@ def main() -> int:
         for k, sh in phema.shadows[8.0].items():
             sd[k].copy_(sh.to(sd[k].dtype))
 
-    # Val velocity MSE diagnostics on helped val slice (`n_h_va`)
+    # Val velocity MSE diagnostics on held-out eval slice (`n_ev`), INCLUDING wrong-document causal control!
     ev_gen = torch.Generator().manual_seed(20260708)
-    val_noise_h = torch.randn((n_h_va, n_tok, 128), generator=ev_gen, dtype=torch.float32)
-    val_t_h = torch.rand((n_h_va,), generator=ev_gen, dtype=torch.float32).clamp(0.02, 0.98)
+    val_noise_h = torch.randn((n_ev, n_tok, 128), generator=ev_gen, dtype=torch.float32)
+    val_t_h = torch.rand((n_ev,), generator=ev_gen, dtype=torch.float32).clamp(0.02, 0.98)
 
     @torch.no_grad()
-    def _eval_val_mse(find_on: bool, wrong_phase: bool, cb_scale: float, sc_scale: float, sf_scale: float) -> float:
+    def _eval_val_mse(
+        text_h: torch.Tensor,
+        text_m: torch.Tensor,
+        find_on: bool,
+        wrong_phase: bool,
+        cb_scale: float,
+        sc_scale: float,
+        sf_scale: float,
+        sc_slots: Optional[torch.Tensor] = None,
+    ) -> float:
         model.eval()
         mses = []
-        for s0 in range(0, n_h_va, 32):
-            s1 = min(n_h_va, s0 + 32)
-            ic = val_indices[s0:s1]
+        for s0 in range(0, n_ev, 32):
+            s1 = min(n_ev, s0 + 32)
+            ic = ev_idx[s0:s1]
             x0 = all_tokens[ic].to(device, dtype=torch.float32)
             ts = val_t_h[s0:s1].to(device)
             ns = val_noise_h[s0:s1].to(device)
-            ch, cm = _pad_to_len(human_h[ic], human_m[ic], L_dense)
+            ch, cm = _pad_to_len(text_h[s0:s1], text_m[s0:s1], L_dense)
             ch, cm = ch.to(device, dtype=comp_dtype), cm.to(device)
             fb = _assemble_multiview_find_batch(ic, ch, cm, cat_embs, query_key_ids, obj_cat_ids, phase_bank, device, wrong_phase=wrong_phase)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 sc_t = sc_m = sc_g = None
-                if sc_scale != 0.0 or sf_scale != 0.0:
-                    sl0, sl1 = n_h_tr + s0, n_h_tr + s1
+                if (sc_scale != 0.0 or sf_scale != 0.0) and sc_slots is not None:
+                    b_se, b_ri, b_fi, b_pi, b_sm = _gather_scene_bundle(vis_bundle, sc_slots[s0:s1])
                     sc_e = model.encode_scene_bundle(
-                        vis_bundle["section_embs"][sl0:sl1].to(device, dtype=comp_dtype),
-                        vis_bundle["role_ids"][sl0:sl1].to(device),
-                        vis_bundle["facet_ids"][sl0:sl1].to(device),
-                        vis_bundle["prov_ids"][sl0:sl1].to(device),
-                        vis_bundle["valid_mask"][sl0:sl1].to(device),
+                        b_se.to(device, dtype=comp_dtype),
+                        b_ri.to(device),
+                        b_fi.to(device),
+                        b_pi.to(device),
+                        b_sm.to(device),
                     )
                     sc_t, sc_m, sc_g = sc_e.scene_tokens, sc_e.scene_mask, sc_e.scene_global
                 r = model.rectified_flow_loss(
@@ -936,37 +1024,43 @@ def main() -> int:
         return round(float(np.mean(mses)), 5)
 
     val_diag = {
-        "human_find_on_bare": _eval_val_mse(True, False, 1.0, 0.0, 0.0),
-        "human_find_on_fused_scene": _eval_val_mse(True, False, 1.0, 1.0, 1.0),
-        "human_find_on_scene_no_bridge_fusion": _eval_val_mse(True, False, 1.0, 1.0, 0.0),
-        "human_find_on_bridge_off": _eval_val_mse(True, False, 0.0, 0.0, 0.0),
-        "human_find_off": _eval_val_mse(False, False, 1.0, 0.0, 0.0),
-        "human_wrong_phase": _eval_val_mse(True, True, 1.0, 0.0, 0.0),
+        "human_find_on_bare": _eval_val_mse(ev_human_h, ev_human_m, True, False, 1.0, 0.0, 0.0, None),
+        "human_find_on_fused_scene": _eval_val_mse(ev_human_h, ev_human_m, True, False, 1.0, 1.0, 1.0, ev_vis_slots),
+        "human_find_on_wrong_doc": _eval_val_mse(ev_human_h, ev_human_m, True, False, 1.0, 1.0, 1.0, ev_vis_slots_wrong),
+        "human_find_on_scene_no_bridge_fusion": _eval_val_mse(ev_human_h, ev_human_m, True, False, 1.0, 1.0, 0.0, ev_vis_slots),
+        "scene_desc_main_find_on": _eval_val_mse(ev_scene_desc_h, ev_scene_desc_m, True, False, 1.0, 0.0, 0.0, None),
+        "human_find_on_bridge_off": _eval_val_mse(ev_human_h, ev_human_m, True, False, 0.0, 0.0, 0.0, None),
+        "human_find_off": _eval_val_mse(ev_human_h, ev_human_m, False, False, 1.0, 0.0, 0.0, None),
+        "human_wrong_phase": _eval_val_mse(ev_human_h, ev_human_m, True, True, 1.0, 0.0, 0.0, None),
     }
     print(f"[C007 VAL MSE DIAGNOSTICS] {json.dumps(val_diag)}", flush=True)
 
-    # 7. Sample 10-condition N=256 ablation + full COCO-5k latents BEFORE moving model to CPU!
-    print(f"\n[C007 EVAL] Sampling 10 conditions + shifted grounding control ({n_ev} x {img_size}px, {ode_steps}-step Midpoint)...", flush=True)
+    # 7. Sample 11-condition N=256 ablation (including wrong-document causal control + main-text Lucia doc) + full COCO-5k!
+    print(f"\n[C007 EVAL] Sampling 11 conditions + wrong-doc & shifted controls ({n_ev} x {img_size}px, {ode_steps}-step Midpoint)...", flush=True)
     lat_shuf_cfg5 = _sample_ev_cond(ev_shuf_human_h, ev_shuf_human_m, cfg_scale=5.0, find_on=False, scene_src=None, scene_scale=0.0)
     lat_bare_cfg3 = _sample_ev_cond(ev_human_h, ev_human_m, cfg_scale=3.0, find_on=True, scene_src=None, scene_scale=0.0)
     lat_bare_cfg5 = _sample_ev_cond(ev_human_h, ev_human_m, cfg_scale=5.0, find_on=True, scene_src=None, scene_scale=0.0)
     lat_0bbox_cfg5 = _sample_ev_cond(ev_human_h, ev_human_m, cfg_scale=5.0, find_on=False, scene_src=None, scene_scale=0.0)
-    lat_helper_cfg5 = _sample_ev_cond(ev_helper_h, ev_helper_m, cfg_scale=5.0, find_on=True, scene_src=None, scene_scale=0.0)
+    lat_scene_main_cfg5 = _sample_ev_cond(ev_scene_desc_h, ev_scene_desc_m, cfg_scale=5.0, find_on=True, scene_src=None, scene_scale=0.0)
     lat_vis_fused_cfg5 = _sample_ev_cond(
         ev_human_h, ev_human_m, cfg_scale=5.0, find_on=True,
-        scene_src=vis_bundle, scene_loc_offset=n_h_tr, scene_scale=1.0, scene_fusion_scale=1.0,
+        scene_src=vis_bundle, scene_slots=ev_vis_slots, scene_scale=1.0, scene_fusion_scale=1.0,
+    )
+    lat_vis_wrong_doc_cfg5 = _sample_ev_cond(
+        ev_human_h, ev_human_m, cfg_scale=5.0, find_on=True,
+        scene_src=vis_bundle, scene_slots=ev_vis_slots_wrong, scene_scale=1.0, scene_fusion_scale=1.0,
     )
     lat_vis_nofuse_cfg5 = _sample_ev_cond(
         ev_human_h, ev_human_m, cfg_scale=5.0, find_on=True,
-        scene_src=vis_bundle, scene_loc_offset=n_h_tr, scene_scale=1.0, scene_fusion_scale=0.0,
+        scene_src=vis_bundle, scene_slots=ev_vis_slots, scene_scale=1.0, scene_fusion_scale=0.0,
     )
     lat_spec_find_cfg5 = _sample_ev_cond(
         ev_human_h, ev_human_m, cfg_scale=5.0, find_on=True,
-        scene_src=spec_bundle, scene_loc_offset=n_spec_tr, scene_scale=1.0, scene_fusion_scale=1.0,
+        scene_src=spec_bundle, scene_slots=ev_spec_slots, scene_scale=1.0, scene_fusion_scale=1.0,
     )
     lat_spec_0bbox_cfg5 = _sample_ev_cond(
         ev_human_h, ev_human_m, cfg_scale=5.0, find_on=False,
-        scene_src=spec_bundle, scene_loc_offset=n_spec_tr, scene_scale=1.0, scene_fusion_scale=1.0,
+        scene_src=spec_bundle, scene_slots=ev_spec_slots, scene_scale=1.0, scene_fusion_scale=1.0,
     )
     lat_wrong_cfg5 = _sample_ev_cond(ev_human_h, ev_human_m, cfg_scale=5.0, find_on=True, wrong_phase=True, scene_src=None, scene_scale=0.0)
 
@@ -990,15 +1084,20 @@ def main() -> int:
         coco5k_lats["bare_cfg5"] = _sample_coco5k_latents(find_on=True, cfg_scale=5.0, batch_s=coco5k_bs)
         coco5k_lats["zero_bbox_cfg5"] = _sample_coco5k_latents(find_on=False, cfg_scale=5.0, batch_s=coco5k_bs)
 
-    # Move DiT to CPU so VAE + Inception + CLIP have the full GPU cleanly
+    # Move DiT to CPU so VAE + Inception + CLIP + Detectors have the full GPU cleanly
     model.to("cpu")
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
     vae = Flux2VAEWrapper(device=device)
     real_val_u8 = val_images_uint8[:n_ev]
-    ev_human_caps = [primary_human_captions[int(i)] for i in ev_idx]
-    all_val_human_caps = [primary_human_captions[int(i)] for i in val_indices]
+    ev_human_caps = [primary_human_captions[int(i)] for i in ev_idx.tolist()]
+    ev_own_scene_caps = [
+        scene_captions_list[int(s)] if (int(s) >= 0 and int(s) < len(scene_captions_list)) else primary_human_captions[int(gi)]
+        for gi, s in zip(ev_idx.tolist(), ev_vis_slots.tolist())
+    ]
+    ev_wrong_scene_caps = [ev_own_scene_caps[(i - 1) % n_ev] for i in range(n_ev)]
+    all_val_human_caps = [primary_human_captions[int(i)] for i in val_indices.tolist()]
 
     def _dec(lat: torch.Tensor) -> torch.Tensor:
         return vae.decode_latents_uint8(lat.float(), batch_size=16)
@@ -1009,8 +1108,9 @@ def main() -> int:
         "bare_cfg3": _dec(lat_bare_cfg3),
         "bare_cfg5": _dec(lat_bare_cfg5),
         "zero_bbox_cfg5": _dec(lat_0bbox_cfg5),
-        "helper_cap_cfg5": _dec(lat_helper_cfg5),
+        "scene_desc_main_cfg5": _dec(lat_scene_main_cfg5),
         "vis_fused_cfg5": _dec(lat_vis_fused_cfg5),
+        "vis_wrong_doc_cfg5": _dec(lat_vis_wrong_doc_cfg5),
         "vis_nofuse_cfg5": _dec(lat_vis_nofuse_cfg5),
         "spec_find_cfg5": _dec(lat_spec_find_cfg5),
         "spec_0bbox_cfg5": _dec(lat_spec_0bbox_cfg5),
@@ -1029,7 +1129,8 @@ def main() -> int:
     def _ext(u8: torch.Tensor) -> torch.Tensor:
         return torch.cat([inc(u8[i : i + 32]).float().cpu() for i in range(0, u8.shape[0], 32)], dim=0)
 
-    f_real_ev = val_inception_features[:n_ev] if val_inception_features is not None else _ext(real_val_u8)
+    ev_val_local_idx = (ev_idx - actual_tr).long()
+    f_real_ev = val_inception_features[ev_val_local_idx] if val_inception_features is not None else _ext(real_val_u8)
     mu_r_ev, sig_r_ev = gaussian_stats(f_real_ev)
     ksub_ev = min(120, n_ev)
     metrics_by_cond: Dict[str, Dict[str, Any]] = {}
@@ -1044,6 +1145,46 @@ def main() -> int:
         metrics_by_cond[k]["clip_score"] = round(float(judge.clip_score(im_u8, ev_human_caps)["mean"]), 3)
         metrics_by_cond[k]["caption_grounding"] = round(float(judge.paired_grounding(im_u8, imgs_shuf, real_val_u8)["mean"]), 4)
         print(f"  [METRIC:N={n_ev}:{k}] {metrics_by_cond[k]}", flush=True)
+
+    # 7c. Better Lucia Scene Causal Control + Per-Box Object Detector + Crop CLIP + 17-Keypoint Pose Audit!
+    ev_gt_boxes: List[List[Tuple[float, float, float, float]]] = []
+    ev_gt_names: List[List[str]] = []
+    for gi in ev_idx.tolist():
+        cids = obj_cat_ids[int(gi)].tolist()
+        bbs = bboxes_norm[int(gi)].tolist()
+        r_b: List[Tuple[float, float, float, float]] = []
+        r_n: List[str] = []
+        for cid, bb in zip(cids, bbs):
+            if int(cid) >= 0:
+                r_b.append((float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])))
+                r_n.append(cat_names[int(cid)] if 0 <= int(cid) < len(cat_names) else "object")
+        ev_gt_boxes.append(r_b)
+        ev_gt_names.append(r_n)
+
+    audit_conds = {
+        "real_gt": real_val_u8,
+        "step0_c006": imgs["step0_c006"],
+        "bare_cfg5": imgs["bare_cfg5"],
+        "zero_bbox_cfg5": imgs["zero_bbox_cfg5"],
+        "scene_desc_main_cfg5": imgs["scene_desc_main_cfg5"],
+        "vis_fused_cfg5": imgs["vis_fused_cfg5"],
+        "vis_wrong_doc_cfg5": imgs["vis_wrong_doc_cfg5"],
+        "spec_0bbox_cfg5": imgs["spec_0bbox_cfg5"],
+        "wrong_phase_cfg5": imgs["wrong_phase_cfg5"],
+    }
+    print(f"\n[C007 LUCIA AUDIT] Running wrong-doc causal control + per-box detector/crop CLIP + 17-kpt pose audit on N={n_ev}...", flush=True)
+    lucia_scene_audit = evaluate_lucia_scene_and_anatomy(
+        audit_conds,
+        human_captions=ev_human_caps,
+        own_scene_captions=ev_own_scene_caps,
+        wrong_scene_captions=ev_wrong_scene_caps,
+        gt_boxes_norm_list=ev_gt_boxes,
+        gt_cat_names_list=ev_gt_names,
+        judge=judge,
+        device=device,
+        right_doc_key="vis_fused_cfg5",
+        run_detectors=(not args.skip_detectors),
+    )
 
     # Streaming full COCO-5k decode -> Inception + CLIP (chunked 64 images at a time -> <50 MB peak RAM!)
     eval_coco5k: Dict[str, Dict[str, Any]] = {}
@@ -1085,7 +1226,7 @@ def main() -> int:
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    # Save 3 crisp column-labeled 512px comparison grids
+    # Save 4 crisp column-labeled 512px comparison grids (including Wrong-Doc Causal Control!)
     k_vis = min(6, n_ev)
     row_lbls = [f"Val #{i + 1}" for i in range(k_vis)]
 
@@ -1096,28 +1237,42 @@ def main() -> int:
             "Real COCO-512\n(Ground Truth)",
             "Step-0 C006\n(Template-Trained)",
             "C007 Human Cap\n+ GT Boxes (CFG=5)",
-            "C007 Helper Cap\n+ GT Boxes (CFG=5)",
+            "C007 Lucia Main\nDesc + GT (CFG=5)",
             "C007 Fused Scene\n+ GT Boxes (CFG=5)",
         ],
-        columns=[real_val_u8[:k_vis], imgs["step0_c006"][:k_vis], imgs["bare_cfg5"][:k_vis], imgs["helper_cap_cfg5"][:k_vis], imgs["vis_fused_cfg5"][:k_vis]],
+        columns=[real_val_u8[:k_vis], imgs["step0_c006"][:k_vis], imgs["bare_cfg5"][:k_vis], imgs["scene_desc_main_cfg5"][:k_vis], imgs["vis_fused_cfg5"][:k_vis]],
         row_labels=row_lbls,
-        title="C007: All-92.6k Real Captions + 12k Apache-2.0 Helped-Look vs Step-0 C006 (512x512)",
+        title="C007: All-92.6k Real Captions + 58.5k Lucia Scene Docs vs Step-0 C006 (512x512)",
     )
     g2 = save_labeled_comparison_grid(
+        None,
+        out_dir / "c007_wrong_doc_causal_control.png",
+        col_labels=[
+            "Real COCO-512\n(Ground Truth)",
+            "C007 Human+GT\n(No Scene Doc)",
+            "C007 RIGHT Doc\n(Matched Lucia)",
+            "C007 WRONG Doc\n(Photo i-1 Lucia)",
+            "Bridge Fusion OFF\n(Sidecar Only)",
+        ],
+        columns=[real_val_u8[:k_vis], imgs["bare_cfg5"][:k_vis], imgs["vis_fused_cfg5"][:k_vis], imgs["vis_wrong_doc_cfg5"][:k_vis], imgs["vis_nofuse_cfg5"][:k_vis]],
+        row_labels=row_lbls,
+        title="C007: Lucia Scene Wrong-Document Causal Control & Fused Bridge Ablation (512x512, CFG=5.0)",
+    )
+    g3 = save_labeled_comparison_grid(
         None,
         out_dir / "c007_fused_bridge_and_spec_t2i.png",
         col_labels=[
             "Real COCO-512\n(Ground Truth)",
-            "Fused Bridge ON\n(Helped VISION)",
-            "Bridge Fusion OFF\n(Sidecar Only)",
+            "Fused Bridge ON\n(Val Lucia Doc)",
+            "Lucia Main Text\n(Describing Doc)",
             "SPEC_T2I + GT Box\n(0 Img, Prompt Only)",
             "SPEC_T2I 0-BBox\n(0 Img, 0 Box T2I)",
         ],
-        columns=[real_val_u8[:k_vis], imgs["vis_fused_cfg5"][:k_vis], imgs["vis_nofuse_cfg5"][:k_vis], imgs["spec_find_cfg5"][:k_vis], imgs["spec_0bbox_cfg5"][:k_vis]],
+        columns=[real_val_u8[:k_vis], imgs["vis_fused_cfg5"][:k_vis], imgs["scene_desc_main_cfg5"][:k_vis], imgs["spec_find_cfg5"][:k_vis], imgs["spec_0bbox_cfg5"][:k_vis]],
         row_labels=row_lbls,
-        title="C007: T5-Free Fused Scene-Solidified Bridge Ablation & Picture-Free SPEC_T2I (512x512, CFG=5.0)",
+        title="C007: T5-Free Lucia Scene Conditioning & Picture-Free SPEC_T2I (512x512, CFG=5.0)",
     )
-    g3 = save_labeled_comparison_grid(
+    g4 = save_labeled_comparison_grid(
         None,
         out_dir / "c007_find_grounding_and_modes.png",
         col_labels=[
@@ -1133,7 +1288,9 @@ def main() -> int:
     )
 
     receipt: Dict[str, Any] = {
-        "campaign": "C007_all92k_helped_coco512_fused_bridge",
+        "campaign": "C007_all92k_recaptioned_coco512_fused_bridge",
+        "scene_source": args.scene_source,
+        "recaptioned_repo": args.recaptioned_repo if args.scene_source == "recaptioned" else None,
         "smoke": bool(args.smoke),
         "gpu": gpu_name,
         "vram_gb": round(vram_gb, 1),
@@ -1146,10 +1303,10 @@ def main() -> int:
         "grid_size": grid,
         "n_train": actual_tr,
         "n_val": actual_va,
-        "n_helped_train": n_h_tr,
-        "n_helped_val": n_h_va,
+        "n_scene_train": n_scene_tr,
+        "n_scene_val": n_scene_va,
+        "eval_slice_n": n_ev,
         "spec_n_train": n_spec_tr,
-        "helped_mix_prob": float(args.helped_mix_prob),
         "lucia_depth": args.lucia_depth,
         "lucia_well_formed_rate": data["lucia_well_formed_rate"],
         "steps": steps,
@@ -1161,6 +1318,7 @@ def main() -> int:
         "grad_weight": args.grad_weight,
         "find_train_prob": args.find_train_prob,
         "grad_ckpt": bool(model.gradient_checkpointing),
+        "compile": bool(use_compile),
         "target_b_probe": target_b_probe,
         "params_total": n_total_params,
         "params_bridge": n_bridge_params,
@@ -1178,16 +1336,25 @@ def main() -> int:
             "c007_fused_scene": vae_u_fused,
         },
         "eval_cfg_modes": metrics_by_cond,
+        "lucia_scene_audit": lucia_scene_audit,
         "eval_coco5k": eval_coco5k,
         "eval": {
             "fid_cfg3": metrics_by_cond["bare_cfg5"]["fid"],
             "kid_cfg3": metrics_by_cond["bare_cfg5"]["kid_mean"],
             "clip_cfg3": metrics_by_cond["bare_cfg5"]["clip_score"],
             "grounding_cfg3": metrics_by_cond["bare_cfg5"]["caption_grounding"],
+            "fid_scene_off": metrics_by_cond["bare_cfg5"]["fid"],
+            "kid_scene_off": metrics_by_cond["bare_cfg5"]["kid_mean"],
+            "clip_scene_off": metrics_by_cond["bare_cfg5"]["clip_score"],
+            "grounding_scene_off": metrics_by_cond["bare_cfg5"]["caption_grounding"],
             "fid_vision_on": metrics_by_cond["vis_fused_cfg5"]["fid"],
             "kid_vision_on": metrics_by_cond["vis_fused_cfg5"]["kid_mean"],
             "clip_vision_on": metrics_by_cond["vis_fused_cfg5"]["clip_score"],
             "grounding_vision_on": metrics_by_cond["vis_fused_cfg5"]["caption_grounding"],
+            "fid_wrong_doc": metrics_by_cond["vis_wrong_doc_cfg5"]["fid"],
+            "kid_wrong_doc": metrics_by_cond["vis_wrong_doc_cfg5"]["kid_mean"],
+            "clip_wrong_doc": metrics_by_cond["vis_wrong_doc_cfg5"]["clip_score"],
+            "grounding_wrong_doc": metrics_by_cond["vis_wrong_doc_cfg5"]["caption_grounding"],
             "fid_spec_t2i": metrics_by_cond["spec_0bbox_cfg5"]["fid"],
             "kid_spec_t2i": metrics_by_cond["spec_0bbox_cfg5"]["kid_mean"],
             "clip_spec_t2i": metrics_by_cond["spec_0bbox_cfg5"]["clip_score"],
@@ -1204,7 +1371,7 @@ def main() -> int:
             "clip_wrong_phase": metrics_by_cond["wrong_phase_cfg5"]["clip_score"],
             "grounding_wrong_phase": metrics_by_cond["wrong_phase_cfg5"]["caption_grounding"],
         },
-        "images": [g1, g2, g3, vae_chart_path],
+        "images": [g1, g2, g3, g4, vae_chart_path],
         "helped_jsonl": str(data["jsonl_path"]),
     }
 
@@ -1218,7 +1385,7 @@ def main() -> int:
         active_objects=8,
         receipt=receipt,
         repo_id=args.hf_repo,
-        image_files=[g1, g2, g3, vae_chart_path],
+        image_files=[g1, g2, g3, g4, vae_chart_path],
         vae_id=FLUX2_VAE_ID,
         text_encoder_id=base_meta["text_encoder_id"],
         lora_adapter_id=base_meta["lora_adapter_id"],
@@ -1238,7 +1405,7 @@ def main() -> int:
 
     if args.push_hf and not args.smoke:
         upload_hf_automodel(hf_dir, args.hf_repo)
-        if not data.get("banked_dataset_url"):
+        if args.dataset_hf_repo and (not data.get("banked_dataset_url")) and ds_dir.exists():
             from huggingface_hub import HfApi
             api = HfApi()
             api.create_repo(args.dataset_hf_repo, repo_type="dataset", exist_ok=True)

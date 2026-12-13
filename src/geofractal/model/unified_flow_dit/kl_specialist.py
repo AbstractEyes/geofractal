@@ -2,14 +2,12 @@
 Frozen-Trunk Zero-Born Specialist Blocks, Composable Velocity Sliders & Off-Domain Abstention
 =============================================================================================
 
-Implements audited frozen-trunk modularity primitives for AbstractEyes/geofractal:
-  - Off-domain KL / Girsanov velocity abstention for frozen-trunk specialists
-    (22-27x drift reduction, 0.000 takeover across model bases).
-  - Pillar 3 & 4: Zero-born E10 residual blocks (weight=0 AND bias=0 output projection +
-                  explicit code-path skip -> bit-exact 0.0 toggle parity) and composable
-                  rank-r velocity sliders (e050-e053).
-  - Law D: Explicit effective-step-scale inspection preventing RelayPatch2D-style 21x LR
-           mismatches.
+Implements frozen-trunk modularity primitives for AbstractEyes/geofractal:
+  - Off-domain KL / Girsanov velocity abstention for frozen-trunk specialists.
+  - Zero-born residual specialist blocks (weight=0 AND bias=0 output projection +
+    explicit code-path skip -> bit-exact 0.0 toggle parity) and composable
+    rank-r velocity sliders.
+  - Explicit effective-step-scale inspection preventing hidden gate damping mismatches.
 """
 
 from __future__ import annotations
@@ -25,13 +23,13 @@ from .rotary_find import RMSNorm, UnitCarrierRotaryFindCrossAttention
 
 
 class ZeroBornSpecialistBlock(nn.Module):
-    """Frozen-trunk specialist residual block (E10 / F10 audited).
+    """Frozen-trunk zero-born specialist residual block.
 
     Guarantees:
       1. Bit-exact 0.0 output delta at initialization (both weight AND bias zero-initialized).
       2. Bit-exact 0.0 toggle via explicit code-path skip when `enabled=False`.
-      3. No hidden sigmoid(-3.0) damping trap: output scale is unit (1.0) so optimizer LR
-         equals the real effective step size (Law D parity).
+      3. No hidden gate damping: output scale is unit (1.0) so optimizer LR
+         equals the real effective step size.
       4. Optional explicit Unit-Carrier Rotary FIND cross-attention for specialist conditioning.
     """
 
@@ -75,7 +73,7 @@ class ZeroBornSpecialistBlock(nn.Module):
             self.find_attn = None
 
     def effective_step_scale(self) -> float:
-        """Law D audit helper: confirms no hidden gate damping shrinks effective LR."""
+        """Audit helper: confirms no hidden gate damping shrinks effective LR."""
         return 1.0
 
     def forward(
@@ -120,7 +118,7 @@ class ZeroBornSpecialistBlock(nn.Module):
 
 
 class ComposableVelocitySlider(nn.Module):
-    """Lightweight rank-r zero-born directional slider (e050-e053 lineage).
+    """Lightweight rank-r zero-born directional slider.
 
     Born exact zero (`B = 0`), supports continuous strength `alpha` and bit-exact skip at `alpha == 0`.
     """
@@ -156,7 +154,7 @@ def off_domain_kl_abstention_loss(
     off_domain_mask: torch.Tensor,
     lambda_kl: float = 2.0,
 ) -> torch.Tensor:
-    """Discrete off-domain KL abstention penalty (Beatrix / Lucia v1.2 Bedrock Pillar 1).
+    """Discrete off-domain KL abstention penalty.
 
     Computes `lambda_kl * E_{off_domain}[ KL(softmax(base) || softmax(adapted)) ]` in fp32.
     """
@@ -209,7 +207,7 @@ def partition_scoped_weight_decay(
     model: nn.Module,
     wd_matrix: float = 0.1,
 ) -> Tuple[list, list, Dict[str, list]]:
-    """Audited F12 parameter partition (canon/final_layer_direction.md, 175/177 wins):
+    """Scoped matrix weight-decay parameter partition:
       - `wd = wd_matrix` on 2D+ linear transport & readout matrices.
       - `wd = 0.0` on embeddings, codebooks, norms, biases, gains, scales, and gates.
     """

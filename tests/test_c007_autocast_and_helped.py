@@ -317,3 +317,146 @@ def test_gradient_checkpointing_with_scene_conditioners_and_fusers():
             assert torch.isfinite(p2.grad).all(), f"Non-finite checkpointed grad for {n2}"
             assert torch.allclose(p1.grad, p2.grad, atol=1e-4, rtol=1e-3), f"Grad mismatch for {n2}"
 
+
+def test_describing_scene_text_and_dataset_license_hygiene(tmp_path):
+    """Verify DESCRIBING_STEPS filtering and default cc-by-nc-sa-4.0 dataset banking hygiene."""
+    from geofractal.model.unified_flow_dit.helped_caption_pipeline import (
+        _bank_helped_dataset_to_hf,
+        build_describing_scene_text,
+    )
+    from geofractal.model.unified_flow_dit.lucia_scene import LuciaSceneDocument
+
+    sample_row = {
+        "depth": "medium",
+        "thoughts": [
+            {"step": "see", "text": "One horse stands near a wooden fence."},
+            {"step": "color", "text": "Warm chestnut coat against a golden sky."},
+            {"step": "mood", "text": "A wistful mood lingers across the meadow."},
+            {"step": "story", "text": "The rider stepped away moments earlier."},
+            {"step": "place", "text": "The horse stands centered in the foreground."},
+        ],
+        "wordings": {
+            "caption": "A solitary chestnut horse stands by a fence at dusk.",
+            "prompt": "chestnut horse, wooden fence, golden sky",
+        },
+        "questions": [
+            {"key": "thing name", "value": "horse", "needs": "record"},
+            {"key": "shot focus", "value": "unknown", "needs": "unknown"},
+        ],
+    }
+    doc = LuciaSceneDocument.from_dataset_row(sample_row)
+    desc = build_describing_scene_text(doc)
+    assert "wooden fence" in desc
+    assert "chestnut coat" in desc
+    assert "centered in the foreground" in desc
+    assert "wistful mood" not in desc
+    assert "rider stepped away" not in desc
+
+    # Verify default dataset card writes cc-by-nc-sa-4.0 (never public apache-2.0)
+    jl = tmp_path / "sample.jsonl"
+    jl.write_text('{"image_id": 1}\n', encoding="utf-8")
+    ds_out = tmp_path / "repo"
+    _bank_helped_dataset_to_hf(jl, ds_out, "", 10, 2, 1.0, "lucia_2b_v12")
+    readme = (ds_out / "README.md").read_text(encoding="utf-8")
+    assert "license: cc-by-nc-sa-4.0" in readme
+    assert "license: apache-2.0" not in readme
+
+
+def test_lucia_eval_audit_box_iou_pose_and_wrong_doc():
+    """Verify per-box detector scoring, 17-keypoint pose anatomy sanity, and wrong-doc causal steering."""
+    import numpy as np
+    from geofractal.model.unified_flow_dit.lucia_eval_audit import (
+        box_iou_xyxy,
+        evaluate_lucia_scene_and_anatomy,
+        normalize_coco_category_name,
+        score_detections_against_gt,
+        score_person_pose_anatomy,
+    )
+
+    assert normalize_coco_category_name("Aeroplane") == "airplane"
+    assert abs(box_iou_xyxy((0.0, 0.0, 0.5, 0.5), (0.0, 0.0, 0.5, 0.5)) - 1.0) < 1e-6
+    assert abs(box_iou_xyxy((0.0, 0.0, 0.5, 0.5), (0.5, 0.5, 1.0, 1.0))) < 1e-6
+
+    det = score_detections_against_gt(
+        det_boxes_norm=[(0.1, 0.1, 0.5, 0.5), (0.6, 0.6, 0.9, 0.9)],
+        det_names=["person", "sofa"],
+        det_scores=[0.95, 0.85],
+        gt_boxes_norm=[(0.1, 0.1, 0.5, 0.5), (0.6, 0.6, 0.9, 0.9)],
+        gt_names=["person", "couch"],
+    )
+    assert det["hits"] == 2.0 and det["iou50_hits"] == 2.0 and det["count_err"] == 0.0
+
+    # Pose sanity: valid person vs faceless person vs overlapping duplicate
+    k_valid = np.zeros((1, 17, 3), dtype=np.float32)
+    k_valid[0, [0, 1, 2], :] = [[50, 20, 2], [45, 18, 2], [55, 18, 2]]  # face at y~19
+    k_valid[0, [5, 6], :] = [[35, 45, 2], [65, 45, 2]]                 # shoulders at y=45
+    r_ok = score_person_pose_anatomy([(20, 10, 80, 160)], [0.95], k_valid)
+    assert r_ok["n_valid"] == 1.0 and r_ok["has_dup_overlap"] == 0.0
+
+    k_faceless = k_valid.copy()
+    k_faceless[0, [0, 1, 2, 3, 4], 2] = 0.0  # missing face keypoints
+    r_bad = score_person_pose_anatomy([(20, 10, 80, 160)], [0.95], k_faceless)
+    assert r_bad["n_valid"] == 0.0
+
+    r_dup = score_person_pose_anatomy([(20, 10, 80, 160), (25, 12, 82, 158)], [0.95, 0.88], np.concatenate([k_valid, k_valid], axis=0))
+    assert r_dup["has_dup_overlap"] == 1.0
+
+    # Mock ClipJudge proving wrong-doc selectivity & pixel L1 tracking
+    class _MockJudge:
+        def embed_texts(self, texts):
+            out = []
+            for t in texts:
+                if "red" in t:
+                    out.append([1.0, 0.0, 0.0, 0.0])
+                elif "blue" in t:
+                    out.append([0.0, 1.0, 0.0, 0.0])
+                else:
+                    out.append([0.0, 0.0, 1.0, 0.0])
+            return torch.tensor(out, dtype=torch.float32)
+
+        def embed_images(self, imgs_u8):
+            r = imgs_u8[:, 0].float().mean(dim=(1, 2))
+            b = imgs_u8[:, 2].float().mean(dim=(1, 2))
+            z = torch.zeros_like(r)
+            return torch.stack([r, b, z, z], dim=-1) + 1e-4
+
+    im_right = torch.zeros((2, 3, 64, 64), dtype=torch.uint8)
+    im_right[0, 0] = 250  # red image for prompt 0
+    im_right[1, 2] = 250  # blue image for prompt 1
+    im_wrong = im_right.roll(shifts=1, dims=0)
+
+    res = evaluate_lucia_scene_and_anatomy(
+        {"vis_fused_cfg5": im_right, "vis_wrong_doc_cfg5": im_wrong},
+        human_captions=["a red car", "a blue boat"],
+        own_scene_captions=["a red car", "a blue boat"],
+        wrong_scene_captions=["a blue boat", "a red car"],
+        gt_boxes_norm_list=[[(0.1, 0.1, 0.9, 0.9)], [(0.1, 0.1, 0.9, 0.9)]],
+        gt_cat_names_list=[["car"], ["boat"]],
+        judge=_MockJudge(),
+        device=torch.device("cpu"),
+        run_detectors=False,
+    )
+    assert res["vis_fused_cfg5"]["scene_selectivity_margin"] > 90.0
+    assert res["vis_wrong_doc_cfg5"]["clip_wrong_doc"] > res["vis_fused_cfg5"]["clip_wrong_doc"]
+    assert res["vis_wrong_doc_cfg5"]["pixel_l1_vs_right_doc"] > 100.0
+
+
+def test_hf_export_example_uses_single_space_uncond_and_dynamic_res():
+    """Verify hf_export.py fixes Qwen3.5 empty-string crash and dynamic 512px labels."""
+    from geofractal.model.unified_flow_dit.hf_export import _build_real_image_example_script
+
+    script = _build_real_image_example_script(
+        "AbstractPhil/test-coco512",
+        {
+            "vae_id": "black-forest-labs/FLUX.2-klein-4B",
+            "text_encoder_id": "Qwen/Qwen3.5-2B",
+            "lora_adapter_id": "AbstractPhil/qwen3.5-2b-think-symbolic-image",
+            "grid_size": 32,
+            "latent_patch_size": 2,
+        },
+    )
+    assert 'encode_prompts([" "] * len(prompts))' in script
+    assert 'encode_prompts([""]' not in script
+    assert "512x512" in script
+
+

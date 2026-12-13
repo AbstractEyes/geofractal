@@ -5,10 +5,9 @@ Turn-Key Training & Compositional Evaluation Harness for UnifiedFlowDiT
 Two-stage scientific-method pipeline ready for RTX 4090 / RunPod GPU (and fast CPU --smoke):
   - Stage 1: Train uniform Rectified Flow DiT trunk (GoldenIrrational + Alternating Hybrid
              Chordal/Softmax + Explicit Unit-Carrier Rotary FIND) on a multi-object spatial
-             layout benchmark (4-9 objects bound to explicit grid cells — the exact failure
-             mode where frozen Lucia 2B scored 0.20-0.40) using linear x0 structural loss,
-             Audited F12 Scoped Matrix AdamW, and Post-Hoc EMA (pHEMA, g=4/8/16).
-  - Stage 2: Freeze trunk, verify exact 0.0 zero-birth, attach zero-born E10 specialist(s),
+             layout benchmark (4-9 objects bound to explicit grid cells) using linear x0 weighting,
+             Scoped Matrix AdamW, and Post-Hoc EMA (pHEMA, g=4/8/16).
+  - Stage 2: Freeze trunk, verify exact 0.0 zero-birth, attach zero-born specialist(s),
              and train WITH off-domain flow-KL abstention (plus a matched NO-ABSTENTION
              failing control) to prove in-domain adaptation + near-zero off-domain drift +
              exact 0.0 code-path skip toggle.

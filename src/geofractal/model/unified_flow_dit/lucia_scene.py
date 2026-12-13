@@ -21,11 +21,11 @@ T5) structurally cannot perform:
      specification/prompt when no image is given), and extracts exact character-span-aligned
      penultimate hidden states per parsed section in ONE forward pass (zero BOS dilution).
   3. `LuciaSceneDocumentEncoder`: compact (~4M-param) 2-layer bidirectional Transformer with
-     QK-norm + strict fp32 SDPA (F18), role/facet/provenance embeddings, `[unknown]` abstention
+     QK-norm + strict fp32 SDPA, role/facet/provenance embeddings, `[unknown]` abstention
      masking, 5 learned Pentachoron Facet summary tokens, and `compose_facets` for independent
      cross-scene facet swapping (e.g., Scene A's `ENTITY+LAYOUT` + Scene B's `OPTICS+AFFECT`).
   4. `ZeroBornSceneConditioningBlock`: zero-born secondary cross-attention + global scene
-     modulation attachable to `UnifiedFlowDiT` with bit-exact 0.0 birth & toggle-off parity (F3).
+     modulation attachable to `UnifiedFlowDiT` with bit-exact 0.0 birth & toggle-off parity.
 """
 
 from __future__ import annotations
@@ -899,7 +899,7 @@ class LuciaSceneEncoding:
 
 
 class _BidirectionalSceneBlock(nn.Module):
-    """Pre-RMSNorm bidirectional self-attention block with QK-norm + strict fp32 SDPA (F18)."""
+    """Pre-RMSNorm bidirectional self-attention block with QK-norm + strict fp32 SDPA."""
 
     def __init__(self, dim: int, num_heads: int = 8, mlp_ratio: float = 2.0):
         super().__init__()
@@ -946,7 +946,7 @@ class _BidirectionalSceneBlock(nn.Module):
 class LuciaSceneDocumentEncoder(nn.Module):
     """Compact bidirectional document encoder tailored to Lucia v1.2's 16-step symbolic-image grammar.
 
-    Fixes the two causal-LLM multi-object bottlenecks identified in C003 (`M012`):
+    Addresses causal-LLM multi-object conditioning bottlenecks:
       1. Full bidirectional cross-step contextualization across `see`, `place`, `relate`, `light`,
          `colour`, `mood`, `tags`, and grounded `[record]`/`[chain]` Q&A facts.
       2. Explicit epistemic abstention: `[unknown]` entries are hard-masked to 0.0 so uncertainty
@@ -966,7 +966,7 @@ class LuciaSceneDocumentEncoder(nn.Module):
         self.in_norm = RMSNorm(config.input_dim)
         self.in_proj = nn.Linear(config.input_dim, D, bias=False)
 
-        # Named with `_emb` / `_gate` so F12 `partition_scoped_weight_decay` keeps wd = 0.0
+        # Named with `_emb` / `_gate` so `partition_scoped_weight_decay` keeps wd = 0.0
         self.role_emb = nn.Embedding(config.num_roles, D)
         self.facet_emb = nn.Embedding(config.num_facets, D)
         self.prov_emb = nn.Embedding(config.num_provenances, D)
@@ -1204,13 +1204,13 @@ class LuciaSceneDocumentEncoder(nn.Module):
 class ZeroBornSceneConditioningBlock(nn.Module):
     """Zero-born secondary cross-attention + global scene modulation for `UnifiedFlowDiT`.
 
-    Enforces every audited geometric law:
-      - F3 Zero-Birth: `out_proj` (weight & bias) and `global_ada` (weight & bias) are strictly
+    Design invariants:
+      - Zero-Birth: `out_proj` (weight & bias) and `global_ada` (weight & bias) are strictly
         zero-initialized -> exact `0.0` output delta at birth.
       - Bit-exact `0.0` toggle-off via true code-path skip whenever `scene_cond is None`,
         `scale == 0.0`, or all scene tokens are masked out.
-      - F18 Precision: QK-norm + strict fp32 SDPA attention logits.
-      - Law D: Unit output scaling (no hidden sigmoid(-3.0) damping trap).
+      - Precision: QK-norm + strict fp32 or normalized bf16 SDPA attention logits.
+      - Unit output scaling (no hidden gate damping).
     """
 
     def __init__(
