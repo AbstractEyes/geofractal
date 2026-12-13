@@ -550,14 +550,14 @@ def main() -> int:
         pt = torch.full((4,), 0.5, device=device, dtype=torch.float32)
         pc, pm = _pad_to_len(human_h[ev_idx[:4]], human_m[ev_idx[:4]], L_dense)
         pc, pm = pc.to(device, dtype=px.dtype), pm.to(device)
-        sc_probe = model.encode_scene_bundle(
-            vis_bundle["section_embs"][ev_idx[:4]].to(device, dtype=px.dtype),
-            vis_bundle["role_ids"][ev_idx[:4]].to(device),
-            vis_bundle["facet_ids"][ev_idx[:4]].to(device),
-            vis_bundle["prov_ids"][ev_idx[:4]].to(device),
-            vis_bundle["valid_mask"][ev_idx[:4]].to(device),
-        )
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+            sc_probe = model.encode_scene_bundle(
+                vis_bundle["section_embs"][ev_idx[:4]].to(device, dtype=px.dtype),
+                vis_bundle["role_ids"][ev_idx[:4]].to(device),
+                vis_bundle["facet_ids"][ev_idx[:4]].to(device),
+                vis_bundle["prov_ids"][ev_idx[:4]].to(device),
+                vis_bundle["valid_mask"][ev_idx[:4]].to(device),
+            )
             v_f0, _ = model(px, pt, grid, grid, cond=pc, cond_valid_mask=pm, find_enabled=False,
                             scene_cond=sc_probe.scene_tokens, scene_valid_mask=sc_probe.scene_mask,
                             scene_global=sc_probe.scene_global, scene_scale=1.0, scene_fusion_scale=0.0)
@@ -610,19 +610,19 @@ def main() -> int:
                 u, um = null_dense_h[None].expand(b, -1, -1), null_dense_m[None].expand(b, -1)
                 q_ph = k_ph = q_bm = k_bm = None
 
-            sc_t = sc_m = sc_g = None
-            if scene_src is not None and scene_scale != 0.0:
-                sl0, sl1 = scene_loc_offset + s0, scene_loc_offset + s1
-                sc_enc = model.encode_scene_bundle(
-                    scene_src["section_embs"][sl0:sl1].to(device, dtype=comp_dtype),
-                    scene_src["role_ids"][sl0:sl1].to(device),
-                    scene_src["facet_ids"][sl0:sl1].to(device),
-                    scene_src["prov_ids"][sl0:sl1].to(device),
-                    scene_src["valid_mask"][sl0:sl1].to(device),
-                )
-                sc_t, sc_m, sc_g = sc_enc.scene_tokens, sc_enc.scene_mask, sc_enc.scene_global
-
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                sc_t = sc_m = sc_g = None
+                if scene_src is not None and scene_scale != 0.0:
+                    sl0, sl1 = scene_loc_offset + s0, scene_loc_offset + s1
+                    sc_enc = model.encode_scene_bundle(
+                        scene_src["section_embs"][sl0:sl1].to(device, dtype=comp_dtype),
+                        scene_src["role_ids"][sl0:sl1].to(device),
+                        scene_src["facet_ids"][sl0:sl1].to(device),
+                        scene_src["prov_ids"][sl0:sl1].to(device),
+                        scene_src["valid_mask"][sl0:sl1].to(device),
+                    )
+                    sc_t, sc_m, sc_g = sc_enc.scene_tokens, sc_enc.scene_mask, sc_enc.scene_global
+
                 tok = model.cfg_sample(
                     s_noise[s0:s1].to(device), grid, grid,
                     steps=ode_steps, method="midpoint", cfg_scale=cfg_scale,
@@ -804,17 +804,17 @@ def main() -> int:
                 ic, ch, cm, cat_embs, lat_data["query_key_ids"], lat_data["obj_cat_ids"],
                 phase_bank, device, wrong_phase=wrong_phase,
             )
-            sc_t = sc_m = sc_g = None
-            if sc_scale != 0.0 or sf_scale != 0.0:
-                sc_e = model.encode_scene_bundle(
-                    vis_bundle["section_embs"][ic].to(device, dtype=comp_dtype),
-                    vis_bundle["role_ids"][ic].to(device),
-                    vis_bundle["facet_ids"][ic].to(device),
-                    vis_bundle["prov_ids"][ic].to(device),
-                    vis_bundle["valid_mask"][ic].to(device),
-                )
-                sc_t, sc_m, sc_g = sc_e.scene_tokens, sc_e.scene_mask, sc_e.scene_global
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                sc_t = sc_m = sc_g = None
+                if sc_scale != 0.0 or sf_scale != 0.0:
+                    sc_e = model.encode_scene_bundle(
+                        vis_bundle["section_embs"][ic].to(device, dtype=comp_dtype),
+                        vis_bundle["role_ids"][ic].to(device),
+                        vis_bundle["facet_ids"][ic].to(device),
+                        vis_bundle["prov_ids"][ic].to(device),
+                        vis_bundle["valid_mask"][ic].to(device),
+                    )
+                    sc_t, sc_m, sc_g = sc_e.scene_tokens, sc_e.scene_mask, sc_e.scene_global
                 r = model.rectified_flow_loss(
                     x0, grid, grid, cond=fb["cond"], cond_valid_mask=fb["cond_mask"],
                     query_phases=fb["query_phases"], key_phases=fb["key_phases"],

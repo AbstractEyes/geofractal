@@ -336,7 +336,7 @@ class SharedWeightHelpedLuciaRunner:
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
-        base = AutoModelForImageTextToText.from_pretrained(self.spec["base_model"], torch_dtype=self.dtype)
+        base = AutoModelForImageTextToText.from_pretrained(self.spec["base_model"], dtype=self.dtype)
         self.model = PeftModel.from_pretrained(base, self.spec["lora_adapter"]).to(self.device).eval()
         for p in self.model.parameters():
             p.requires_grad_(False)
