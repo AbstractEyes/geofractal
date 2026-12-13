@@ -369,6 +369,7 @@ class FlowDiTBlock(nn.Module):
                 phase_pairs=phase_pairs,
                 init_find_gain=init_find_gain,
                 zero_init_out=False,
+                fast_sdpa=fast_sdpa,
             )
             if use_find_cross_attn
             else None
@@ -413,8 +414,11 @@ class FlowDiTBlock(nn.Module):
             # RMSNorm QK-norm guards logits; FlashAttention-2 accumulates softmax in fp32 internally
             qf, kf = q.to(x.dtype), k.to(x.dtype)
             if self.mode == "chordal":
-                with fp32_guard(x.device):
-                    v_hat = F.normalize(v.float(), dim=-1, eps=1e-6).to(x.dtype)
+                if hasattr(F, "rms_norm"):
+                    v_hat = F.rms_norm(v.to(x.dtype), (self.head_dim,), None, 1e-12) * (self.head_dim ** -0.5)
+                else:
+                    with fp32_guard(x.device):
+                        v_hat = F.normalize(v.float(), dim=-1, eps=1e-6).to(x.dtype)
                 u_bar = F.scaled_dot_product_attention(qf, kf, v_hat, is_causal=False)
                 attn_out = u_bar - self.chord_alpha.to(x.dtype) * v_hat
             else:

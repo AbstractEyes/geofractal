@@ -1270,11 +1270,9 @@ class ZeroBornSceneConditioningBlock(nn.Module):
             if not bool(row_has.any()):
                 return x
             safe_mask = torch.where(row_has[:, None], scene_valid_mask, torch.ones_like(scene_valid_mask))
-            attn_bias = torch.zeros((B, 1, 1, M), device=x.device, dtype=torch.float32)
-            attn_bias = attn_bias.masked_fill(~safe_mask[:, None, None, :], -1e9)
             row_gate = row_has.to(x.dtype)[:, None, None]
         else:
-            attn_bias = None
+            safe_mask = None
             row_gate = None
 
         q = self.q_norm(self.q_proj(self.norm_q(x)).view(B, N, self.num_heads, self.head_dim).transpose(1, 2))
@@ -1282,10 +1280,21 @@ class ZeroBornSceneConditioningBlock(nn.Module):
         k = self.k_norm(self.k_proj(kv_in).view(B, M, self.num_heads, self.head_dim).transpose(1, 2))
         v = self.v_proj(kv_in).view(B, M, self.num_heads, self.head_dim).transpose(1, 2)
 
-        with fp32_guard(x.device):
+        if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
+            # RMSNorm QK-norm guards logits; Flash/cuDNN SDPA accumulates softmax in fp32 internally
+            bool_mask = safe_mask[:, None, None, :].bool() if safe_mask is not None else None
             attn_out = F.scaled_dot_product_attention(
-                q.float(), k.float(), v.float(), attn_mask=attn_bias, is_causal=False
-            ).to(x.dtype)
+                q.to(x.dtype), k.to(x.dtype), v.to(x.dtype), attn_mask=bool_mask, is_causal=False
+            )
+        else:
+            with fp32_guard(x.device):
+                attn_bias = None
+                if safe_mask is not None:
+                    attn_bias = torch.zeros((B, 1, 1, M), device=x.device, dtype=torch.float32)
+                    attn_bias = attn_bias.masked_fill(~safe_mask[:, None, None, :], -1e9)
+                attn_out = F.scaled_dot_product_attention(
+                    q.float(), k.float(), v.float(), attn_mask=attn_bias, is_causal=False
+                ).to(x.dtype)
         delta = self.out_proj(attn_out.transpose(1, 2).reshape(B, N, D))
 
         if scene_global is not None:

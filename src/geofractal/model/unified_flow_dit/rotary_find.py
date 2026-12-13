@@ -31,7 +31,10 @@ def fp32_guard(device: torch.device):
 
 
 class RMSNorm(nn.Module):
-    """Parameter-light RMSNorm (always zero weight decay in scoped AdamW)."""
+    """Parameter-light RMSNorm (always zero weight decay in scoped AdamW).
+
+    Uses PyTorch's fused `F.rms_norm` kernel (internal fp32 variance accumulation) when available.
+    """
 
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -39,6 +42,8 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if hasattr(F, "rms_norm"):
+            return F.rms_norm(x, (x.shape[-1],), self.weight.to(x.dtype), self.eps)
         with fp32_guard(x.device):
             xf = x.float()
             rms = xf.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
@@ -89,6 +94,15 @@ def build_rotary_frequencies(
     return torch.tensor(w, dtype=torch.float32)
 
 
+def _rotate_half_with_cs(x: torch.Tensor, c: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    p = x.shape[-1] // 2
+    a = x[..., :p]
+    b = x[..., p:]
+    ct = c.to(x.dtype)
+    st = s.to(x.dtype)
+    return torch.cat((a * ct - b * st, a * st + b * ct), dim=-1)
+
+
 def apply_rotate_half(x: torch.Tensor, angles: torch.Tensor) -> torch.Tensor:
     """Exact fp32-angle rotate-half transformation (guarded against bf16 autocast).
 
@@ -96,13 +110,16 @@ def apply_rotate_half(x: torch.Tensor, angles: torch.Tensor) -> torch.Tensor:
         x: (..., 2*P)
         angles: broadcastable to (..., P)
     """
+    with fp32_guard(x.device):
+        ang = angles.float()
+        c = ang.cos()
+        s = ang.sin()
+    if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
+        return _rotate_half_with_cs(x, c, s)
     p = x.shape[-1] // 2
     with fp32_guard(x.device):
         a = x[..., :p].float()
         b = x[..., p:].float()
-        ang = angles.float()
-        c = ang.cos()
-        s = ang.sin()
         out = torch.cat((a * c - b * s, a * s + b * c), dim=-1)
     return out.to(x.dtype)
 
@@ -120,19 +137,40 @@ class Axial2DRotaryEmbedding(nn.Module):
         self.pairs_per_axis = head_dim // 4
         freqs = build_rotary_frequencies(self.pairs_per_axis, kind=kind, theta=theta)
         self.register_buffer("freqs", freqs, persistent=True)
+        self._cs_cache: dict = {}
 
     def angles_2d(self, height: int, width: int, device: torch.device) -> torch.Tensor:
-        """Compute (1, 1, H*W, head_dim // 2) commuting axial phase tensor."""
-        ys = torch.arange(height, device=device, dtype=torch.float32)
-        xs = torch.arange(width, device=device, dtype=torch.float32)
-        grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
-        ang_y = grid_y.reshape(-1, 1) * self.freqs[None, :]
-        ang_x = grid_x.reshape(-1, 1) * self.freqs[None, :]
-        return torch.cat((ang_y, ang_x), dim=-1)[None, None, :, :]
+        """Compute (1, 1, H*W, head_dim // 2) commuting axial phase tensor in strict fp32."""
+        with fp32_guard(device):
+            ys = torch.arange(height, device=device, dtype=torch.float32)
+            xs = torch.arange(width, device=device, dtype=torch.float32)
+            grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+            ang_y = grid_y.reshape(-1, 1) * self.freqs.float()[None, :]
+            ang_x = grid_x.reshape(-1, 1) * self.freqs.float()[None, :]
+            return torch.cat((ang_y, ang_x), dim=-1)[None, None, :, :]
+
+    def _cos_sin_2d(self, height: int, width: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+        key = (int(height), int(width), str(device))
+        cached = self._cs_cache.get(key)
+        if cached is not None and cached[0].device == device:
+            return cached
+        with fp32_guard(device):
+            ang = self.angles_2d(height, width, device)
+            cs = (ang.cos(), ang.sin())
+        self._cs_cache[key] = cs
+        return cs
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, height: int, width: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        ang = self.angles_2d(height, width, q.device)
-        return apply_rotate_half(q, ang), apply_rotate_half(k, ang)
+        c, s = self._cos_sin_2d(height, width, q.device)
+        if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
+            return _rotate_half_with_cs(q, c, s), _rotate_half_with_cs(k, c, s)
+        with fp32_guard(q.device):
+            p = q.shape[-1] // 2
+            qa, qb = q[..., :p].float(), q[..., p:].float()
+            ka, kb = k[..., :p].float(), k[..., p:].float()
+            qo = torch.cat((qa * c - qb * s, qa * s + qb * c), dim=-1).to(q.dtype)
+            ko = torch.cat((ka * c - kb * s, ka * s + kb * c), dim=-1).to(k.dtype)
+        return qo, ko
 
 
 class PhaseKeyBank(nn.Module):
@@ -197,6 +235,7 @@ class UnitCarrierRotaryFindCrossAttention(nn.Module):
         phase_pairs: int = 16,
         init_find_gain: float = 12.0,
         zero_init_out: bool = False,
+        fast_sdpa: bool = True,
     ):
         super().__init__()
         if dim % num_heads != 0:
@@ -206,6 +245,7 @@ class UnitCarrierRotaryFindCrossAttention(nn.Module):
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.phase_pairs = phase_pairs
+        self.fast_sdpa = bool(fast_sdpa)
 
         self.q_norm_in = RMSNorm(dim)
         self.kv_norm_in = RMSNorm(cond_dim)
@@ -278,8 +318,40 @@ class UnitCarrierRotaryFindCrossAttention(nn.Module):
         q = self.q_head_norm(q)
         k = self.k_head_norm(k)
 
-        # Strict fp32 attention logits & phase binding (guarded so bf16 autocast cannot silently downcast matmul)
         scale = 1.0 / math.sqrt(Hd)
+        use_fused = self.fast_sdpa and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and (not return_attn)
+        if use_fused:
+            # Exact algebraic identity in ONE fused SDPA call (internal fp32 softmax, zero Nq*Nk matrix!):
+            #   (1/sqrt(Hd)) * <[alpha*q, s*c(phi_q)], [k, s*c(phi_k)]> = (alpha/sqrt(Hd))<q,k> + (gain/P)<cq,ck>
+            dt = x.dtype
+            attn_mask = cond_valid_mask[:, None, None, :].bool() if cond_valid_mask is not None else None
+            qf = (q * self.content_scale.to(dt)).to(dt)
+            kf = k.to(dt)
+            vf = v.to(dt)
+            if find_enabled and query_phases is not None and key_phases is not None:
+                P = query_phases.shape[-1]
+                with fp32_guard(x.device):
+                    qp = query_phases.float()
+                    kp = key_phases.float()
+                    cq = torch.cat((qp.cos(), qp.sin()), dim=-1)
+                    ck = torch.cat((kp.cos(), kp.sin()), dim=-1)
+                    if query_bound_mask is not None:
+                        cq = cq * query_bound_mask.float()[..., None]
+                    if key_bound_mask is not None:
+                        ck = ck * key_bound_mask.float()[..., None]
+                    c_scale = torch.sqrt(self.find_gain.float().clamp(min=0.0) * (math.sqrt(Hd) / float(P)))
+                    q_car = (cq[:, None, :, :].expand(-1, H, -1, -1) * c_scale).to(dt)
+                    k_car = (ck[:, None, :, :].expand(-1, H, -1, -1) * c_scale).to(dt)
+                q_aug = torch.cat((qf, q_car), dim=-1)
+                k_aug = torch.cat((kf, k_car), dim=-1)
+                v_pad = F.pad(vf, (0, 2 * P))
+                out = F.scaled_dot_product_attention(q_aug, k_aug, v_pad, attn_mask=attn_mask, scale=scale)[..., :Hd]
+            else:
+                out = F.scaled_dot_product_attention(qf, kf, vf, attn_mask=attn_mask, scale=scale)
+            out = self.out_proj(out.transpose(1, 2).reshape(B, Nq, D))
+            return out, None
+
+        # Strict fp32 reference path (CPU, fp32, fast_sdpa=False, or return_attn=True)
         with fp32_guard(x.device):
             logits = torch.matmul(q.float(), k.float().transpose(-1, -2)) * scale * self.content_scale.float()
 
