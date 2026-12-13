@@ -415,7 +415,7 @@ class FlowDiTBlock(nn.Module):
             qf, kf = q.to(x.dtype), k.to(x.dtype)
             if self.mode == "chordal":
                 if hasattr(F, "rms_norm"):
-                    v_hat = F.rms_norm(v.to(x.dtype), (self.head_dim,), None, 1e-12) * (self.head_dim ** -0.5)
+                    v_hat = (F.rms_norm(v.to(x.dtype), (self.head_dim,), None, 1e-12) * (self.head_dim ** -0.5)).to(x.dtype)
                 else:
                     with fp32_guard(x.device):
                         v_hat = F.normalize(v.float(), dim=-1, eps=1e-6).to(x.dtype)

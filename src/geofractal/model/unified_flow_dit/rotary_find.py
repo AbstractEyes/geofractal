@@ -43,7 +43,7 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if hasattr(F, "rms_norm"):
-            return F.rms_norm(x, (x.shape[-1],), self.weight.to(x.dtype), self.eps)
+            return F.rms_norm(x, (x.shape[-1],), self.weight.to(x.dtype), self.eps).to(x.dtype)
         with fp32_guard(x.device):
             xf = x.float()
             rms = xf.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
