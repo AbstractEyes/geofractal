@@ -1,0 +1,246 @@
+"""Regression tests for C007:
+  1. Strict `fp32_guard` protection against silent PyTorch `bf16` autocast downcasting on
+     `UnitCarrierRotaryFindCrossAttention`, `FlowDiTBlock`, `_AnimaBridgeLayer`,
+     `_ZeroBornSceneSolidifier`, `LuciaSceneDocumentEncoder.facet_simplex_volume`,
+     `ZeroBornSceneConditioningBlock`, and `UnifiedFlowDiT` output head & loss math.
+  2. Zero-born `C006 -> C007` Pentachoron scene-solidified bridge attachment, gradient flow,
+     toggle-off parity, and HF `AutoModel` round-trip.
+  3. Exact Apache-2.0 Space helped-look tag/caption hygiene and strict `xyxy` guaranteed COCO box parsing.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+
+from geofractal.model.unified_flow_dit.flow_dit import (
+    UnifiedFlowDiT,
+    UnifiedFlowDiTConfig,
+)
+from geofractal.model.unified_flow_dit.helped_caption_pipeline import (
+    clean_one_line,
+    format_caption_ask,
+    is_gender_or_count,
+    merge_helper_tags,
+    parse_coco_xyxy_boxes,
+    tag_name,
+)
+from geofractal.model.unified_flow_dit.hf_export import export_hf_automodel
+from geofractal.model.unified_flow_dit.lucia_scene import (
+    LuciaSceneDocumentEncoder,
+    LuciaSceneDocumentEncoderConfig,
+    format_lucia_image_prompt,
+)
+from geofractal.model.unified_flow_dit.rotary_find import (
+    PhaseKeyBank,
+    UnitCarrierRotaryFindCrossAttention,
+)
+
+
+def _build_tiny_c006_model() -> UnifiedFlowDiT:
+    cfg = UnifiedFlowDiTConfig(
+        patch_dim=16,
+        hidden_dim=64,
+        cond_dim=48,
+        num_layers=4,
+        num_heads=4,
+        mlp_ratio=2.0,
+        rotary_kind="golden_irrational",
+        find_layers=(1, 3),
+        phase_pairs=8,
+        init_find_gain=8.0,
+        fast_sdpa=False,
+        flow_shift=2.5,
+    )
+    m = UnifiedFlowDiT(cfg)
+    m.attach_cond_bridge(bridge_dim=64, num_layers=2, num_heads=4, mlp_ratio=2.0)
+    m.attach_scene_encoder(
+        LuciaSceneDocumentEncoderConfig(input_dim=48, scene_dim=64, num_layers=1, num_heads=4, mlp_ratio=2.0),
+        layer_indices=(1, 3),
+    )
+    return m
+
+
+def test_fp32_guard_blocks_silent_bf16_autocast_downcast():
+    """Prove FIND carrier/content logits, Gram det, and output head stay strictly fp32 inside bf16 autocast."""
+    torch.manual_seed(42)
+    find = UnitCarrierRotaryFindCrossAttention(dim=32, cond_dim=32, num_heads=4, phase_pairs=8).eval()
+    x = torch.randn(2, 16, 32, dtype=torch.float32)
+    cond = torch.randn(2, 10, 32, dtype=torch.float32)
+    qp = torch.rand(2, 16, 8) * 6.28
+    kp = torch.rand(2, 10, 8) * 6.28
+
+    with torch.no_grad():
+        ref_scores = find._carrier_scores(qp, kp)
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            ac_scores = find._carrier_scores(qp, kp)
+            out_ac, attn_ac = find(x, cond, query_phases=qp, key_phases=kp, return_attn=True)
+
+    assert ac_scores.dtype == torch.float32, f"_carrier_scores downcasted to {ac_scores.dtype}"
+    assert torch.allclose(ac_scores, ref_scores, atol=1e-6, rtol=0.0), "carrier scores drifted under bf16 autocast"
+    assert attn_ac is not None and attn_ac.dtype == torch.float32, f"FIND attn downcasted to {attn_ac.dtype}"
+    assert out_ac.dtype == torch.bfloat16, "control: linear out_proj should still run under bf16 autocast"
+
+    # Cayley-Menger 4-simplex volume must stay fp32 under bf16 autocast
+    ft = torch.randn(3, 5, 32, dtype=torch.float32)
+    vol_ref = LuciaSceneDocumentEncoder.facet_simplex_volume(ft)
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        vol_ac = LuciaSceneDocumentEncoder.facet_simplex_volume(ft)
+    assert vol_ac.dtype == torch.float32
+    assert torch.allclose(vol_ac, vol_ref, atol=1e-6, rtol=0.0)
+
+    # Full UnifiedFlowDiT forward + loss inside bf16 autocast: linear body runs bf16, velocity head & losses stay fp32
+    model = _build_tiny_c006_model()
+    model.enable_bridge_scene_fusion(scene_dim=64)
+    seen_body_dtypes = []
+    hook = model.blocks[0].qkv.register_forward_hook(lambda mod, inp, out: seen_body_dtypes.append(out.dtype))
+    try:
+        x0 = torch.randn(2, 16, 16, dtype=torch.float32)
+        c = torch.randn(2, 8, 48, dtype=torch.float32)
+        cm = torch.ones(2, 8, dtype=torch.bool)
+        se = torch.randn(2, 6, 48, dtype=torch.float32)
+        ri = torch.zeros(2, 6, dtype=torch.long)
+        fi = torch.arange(6, dtype=torch.long).remainder(5)[None].expand(2, -1)
+        pi = torch.zeros(2, 6, dtype=torch.long)
+        sm = torch.ones(2, 6, dtype=torch.bool)
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            sc = model.encode_scene_bundle(se, ri, fi, pi, sm)
+            out = model.rectified_flow_loss(
+                x0, 4, 4, cond=c, cond_valid_mask=cm,
+                scene_cond=sc.scene_tokens, scene_valid_mask=sc.scene_mask,
+                scene_global=sc.scene_global, scene_scale=1.0, scene_fusion_scale=1.0,
+                grad_weight=0.15, patch_size=2,
+            )
+    finally:
+        hook.remove()
+
+    assert torch.bfloat16 in seen_body_dtypes, "control: autocast was not active in DiT linear body"
+    assert out["v_pred"].dtype == torch.float32, f"v_pred head downcasted to {out['v_pred'].dtype}"
+    assert out["loss"].dtype == torch.float32
+    assert out["v_loss"].dtype == torch.float32
+    assert out["grad_loss"].dtype == torch.float32
+
+
+def test_c006_to_c007_fused_bridge_zero_birth_grad_and_hf_roundtrip(tmp_path: Path):
+    """Prove 100% C006 weight reuse, exact 0.0 birth/skip on scene fusion, gradient flow, and HF AutoModel roundtrip."""
+    torch.manual_seed(7)
+    c006 = _build_tiny_c006_model()
+    # Simulate non-zero trained C006 weights on trunk & bridge
+    with torch.no_grad():
+        nn.init.normal_(c006.patch_out.weight, std=0.05)
+        nn.init.normal_(c006.cond_bridge.out_proj.weight, std=0.05)
+
+    # Warm-start C007 from C006 state_dict strict=True, then attach zero-born scene solidification
+    c007 = _build_tiny_c006_model()
+    c007.load_state_dict(c006.state_dict(), strict=True)
+    c007.enable_bridge_scene_fusion(scene_dim=64)
+
+    x_t = torch.randn(2, 16, 16)
+    t = torch.tensor([0.3, 0.7])
+    c = torch.randn(2, 8, 48)
+    cm = torch.ones(2, 8, dtype=torch.bool)
+    se = torch.randn(2, 6, 48)
+    ri = torch.zeros(2, 6, dtype=torch.long)
+    fi = torch.arange(6, dtype=torch.long).remainder(5)[None].expand(2, -1)
+    pi = torch.zeros(2, 6, dtype=torch.long)
+    sm = torch.ones(2, 6, dtype=torch.bool)
+
+    c006.eval()
+    c007.eval()
+    with torch.no_grad():
+        sc6 = c006.encode_scene_bundle(se, ri, fi, pi, sm)
+        sc7 = c007.encode_scene_bundle(se, ri, fi, pi, sm)
+        v6, _ = c006(x_t, t, 4, 4, cond=c, cond_valid_mask=cm, find_enabled=False,
+                     scene_cond=sc6.scene_tokens, scene_valid_mask=sc6.scene_mask, scene_global=sc6.scene_global)
+        v7_on, _ = c007(x_t, t, 4, 4, cond=c, cond_valid_mask=cm, find_enabled=False,
+                        scene_cond=sc7.scene_tokens, scene_valid_mask=sc7.scene_mask, scene_global=sc7.scene_global,
+                        scene_fusion_scale=1.0)
+        v7_off, _ = c007(x_t, t, 4, 4, cond=c, cond_valid_mask=cm, find_enabled=False,
+                         scene_cond=sc7.scene_tokens, scene_valid_mask=sc7.scene_mask, scene_global=sc7.scene_global,
+                         scene_fusion_scale=0.0)
+
+    assert float((v7_on - v6).abs().max().item()) == 0.0, "Zero-born scene fusion changed step-0 C006 output"
+    assert float((v7_off - v6).abs().max().item()) == 0.0, "scene_fusion_scale=0.0 skip did not match C006"
+
+    # Verify non-zero gradient reaches new `_ZeroBornSceneSolidifier` weights
+    c007.train()
+    sc_tr = c007.encode_scene_bundle(se, ri, fi, pi, sm)
+    loss = c007.rectified_flow_loss(
+        x_t, 4, 4, cond=c, cond_valid_mask=cm, find_enabled=False,
+        scene_cond=sc_tr.scene_tokens, scene_valid_mask=sc_tr.scene_mask,
+        scene_global=sc_tr.scene_global, scene_scale=1.0, scene_fusion_scale=1.0,
+    )["loss"]
+    loss.backward()
+    fuser_grad = sum(float(p.grad.abs().sum().item()) for p in c007.cond_bridge.scene_fusers.parameters() if p.grad is not None)
+    assert fuser_grad > 0.0, "Zero gradient in cond_bridge.scene_fusers"
+
+    # Verify HF AutoModel export + reload preserves scene_fusion_dim and non-zero fused output
+    with torch.no_grad():
+        nn.init.normal_(c007.cond_bridge.scene_fusers[0].out_proj.weight, std=0.05)
+    c007.eval()
+    export_dir = tmp_path / "hf_c007"
+    export_hf_automodel(c007, export_dir, grid_size=4, patch_side=2, active_objects=4, repo_id="test/c007")
+
+    from transformers import AutoModel
+    reloaded = AutoModel.from_pretrained(str(export_dir), trust_remote_code=True).eval()
+    assert reloaded.config.attached_cond_bridge["scene_fusion_dim"] == 64
+    with torch.no_grad():
+        sc_orig = c007.encode_scene_bundle(se, ri, fi, pi, sm)
+        sc_rel = reloaded.encode_scene_bundle(se, ri, fi, pi, sm)
+        v_orig, _ = c007(x_t, t, 4, 4, cond=c, cond_valid_mask=cm, find_enabled=False,
+                         scene_cond=sc_orig.scene_tokens, scene_valid_mask=sc_orig.scene_mask,
+                         scene_global=sc_orig.scene_global, scene_fusion_scale=1.0)
+        v_rel = reloaded(x_t, t, 4, 4, cond=c, cond_valid_mask=cm, find_enabled=False,
+                         scene_cond=sc_rel.scene_tokens, scene_valid_mask=sc_rel.scene_mask,
+                         scene_global=sc_rel.scene_global, scene_fusion_scale=1.0).velocity
+        v_rel_off = reloaded(x_t, t, 4, 4, cond=c, cond_valid_mask=cm, find_enabled=False,
+                             scene_cond=sc_rel.scene_tokens, scene_valid_mask=sc_rel.scene_mask,
+                             scene_global=sc_rel.scene_global, scene_fusion_scale=0.0).velocity
+    assert float((v_orig - v_rel).abs().max().item()) <= 1e-5
+    assert float((v_rel - v_rel_off).abs().max().item()) > 1e-4, "Active scene_fusers should causally affect velocity"
+
+
+def test_helped_look_hygiene_and_strict_coco_xyxy_boxes():
+    """Verify exact Space tagger hygiene, DRAFT caption ask, extract.with_helpers, and strict xyxy boxes."""
+    # Gender/people-count stripping + kaomoji preservation
+    assert is_gender_or_count("1girl")
+    assert is_gender_or_count("2boys")
+    assert is_gender_or_count("solo")
+    assert is_gender_or_count("no humans")
+    assert is_gender_or_count("dark-skinned female")
+    assert not is_gender_or_count("red dress")
+    assert not is_gender_or_count("wooden table")
+    assert tag_name("^_^") == "^_^"
+    assert tag_name("red_jacket") == "red jacket"
+
+    merged = merge_helper_tags("sunlight, 1girl", ["red_jacket", "solo", "sunlight", "no_humans", "brick_wall"])
+    assert merged == ["sunlight", "red jacket", "brick wall"]
+
+    # Pass-2 anti-hallucination DRAFT ask & Pass-3 extract.with_helpers line order
+    ask2 = format_caption_ask("detailed", draft="A dog sitting next to a red bicycle.")
+    assert "without mentioning missing information" in ask2
+    assert "A draft caption, which may be wrong or incomplete: A dog sitting next to a red bicycle." in ask2
+    assert clean_one_line('Caption: "A brown dog sits by a red bicycle."') == "A brown dog sits by a red bicycle."
+
+    ask3 = format_lucia_image_prompt(depth="medium", full=True, helper_caption="A brown dog by a red bike.", helper_tags="dog, bicycle")
+    lines = ask3.splitlines()
+    assert lines[-2] == "Helper caption: A brown dog by a red bike."
+    assert lines[-1] == "Helper tags: dog, bicycle"
+
+    # Strict xyxy box parser drops degenerate x1<=x0 / y1<=y0 boxes (never mis-inflates them!)
+    bboxes = [
+        [100.0, 100.0, 100.0, 300.0],  # degenerate zero-width -> MUST drop
+        [50.0, 200.0, 350.0, 150.0],   # inverted y1 < y0 -> MUST drop
+        [0.0, 0.0, 500.0, 500.0],      # full valid box (area 1.0)
+        [250.0, 250.0, 450.0, 450.0],  # smaller foreground box (area 0.16)
+    ]
+    cats = [0, 1, 2, 3]
+    q_flat, obj_cids, obj_boxes = parse_coco_xyxy_boxes(bboxes, cats, crop_box=(0, 0, 500, 500), grid_size=16)
+    assert obj_cids == [2, 3], f"Expected degenerate boxes dropped, got {obj_cids}"
+    assert len(obj_boxes) == 2
+    q_grid = q_flat.view(16, 16)
+    # Top-left belongs to slot 0 (large box), bottom-right foreground belongs to slot 1 (painted on top)
+    assert int(q_grid[1, 1].item()) == 0
+    assert int(q_grid[10, 10].item()) == 1

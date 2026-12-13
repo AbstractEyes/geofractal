@@ -196,6 +196,7 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
                 num_layers=int(cb["num_layers"]),
                 num_heads=int(cb["num_heads"]),
                 mlp_ratio=float(cb.get("mlp_ratio", 2.0)),
+                scene_fusion_dim=int(cb["scene_fusion_dim"]) if cb.get("scene_fusion_dim") is not None else None,
             )
             self.model.set_cond_bridge_scale(float(cb.get("scale", 1.0)))
         self.post_init()
@@ -283,6 +284,7 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
         scene_global: Optional[torch.Tensor] = None,
         scene_scale: Optional[float] = None,
         cond_bridge_scale: Optional[float] = None,
+        scene_fusion_scale: Optional[float] = None,
     ) -> UnifiedFlowDiTOutput:
         h = int(height or self.config.grid_size)
         w = int(width or self.config.grid_size)
@@ -306,6 +308,7 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
             scene_global=scene_global,
             scene_scale=scene_scale,
             cond_bridge_scale=cond_bridge_scale,
+            scene_fusion_scale=scene_fusion_scale,
         )
         return UnifiedFlowDiTOutput(velocity=vel, find_attns=attns if return_find_attns else None)
 
@@ -338,6 +341,7 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
         uncond_scene_global: Optional[torch.Tensor] = None,
         flow_shift: Optional[float] = None,
         cond_bridge_scale: Optional[float] = None,
+        scene_fusion_scale: Optional[float] = None,
     ) -> torch.Tensor:
         """Rectified Flow Midpoint/Euler ODE sampler with optional dual CFG & resolution shift."""
         h = int(height or self.config.grid_size)
@@ -369,6 +373,7 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
             uncond_scene_global=uncond_scene_global,
             flow_shift=flow_shift,
             cond_bridge_scale=cond_bridge_scale,
+            scene_fusion_scale=scene_fusion_scale,
         )
 
     @torch.no_grad()
@@ -981,6 +986,7 @@ def _inspect_attached_modules(
             "num_heads": int(cb.num_heads),
             "mlp_ratio": float(cb.mlp_ratio),
             "scale": float(model.cond_bridge_scale),
+            "scene_fusion_dim": int(cb.scene_fusion_dim) if getattr(cb, "scene_fusion_dim", None) is not None else None,
         }
     return specs, sliders, scene_cond_cfg, scene_enc_cfg, cond_bridge_cfg
 

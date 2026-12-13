@@ -42,7 +42,7 @@ from PIL import Image
 from .flow_dit import PostHocEMA, UnifiedFlowDiT, UnifiedFlowDiTConfig
 from .hf_export import export_hf_automodel, upload_hf_automodel
 from .kl_specialist import make_scoped_adamw, off_domain_flow_abstention_loss
-from .rotary_find import PhaseKeyBank
+from .rotary_find import PhaseKeyBank, fp32_guard
 
 FLUX2_VAE_ID = "black-forest-labs/FLUX.2-klein-4B"
 
@@ -323,21 +323,23 @@ class Flux2VAEWrapper:
     @torch.no_grad()
     def encode_pil_batch(self, imgs: Sequence[Image.Image], batch_size: int = 32) -> torch.Tensor:
         outs = []
-        for i in range(0, len(imgs), batch_size):
-            x = pil_list_to_tensor(imgs[i : i + batch_size]).to(self.device)
-            z = self.vae.encode(x).latent_dist.mode()
-            outs.append(z.cpu().to(torch.float16))
+        with fp32_guard(self.device):
+            for i in range(0, len(imgs), batch_size):
+                x = pil_list_to_tensor(imgs[i : i + batch_size]).to(self.device, dtype=torch.float32)
+                z = self.vae.encode(x).latent_dist.mode()
+                outs.append(z.cpu().to(torch.float16))
         return torch.cat(outs, dim=0)
 
     @torch.no_grad()
     def decode_latents_uint8(self, latents: torch.Tensor, batch_size: int = 16) -> torch.Tensor:
-        """Decode [N, 32, 32, 32] un-normalized latents -> uint8 [N, 3, 256, 256]."""
+        """Decode [N, 32, H_lat, W_lat] un-normalized latents -> uint8 [N, 3, H, W] in strict fp32."""
         outs = []
-        for i in range(0, latents.shape[0], batch_size):
-            z = latents[i : i + batch_size].to(self.device, dtype=torch.float32)
-            x = self.vae.decode(z).sample.float().clamp(-1.0, 1.0)
-            u8 = ((x + 1.0) * 127.5).round().clamp(0, 255).to(torch.uint8).cpu()
-            outs.append(u8)
+        with fp32_guard(self.device):
+            for i in range(0, latents.shape[0], batch_size):
+                z = latents[i : i + batch_size].to(self.device, dtype=torch.float32)
+                x = self.vae.decode(z).sample.float().clamp(-1.0, 1.0)
+                u8 = ((x + 1.0) * 127.5).round().clamp(0, 255).to(torch.uint8).cpu()
+                outs.append(u8)
         return torch.cat(outs, dim=0)
 
     def unload(self) -> None:
@@ -394,7 +396,10 @@ class FrozenTextEncoderWrapper:
 
     @torch.no_grad()
     def encode_texts(self, texts: Sequence[str], batch_size: int = 64) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Encode captions -> (states [N, max_len, D] fp16 CPU, mask [N, max_len] bool CPU)."""
+        """Encode captions -> (states [N, max_len, D] bf16 CPU, mask [N, max_len] bool CPU).
+
+        Stored in native bfloat16 (not float16) so Qwen3/3.5 token-0 attention sinks never overflow fp16.
+        """
         all_h: List[torch.Tensor] = []
         all_m: List[torch.Tensor] = []
         for i in range(0, len(texts), batch_size):
@@ -425,15 +430,15 @@ class FrozenTextEncoderWrapper:
                 h = out.hidden_states[-2]
             m_bool = attn_mask.bool()
             h = h.float() * m_bool[..., None].float()
-            all_h.append(h.cpu().to(torch.float16))
+            all_h.append(h.cpu().to(torch.bfloat16))
             all_m.append(m_bool.cpu())
         return torch.cat(all_h, dim=0), torch.cat(all_m, dim=0)
 
     @torch.no_grad()
     def encode_pooled_phrases(self, phrases: Sequence[str], batch_size: int = 128) -> torch.Tensor:
-        """Encode short object category phrases -> mean-pooled [N, D] fp16 CPU vectors (for Track 2 FIND slots)."""
+        """Encode short object category phrases -> mean-pooled [N, D] bf16 CPU vectors (for Track 2 FIND slots)."""
         if not phrases:
-            return torch.zeros((0, self.spec["cond_dim"]), dtype=torch.float16)
+            return torch.zeros((0, self.spec["cond_dim"]), dtype=torch.bfloat16)
         outs: List[torch.Tensor] = []
         for i in range(0, len(phrases), batch_size):
             chunk = [p if p.strip() else "object" for p in phrases[i : i + batch_size]]
@@ -446,7 +451,7 @@ class FrozenTextEncoderWrapper:
                 h = self.lm(input_ids=ids, attention_mask=am, output_hidden_states=True, use_cache=False).hidden_states[-2].float()
             w = am.float()[..., None]
             pooled = (h * w).sum(dim=1) / w.sum(dim=1).clamp_min(1.0)
-            outs.append(pooled.cpu().to(torch.float16))
+            outs.append(pooled.cpu().to(torch.bfloat16))
         return torch.cat(outs, dim=0)
 
     def unload(self) -> None:
@@ -622,6 +627,8 @@ def build_coco256_latent_cache(
     captions: List[str] = []
     query_key_ids_list: List[torch.Tensor] = []
     obj_cat_ids_list: List[List[int]] = []
+    bboxes_norm_list: List[List[Tuple[float, float, float, float]]] = []
+    image_ids_list: List[int] = []
     val_imgs_u8: List[torch.Tensor] = []
     buf_imgs: List[Image.Image] = []
 
@@ -641,9 +648,10 @@ def build_coco256_latent_cache(
             pil_im, (x0, y0, side, _) = center_crop_resize_pil(im, size=int(image_size))
             kept = []
             for bb, cid in zip(bboxes, cats):
-                bx0, by0, b2, b3 = [float(v) for v in bb]
-                bx1 = b2 if b2 > bx0 else (bx0 + b2)
-                by1 = b3 if b3 > by0 else (by0 + b3)
+                # detection-datasets/coco stores guaranteed GT COCO 2017 boxes as [x_min, y_min, x_max, y_max]
+                bx0, by0, bx1, by1 = [float(v) for v in bb]
+                if bx1 <= bx0 or by1 <= by0:
+                    continue
                 nx0 = max(0.0, min(1.0, (bx0 - x0) / float(side)))
                 ny0 = max(0.0, min(1.0, (by0 - y0) / float(side)))
                 nx1 = max(0.0, min(1.0, (bx1 - x0) / float(side)))
@@ -658,6 +666,7 @@ def build_coco256_latent_cache(
 
             q_grid = torch.full((grid_size, grid_size), -1, dtype=torch.int8)
             obj_cids: List[int] = []
+            obj_boxes: List[Tuple[float, float, float, float]] = []
             phrase_parts: List[str] = []
             for slot_k, (area, nx0, ny0, nx1, ny1, cid) in enumerate(kept):
                 gx0 = max(0, min(grid_size - 1, int(math.floor(nx0 * grid_size))))
@@ -666,6 +675,7 @@ def build_coco256_latent_cache(
                 gy1 = max(gy0 + 1, min(grid_size, int(math.ceil(ny1 * grid_size))))
                 q_grid[gy0:gy1, gx0:gx1] = slot_k
                 obj_cids.append(cid)
+                obj_boxes.append((nx0, ny0, nx1, ny1))
                 cname = cat_names[cid] if 0 <= cid < len(cat_names) else "object"
                 loc = _quadrant_name(0.5 * (nx0 + nx1), 0.5 * (ny0 + ny1))
                 phrase_parts.append(f"a {cname} {loc}")
@@ -675,6 +685,8 @@ def build_coco256_latent_cache(
             captions.append(cap)
             query_key_ids_list.append(q_grid.reshape(-1))
             obj_cat_ids_list.append(obj_cids)
+            bboxes_norm_list.append(obj_boxes)
+            image_ids_list.append(int(row.get("image_id", -1)))
             if is_val:
                 val_imgs_u8.append(torch.from_numpy(np.asarray(pil_im, dtype=np.uint8)).permute(2, 0, 1))
             count += 1
@@ -718,8 +730,11 @@ def build_coco256_latent_cache(
     patch_std_128 = (sq_p / max(n_tok, 1) - (sum_p / max(n_tok, 1)).pow(2)).clamp_min(1e-10).sqrt().float()
 
     obj_cat_mat = torch.full((len(obj_cat_ids_list), max_objects), -1, dtype=torch.int16)
-    for i, row in enumerate(obj_cat_ids_list):
-        obj_cat_mat[i, : len(row)] = torch.tensor(row, dtype=torch.int16)
+    bboxes_mat = torch.zeros((len(bboxes_norm_list), max_objects, 4), dtype=torch.float32)
+    for i, (row_c, row_b) in enumerate(zip(obj_cat_ids_list, bboxes_norm_list)):
+        obj_cat_mat[i, : len(row_c)] = torch.tensor(row_c, dtype=torch.int16)
+        if row_b:
+            bboxes_mat[i, : len(row_b)] = torch.tensor(row_b, dtype=torch.float32)
 
     payload = {
         "track": f"coco{image_size}",
@@ -737,6 +752,8 @@ def build_coco256_latent_cache(
         "cat_names": cat_names,
         "query_key_ids": torch.stack(query_key_ids_list, dim=0),  # [N, grid*grid] int8
         "obj_cat_ids": obj_cat_mat,                               # [N, max_objects] int16
+        "bboxes_norm": bboxes_mat,                                # [N, max_objects, 4] float32
+        "image_ids": torch.tensor(image_ids_list, dtype=torch.int64),
         "max_objects": max_objects,
         "val_images_uint8": torch.stack(val_imgs_u8, dim=0) if val_imgs_u8 else None,
     }

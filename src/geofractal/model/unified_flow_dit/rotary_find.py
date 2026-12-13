@@ -24,6 +24,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def fp32_guard(device: torch.device):
+    """Disable autocast for a short block so strict-fp32 matmul/bmm/SDPA/trig ops never silently downcast to bf16."""
+    dev_type = device.type if device.type in ("cuda", "cpu", "xpu", "mps") else "cpu"
+    return torch.amp.autocast(device_type=dev_type, enabled=False)
+
+
 class RMSNorm(nn.Module):
     """Parameter-light RMSNorm (always zero weight decay in scoped AdamW)."""
 
@@ -33,8 +39,11 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        rms = x.float().pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
-        return ((x.float() * rms) * self.weight.float()).to(x.dtype)
+        with fp32_guard(x.device):
+            xf = x.float()
+            rms = xf.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
+            out = (xf * rms) * self.weight.float()
+        return out.to(x.dtype)
 
 
 def build_rotary_frequencies(
@@ -81,18 +90,20 @@ def build_rotary_frequencies(
 
 
 def apply_rotate_half(x: torch.Tensor, angles: torch.Tensor) -> torch.Tensor:
-    """Exact fp32-angle rotate-half transformation.
+    """Exact fp32-angle rotate-half transformation (guarded against bf16 autocast).
 
     Args:
         x: (..., 2*P)
         angles: broadcastable to (..., P)
     """
     p = x.shape[-1] // 2
-    a = x[..., :p].float()
-    b = x[..., p:].float()
-    c = angles.float().cos()
-    s = angles.float().sin()
-    out = torch.cat((a * c - b * s, a * s + b * c), dim=-1)
+    with fp32_guard(x.device):
+        a = x[..., :p].float()
+        b = x[..., p:].float()
+        ang = angles.float()
+        c = ang.cos()
+        s = ang.sin()
+        out = torch.cat((a * c - b * s, a * s + b * c), dim=-1)
     return out.to(x.dtype)
 
 
@@ -223,21 +234,24 @@ class UnitCarrierRotaryFindCrossAttention(nn.Module):
         query_bound_mask: Optional[torch.Tensor] = None,
         key_bound_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Compute exact rotated unit-carrier inner product (B, 1, N_q, N_k) in fp32.
+        """Compute exact rotated unit-carrier inner product (B, 1, N_q, N_k) in strict fp32.
 
         Representing rotated unit carrier e^{i phi} = (cos phi, sin phi) / sqrt(P):
             <c(phi_q), c(phi_k)> = (1/P) * sum_j cos(phi_q,j - phi_k,j) in [-1, +1].
         """
         P = query_phases.shape[-1]
         inv_p = 1.0 / float(P)
-        cq = torch.cat((query_phases.float().cos(), query_phases.float().sin()), dim=-1)  # (B, N_q, 2P)
-        ck = torch.cat((key_phases.float().cos(), key_phases.float().sin()), dim=-1)      # (B, N_k, 2P)
-        if query_bound_mask is not None:
-            cq = cq * query_bound_mask.float()[..., None]
-        if key_bound_mask is not None:
-            ck = ck * key_bound_mask.float()[..., None]
-        # (B, 1, N_q, N_k) in [-1, 1]
-        scores = torch.matmul(cq, ck.transpose(-1, -2)) * inv_p
+        with fp32_guard(query_phases.device):
+            qp = query_phases.float()
+            kp = key_phases.float()
+            cq = torch.cat((qp.cos(), qp.sin()), dim=-1)  # (B, N_q, 2P)
+            ck = torch.cat((kp.cos(), kp.sin()), dim=-1)  # (B, N_k, 2P)
+            if query_bound_mask is not None:
+                cq = cq * query_bound_mask.float()[..., None]
+            if key_bound_mask is not None:
+                ck = ck * key_bound_mask.float()[..., None]
+            # (B, 1, N_q, N_k) in [-1, 1] — strictly fp32 even inside bf16 autocast
+            scores = torch.matmul(cq, ck.transpose(-1, -2)) * inv_p
         return scores[:, None, :, :]
 
     def forward(
@@ -264,18 +278,20 @@ class UnitCarrierRotaryFindCrossAttention(nn.Module):
         q = self.q_head_norm(q)
         k = self.k_head_norm(k)
 
-        # Strict fp32 attention logits (prevents bf16 overflow / S-1801 trap)
+        # Strict fp32 attention logits & phase binding (guarded so bf16 autocast cannot silently downcast matmul)
         scale = 1.0 / math.sqrt(Hd)
-        logits = torch.matmul(q.float(), k.float().transpose(-1, -2)) * scale * self.content_scale.float()
+        with fp32_guard(x.device):
+            logits = torch.matmul(q.float(), k.float().transpose(-1, -2)) * scale * self.content_scale.float()
 
-        if find_enabled and query_phases is not None and key_phases is not None:
-            find_scores = self._carrier_scores(query_phases, key_phases, query_bound_mask, key_bound_mask)
-            logits = logits + self.find_gain.float().clamp(min=0.0) * find_scores
+            if find_enabled and query_phases is not None and key_phases is not None:
+                find_scores = self._carrier_scores(query_phases, key_phases, query_bound_mask, key_bound_mask)
+                logits = logits + self.find_gain.float().clamp(min=0.0) * find_scores
 
-        if cond_valid_mask is not None:
-            logits = logits.masked_fill(~cond_valid_mask[:, None, None, :].bool(), -1e9)
+            if cond_valid_mask is not None:
+                logits = logits.masked_fill(~cond_valid_mask[:, None, None, :].bool(), -1e9)
 
-        attn = logits.softmax(dim=-1)
-        out = torch.matmul(attn, v.float()).to(x.dtype)
+            attn = logits.softmax(dim=-1)
+            out = torch.matmul(attn, v.float()).to(x.dtype)
+
         out = self.out_proj(out.transpose(1, 2).reshape(B, Nq, D))
         return out, (attn if return_attn else None)

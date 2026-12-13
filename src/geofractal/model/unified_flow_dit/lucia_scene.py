@@ -40,7 +40,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .rotary_find import RMSNorm
+from .rotary_find import RMSNorm, fp32_guard
 
 # ------------------------------------------------------------------ Exact Lucia v1.2 Grammar Constants
 LUCIA_STEPS: Tuple[str, ...] = (
@@ -483,8 +483,14 @@ def format_lucia_image_prompt(
     depth: str = "medium",
     full: bool = True,
     include_lettering: bool = False,
+    helper_caption: str = "",
+    helper_tags: str = "",
 ) -> str:
-    """Exact trained user prompt for Lucia v1.2 image-to-scene-document generation (no system prompt)."""
+    """Exact trained user prompt for Lucia v1.2 image-to-scene-document generation (no system prompt).
+
+    Matches `qwen_symbolic_thinking.extract.with_helpers` when `helper_caption` and/or `helper_tags`
+    are supplied: appends `Helper caption: ...` then `Helper tags: ...` on their own lines.
+    """
     look = LOOK_DEPTH.get(depth, LOOK_DEPTH["medium"])
     if full:
         words = WORDINGS_DEPTH.get(depth, WORDINGS_DEPTH["medium"])
@@ -496,6 +502,12 @@ def format_lucia_image_prompt(
         p = f"Look at this picture and think it through in writing, {look}, ending with a caption."
     if include_lettering:
         p = p + " Ensure you include visible text and the expression related to it into the rows."
+    hc = (helper_caption or "").strip()
+    ht = (helper_tags or "").strip()
+    if hc:
+        p = p + f"\nHelper caption: {hc}"
+    if ht:
+        p = p + f"\nHelper tags: {ht}"
     return p
 
 
@@ -783,7 +795,7 @@ class LuciaVisionDocumentExtractor:
         """
         N = len(docs)
         D = int(self.spec["hidden_dim"])
-        sec_embs = torch.zeros((N, max_sections, D), dtype=torch.float16)
+        sec_embs = torch.zeros((N, max_sections, D), dtype=torch.bfloat16)
         role_ids = torch.zeros((N, max_sections), dtype=torch.long)
         facet_ids = torch.zeros((N, max_sections), dtype=torch.long)
         prov_ids = torch.full((N, max_sections), PROVENANCE_TO_ID["unknown"], dtype=torch.long)
@@ -834,7 +846,7 @@ class LuciaVisionDocumentExtractor:
                         span_h = h[bi, tok_idxs]  # [T_span, D]
                         # Combine content-span mean + final content token (avoids BOS sink dilution)
                         vec = 0.5 * span_h.mean(dim=0) + 0.5 * span_h[-1]
-                        sec_embs[g_idx, si] = vec.to(torch.float16)
+                        sec_embs[g_idx, si] = vec.to(torch.bfloat16)
                         role_ids[g_idx, si] = sec.role_id
                         facet_ids[g_idx, si] = sec.facet_id
                         prov_ids[g_idx, si] = sec.provenance_id
@@ -914,15 +926,15 @@ class _BidirectionalSceneBlock(nn.Module):
         qkv = self.qkv(h).view(B, L, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = self.q_norm(qkv[0]), self.k_norm(qkv[1]), qkv[2]
 
-        # Strict fp32 attention logits + safe key mask (if an entire row is empty, avoid NaN)
+        # Strict fp32 attention logits + safe key mask (guarded against silent bf16 autocast)
         has_any = valid_mask.any(dim=-1, keepdim=True)  # [B, 1]
         safe_mask = torch.where(has_any, valid_mask, torch.ones_like(valid_mask))
-        attn_bias = torch.zeros((B, 1, 1, L), device=x.device, dtype=torch.float32)
-        attn_bias = attn_bias.masked_fill(~safe_mask[:, None, None, :], -1e9)
-
-        attn_out = F.scaled_dot_product_attention(
-            q.float(), k.float(), v.float(), attn_mask=attn_bias, is_causal=False
-        ).to(x.dtype)
+        with fp32_guard(x.device):
+            attn_bias = torch.zeros((B, 1, 1, L), device=x.device, dtype=torch.float32)
+            attn_bias = attn_bias.masked_fill(~safe_mask[:, None, None, :], -1e9)
+            attn_out = F.scaled_dot_product_attention(
+                q.float(), k.float(), v.float(), attn_mask=attn_bias, is_causal=False
+            ).to(x.dtype)
         attn_out = self.proj(attn_out.transpose(1, 2).reshape(B, L, D))
         x = x + attn_out * valid_mask[..., None].to(x.dtype)
 
@@ -1108,12 +1120,13 @@ class LuciaSceneDocumentEncoder(nn.Module):
         Measures whether the 5 Lucia facets (`ENTITY`, `LAYOUT`, `OPTICS`, `AFFECT`, `VERIFY`)
         remain geometrically distinct on the unit shell S^{D-1} rather than collapsing together.
         """
-        v = F.normalize(facet_tokens.float(), dim=-1, eps=1e-6)  # [B, 5, D]
-        edges = v[:, 1:, :] - v[:, :1, :]                        # [B, 4, D]
-        gram = torch.bmm(edges, edges.transpose(1, 2))           # [B, 4, 4]
-        eye = torch.eye(4, device=gram.device, dtype=gram.dtype)[None]
-        det = torch.linalg.det(gram + 1e-6 * eye).clamp_min(0.0)
-        return torch.sqrt(det) / 24.0
+        with fp32_guard(facet_tokens.device):
+            v = F.normalize(facet_tokens.float(), dim=-1, eps=1e-6)  # [B, 5, D]
+            edges = v[:, 1:, :] - v[:, :1, :]                        # [B, 4, D]
+            gram = torch.bmm(edges, edges.transpose(1, 2))           # [B, 4, 4]
+            eye = torch.eye(4, device=gram.device, dtype=torch.float32)[None]
+            det = torch.linalg.det(gram + 1e-6 * eye).clamp_min(0.0)
+            return torch.sqrt(det) / 24.0
 
     @staticmethod
     def compose_facets(
@@ -1269,9 +1282,10 @@ class ZeroBornSceneConditioningBlock(nn.Module):
         k = self.k_norm(self.k_proj(kv_in).view(B, M, self.num_heads, self.head_dim).transpose(1, 2))
         v = self.v_proj(kv_in).view(B, M, self.num_heads, self.head_dim).transpose(1, 2)
 
-        attn_out = F.scaled_dot_product_attention(
-            q.float(), k.float(), v.float(), attn_mask=attn_bias, is_causal=False
-        ).to(x.dtype)
+        with fp32_guard(x.device):
+            attn_out = F.scaled_dot_product_attention(
+                q.float(), k.float(), v.float(), attn_mask=attn_bias, is_causal=False
+            ).to(x.dtype)
         delta = self.out_proj(attn_out.transpose(1, 2).reshape(B, N, D))
 
         if scene_global is not None:
