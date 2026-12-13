@@ -460,33 +460,143 @@ def test_hf_export_example_uses_single_space_uncond_and_dynamic_res():
     assert "512x512" in script
 
 
-def test_combo_pack_audit_markdown_credits_gpt6_luna_and_rows_c_d():
-    """Verify eval_c007_combo_pack_audit.py accurately names GPT-6 Luna and renders Rows (c) & (d)."""
+def test_combo_pack_audit_markdown_credits_gpt6_luna_and_rows_c_d(tmp_path):
+    """Verify eval_c007_combo_pack_audit.py accurately names GPT-6 Luna, renders Tracks A/B/C, and avoids human draft leak."""
     import importlib.util
     from pathlib import Path
 
     p = Path(__file__).resolve().parents[1] / "scripts" / "eval_c007_combo_pack_audit.py"
+    src = p.read_text(encoding="utf-8")
+    # Ensure pure photo-only combo pack passes [""] * n_ev (never ev_human_caps) and uses full 512px input
+    assert 'generate_helper_captions_batch(\n        pil_full, [""] * n_ev' in src
+    assert "resize((384, 384)" not in src
+
     spec = importlib.util.spec_from_file_location("eval_c007_combo_pack_audit", str(p))
     mod = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
     spec.loader.exec_module(mod)
 
+    # Verify load_pack_at_prompt_rows parses lucia_alone & pack_medium aligned by image_id
+    pp_path = tmp_path / "pack_at_prompt.jsonl"
+    pp_path.write_text(
+        '{"image_id": 139, "human_caption": "two dogs on a bench", '
+        '"lucia_alone": "see: Two dogs rest on a bench.\\nmood: calm", '
+        '"pack_medium": "see: Two brown dogs sit on a wooden bench in a sunlit park.\\nlight: warm morning light\\nmood: cheerful"}\n',
+        encoding="utf-8",
+    )
+    loaded = mod.load_pack_at_prompt_rows(pp_path, [139], depth="medium")
+    assert loaded is not None
+    assert loaded["prompts"] == ["two dogs on a bench"]
+    assert "Two brown dogs" in loaded["pack_medium_desc"][0]
+    assert "warm morning light" in loaded["pack_medium_desc"][0]
+    assert "cheerful" not in loaded["pack_medium_desc"][0]
+
     md = mod.render_combo_pack_markdown_section(
         audit_rows={
-            "luna_teacher_fused": {"clip_own": 24.1, "clip_own_scene": 25.2, "clip_wrong_doc": 8.1, "box_hit_rate": 0.72, "box_mean_iou": 0.51, "crop_clip_mean": 22.1, "pose_valid_rate": 0.90},
-            "combo_chain_fused": {"clip_own": 23.9, "clip_own_scene": 25.0, "clip_wrong_doc": 8.0, "box_hit_rate": 0.71, "box_mean_iou": 0.50, "crop_clip_mean": 22.0, "pose_valid_rate": 0.89},
-            "lucia_solo_fused": {"clip_own": 22.8, "clip_own_scene": 23.1, "clip_wrong_doc": 8.4, "box_hit_rate": 0.65, "box_mean_iou": 0.45, "crop_clip_mean": 21.4, "pose_valid_rate": 0.84},
-            "combo_wrong_doc": {"clip_own": 21.0, "clip_own_scene": 18.0, "clip_wrong_doc": 14.5, "box_hit_rate": 0.58, "box_mean_iou": 0.41, "crop_clip_mean": 20.5, "pose_valid_rate": 0.80},
+            "human_0bbox": {"clip_alt_human": 23.0, "clip_wrong_doc": 8.0, "box_hit_rate": 0.45, "box_mean_iou": 0.25, "count_mae": 1.2, "crop_clip_mean": 21.0, "pose_valid_rate": 0.85},
+            "luna_main_0bbox": {"clip_alt_human": 24.4, "clip_wrong_doc": 8.1, "box_hit_rate": 0.58, "box_mean_iou": 0.34, "count_mae": 0.9, "crop_clip_mean": 22.3, "pose_valid_rate": 0.90},
+            "combo_main_0bbox": {"clip_alt_human": 24.1, "clip_wrong_doc": 8.0, "box_hit_rate": 0.55, "box_mean_iou": 0.32, "count_mae": 1.0, "crop_clip_mean": 22.0, "pose_valid_rate": 0.89},
+            "lucia_solo_main_0bbox": {"clip_alt_human": 23.2, "clip_wrong_doc": 8.2, "box_hit_rate": 0.49, "box_mean_iou": 0.28, "count_mae": 1.1, "crop_clip_mean": 21.5, "pose_valid_rate": 0.86},
+            "combo_wrong_main_0bbox": {"clip_alt_human": 14.0, "clip_wrong_doc": 22.5, "box_hit_rate": 0.12, "box_mean_iou": 0.05, "count_mae": 2.4, "crop_clip_mean": 17.5, "pose_valid_rate": 0.80},
+            "luna_teacher_fused": {"clip_alt_human": 24.1, "clip_wrong_doc": 8.1, "pixel_l1_vs_right_doc": 18.2, "box_hit_rate": 0.72, "box_mean_iou": 0.51, "crop_clip_mean": 22.1, "pose_valid_rate": 0.90},
+            "combo_chain_fused": {"clip_alt_human": 23.9, "clip_wrong_doc": 8.0, "pixel_l1_vs_right_doc": 0.0, "box_hit_rate": 0.71, "box_mean_iou": 0.50, "crop_clip_mean": 22.0, "pose_valid_rate": 0.89},
+            "lucia_solo_fused": {"clip_alt_human": 22.8, "clip_wrong_doc": 8.4, "pixel_l1_vs_right_doc": 21.1, "box_hit_rate": 0.65, "box_mean_iou": 0.45, "crop_clip_mean": 21.4, "pose_valid_rate": 0.84},
+            "combo_wrong_doc": {"clip_alt_human": 21.0, "clip_wrong_doc": 14.5, "pixel_l1_vs_right_doc": 34.0, "box_hit_rate": 0.58, "box_mean_iou": 0.41, "crop_clip_mean": 20.5, "pose_valid_rate": 0.80},
         },
-        val_mse_rows={"luna_teacher_fused": 0.881, "combo_chain_fused": 0.884, "lucia_solo_fused": 0.895, "combo_wrong_doc": 0.912},
-        meta={"n_eval": 256, "combo_well_formed_pct": 98.4, "solo_well_formed_pct": 94.1},
+        val_mse_rows={"luna_main_0bbox": 0.89, "combo_main_0bbox": 0.90, "luna_teacher_fused": 0.881, "combo_chain_fused": 0.884},
+        meta={"n_eval": 256, "vlm_input_px": 512, "combo_well_formed_pct": 98.4, "solo_well_formed_pct": 94.1, "has_fused_grid": True},
+        prompt_expansion_rows={
+            "prompt_only_0bbox": {"clip_prompt": 24.0, "prompt_obj_recall": 0.71, "prompt_obj_recall_no_person": 0.68, "prompt_count_exact_rate": 0.40, "prompt_count_mae": 0.8, "pose_person_recall": 0.92, "pose_valid_rate": 0.88},
+            "prompt_lucia_alone_0bbox": {"clip_prompt": 24.1, "prompt_obj_recall": 0.72, "prompt_obj_recall_no_person": 0.69, "prompt_count_exact_rate": 0.41, "prompt_count_mae": 0.8, "pose_person_recall": 0.92, "pose_valid_rate": 0.89},
+            "prompt_pack_medium_0bbox": {"clip_prompt": 24.8, "prompt_obj_recall": 0.78, "prompt_obj_recall_no_person": 0.75, "prompt_count_exact_rate": 0.45, "prompt_count_mae": 0.7, "pose_person_recall": 0.94, "pose_valid_rate": 0.91},
+        },
     )
     assert "GPT-6 Luna" in md
     assert "Claude Haiku" in md
-    assert "combo_chain_fused" in md
-    assert "lucia_solo_fused" in md
-    assert "combo_wrong_doc" in md
+    assert "Track A" in md and "combo_main_0bbox" in md and "luna_main_0bbox" in md
+    assert "Track B" in md and "combo_chain_fused" in md and "lucia_solo_fused" in md
+    assert "Track C" in md and "prompt_pack_medium_0bbox" in md
     assert "c007_combo_pack_vs_solo_vs_luna.png" in md
+    assert "c007_combo_pack_fused_gtbox.png" in md
+    assert "c007_pack_at_prompt_comparison.png" in md
+
+
+def test_prompt_expansion_parser_and_per_photo_audit():
+    """Verify COCO-80 prompt object/count extraction, box-free prompt scoring, and per-photo arrays."""
+    from geofractal.model.unified_flow_dit.lucia_eval_audit import (
+        evaluate_lucia_scene_and_anatomy,
+        evaluate_prompt_expansion_rows,
+        extract_prompt_coco_objects_and_counts,
+        score_detections_against_prompt,
+    )
+
+    kinds, counts = extract_prompt_coco_objects_and_counts(
+        "Two brown dogs sitting next to a hot dog on a wooden table near a bus stop with no cars."
+    )
+    assert "dog" in kinds and "hot dog" in kinds and "dining table" in kinds
+    assert "bus" not in kinds, "bus stop must not match bus"
+    assert "car" not in kinds, "negated 'no cars' must be skipped"
+    assert (2, "dog") in counts
+
+    sc = score_detections_against_prompt(
+        det_names=["dog", "dog", "dining table"],
+        det_scores=[0.91, 0.88, 0.75],
+        prompt_kinds={"dog", "hot dog", "dining table"},
+        prompt_counts=[(2, "dog")],
+    )
+    assert sc["kind_hits"] == 2.0 and sc["n_kinds"] == 3.0
+    assert sc["count_exact"] == 1.0 and sc["count_abs_err"] == 0.0
+
+    class _MockJudge:
+        def embed_texts(self, texts):
+            out = []
+            for t in texts:
+                if "red" in t:
+                    out.append([1.0, 0.0, 0.0, 0.0])
+                elif "blue" in t:
+                    out.append([0.0, 1.0, 0.0, 0.0])
+                else:
+                    out.append([0.0, 0.0, 1.0, 0.0])
+            return torch.tensor(out, dtype=torch.float32)
+
+        def embed_images(self, imgs_u8):
+            r = imgs_u8[:, 0].float().mean(dim=(1, 2))
+            b = imgs_u8[:, 2].float().mean(dim=(1, 2))
+            z = torch.zeros_like(r)
+            return torch.stack([r, b, z, z], dim=-1) + 1e-4
+
+    im_ok = torch.zeros((2, 3, 64, 64), dtype=torch.uint8)
+    im_ok[0, 0] = 250
+    im_ok[1, 2] = 250
+    res, pp = evaluate_lucia_scene_and_anatomy(
+        {"combo_main_0bbox": im_ok},
+        human_captions=["a red car", "a blue boat"],
+        alt_human_captions=["red sedan on road", "blue ship on water"],
+        own_scene_captions=["red sedan on road", "blue ship on water"],
+        wrong_scene_captions=["blue ship on water", "red sedan on road"],
+        gt_boxes_norm_list=[[(0.1, 0.1, 0.9, 0.9)], [(0.1, 0.1, 0.9, 0.9)]],
+        gt_cat_names_list=[["car"], ["boat"]],
+        judge=_MockJudge(),
+        device=torch.device("cpu"),
+        run_detectors=False,
+        return_per_photo=True,
+    )
+    assert res["combo_main_0bbox"]["clip_alt_human"] > 95.0
+    assert len(pp["combo_main_0bbox"]["clip_alt_human"]) == 2
+    assert len(pp["combo_main_0bbox"]["crop_clip"]) == 2
+
+    pe_res, pe_pp = evaluate_prompt_expansion_rows(
+        {"prompt_only_0bbox": im_ok, "prompt_pack_medium_0bbox": im_ok},
+        prompts=["a red car", "a blue boat"],
+        alt_human_captions=["red sedan", "blue ship"],
+        judge=_MockJudge(),
+        device=torch.device("cpu"),
+        run_detectors=False,
+        return_per_photo=True,
+    )
+    assert pe_res["prompt_pack_medium_0bbox"]["clip_prompt"] > 95.0
+    assert len(pe_pp["prompt_pack_medium_0bbox"]["clip_prompt"]) == 2
+
 
 
 
