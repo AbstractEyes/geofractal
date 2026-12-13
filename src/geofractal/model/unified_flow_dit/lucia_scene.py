@@ -1267,7 +1267,7 @@ class ZeroBornSceneConditioningBlock(nn.Module):
         M = scene_cond.shape[1]
         if scene_valid_mask is not None:
             row_has = scene_valid_mask.any(dim=-1)  # [B]
-            if not bool(row_has.any()):
+            if (not torch.compiler.is_compiling()) and (not bool(row_has.any())):
                 return x
             safe_mask = torch.where(row_has[:, None], scene_valid_mask, torch.ones_like(scene_valid_mask))
             row_gate = row_has.to(x.dtype)[:, None, None]

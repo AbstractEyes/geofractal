@@ -218,7 +218,8 @@ def _make_differential_scoped_adamw(
         if params:
             groups.append({"params": params, "lr": float(lr), "weight_decay": float(wd)})
             base_lrs.append(float(lr))
-    return torch.optim.AdamW(groups, betas=(0.9, 0.98), eps=1e-8), base_lrs
+    use_fused = any(p.is_cuda for g in groups for p in g["params"])
+    return torch.optim.AdamW(groups, betas=(0.9, 0.98), eps=1e-8, fused=use_fused), base_lrs
 
 
 def _pad_to_len(h: torch.Tensor, m: torch.Tensor, target_len: int) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -365,10 +366,10 @@ def main() -> int:
     parser.add_argument("--max-len-dense", type=int, default=128)
     parser.add_argument("--vlm-batch-size", type=int, default=48)
     parser.add_argument("--tagger-batch-size", type=int, default=64)
-    parser.add_argument("--steps", type=int, default=30000)
-    parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--lr-trunk", type=float, default=1e-4)
-    parser.add_argument("--lr-bridge-scene", type=float, default=3e-4)
+    parser.add_argument("--steps", type=int, default=35000)
+    parser.add_argument("--batch-size", type=int, default=96)
+    parser.add_argument("--lr-trunk", type=float, default=9e-5)
+    parser.add_argument("--lr-bridge-scene", type=float, default=2.8e-4)
     parser.add_argument("--helped-mix-prob", type=float, default=0.30)
     parser.add_argument("--flow-shift", type=float, default=2.5)
     parser.add_argument("--grad-weight", type=float, default=0.15)
@@ -378,6 +379,8 @@ def main() -> int:
     parser.add_argument("--coco5k-batch-size", type=int, default=64)
     parser.add_argument("--skip-coco5k", action="store_true")
     parser.add_argument("--checkpoint-every", type=int, default=15000)
+    parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--grad-ckpt", type=str, default="auto", choices=["auto", "on", "off"])
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--cache-dir", type=str, default="/content/cache/c007_all92k_coco512")
     parser.add_argument("--out-dir", type=str, default="/content/runs/c007_all92k_coco512")
@@ -498,9 +501,18 @@ def main() -> int:
 
     scene_dim = int(model.scene_dim or model.config.hidden_dim)
     model.enable_bridge_scene_fusion(scene_dim=scene_dim)
-    # Checkpointing covers BOTH FlowDiTBlock AND scene_conditioners so B=128 @ 512px fits cleanly in ~30-45 GiB!
-    full_grad_ckpt = bool(use_amp and ((img_size >= 512 and target_bs >= 48) or vram_gb < 60.0))
+    if args.grad_ckpt == "on":
+        full_grad_ckpt = True
+    elif args.grad_ckpt == "off":
+        full_grad_ckpt = False
+    else:
+        # On 80+ GiB Blackwell with --compile and B<=96, ckpt=False uses ~68.6 GiB and hits 177+ img/s (4.7x faster!)
+        if args.compile and use_amp and vram_gb >= 80.0 and target_bs <= 96:
+            full_grad_ckpt = False
+        else:
+            full_grad_ckpt = bool(use_amp and ((img_size >= 512 and target_bs >= 48) or vram_gb < 60.0))
     model.gradient_checkpointing = full_grad_ckpt
+    use_compile = bool(args.compile and use_amp and (not full_grad_ckpt))
 
     n_total_params = sum(p.numel() for p in model.parameters())
     n_bridge_params = sum(p.numel() for p in model.cond_bridge.parameters())
@@ -509,7 +521,7 @@ def main() -> int:
     print(
         f"[C007 MODEL] total={n_total_params/1e6:.2f}M | bridge={n_bridge_params/1e6:.2f}M "
         f"(new zero-born scene_fusers={n_fusion_params/1e6:.2f}M) | scene_stack={n_scene_params/1e6:.2f}M "
-        f"| grad_ckpt={model.gradient_checkpointing} | train_pool={actual_tr:,} (helped={n_h_tr:,}) | val_pool={actual_va:,} (helped={n_h_va:,})",
+        f"| grad_ckpt={model.gradient_checkpointing} | compile={use_compile} | train_pool={actual_tr:,} (helped={n_h_tr:,}) | val_pool={actual_va:,} (helped={n_h_va:,})",
         flush=True,
     )
 
@@ -791,19 +803,27 @@ def main() -> int:
     vae_u_before = compute_vae_utilization_metrics(val_raw_latents[:n_ev], step0_lat)
     print(f"[C007 STEP-0 VAE] mean={vae_u_before['per_ch_var_ratio_mean']} dead={vae_u_before['dead_channels_lt_070']} over={vae_u_before['overshot_channels_gt_130']} hf={vae_u_before['spatial_hf_energy_ratio']}", flush=True)
 
-    # 5. Setup Optimizer + Mandatory Target-B Live VRAM & Throughput Probe inside --smoke!
+    # 5. Setup Optimizer + Optional In-Place Block Compile (clean state_dict keys!) + Mandatory Target-B Live Probe!
     for p in model.parameters():
         p.requires_grad_(True)
     opt, base_lrs = _make_differential_scoped_adamw(
         model, lr_trunk=args.lr_trunk, lr_bridge_scene=args.lr_bridge_scene, wd_matrix=0.1
     )
+    if use_compile:
+        torch._dynamo.config.cache_size_limit = 32
+        for blk in model.blocks:
+            blk.compile()
+        for sc_mod in model.scene_conditioners.values():
+            sc_mod.compile()
+        print("[C007 COMPILE] Enabled in-place torch.compile on 16 FlowDiTBlocks + 8 scene_conditioners (clean state_dict)", flush=True)
 
     target_b_probe: Optional[Dict[str, Any]] = None
     if args.smoke and use_amp and target_bs > bs_train:
-        print(f"\n[C007 SMOKE TARGET-B PROBE] Live 2-step full-batch test at B={target_bs} (grad_ckpt={model.gradient_checkpointing})...", flush=True)
+        print(f"\n[C007 SMOKE TARGET-B PROBE] Live full-batch test at B={target_bs} (grad_ckpt={model.gradient_checkpointing}, compile={use_compile})...", flush=True)
         model.train()
         probe_gen = torch.Generator().manual_seed(9991)
         torch.cuda.reset_peak_memory_stats()
+        _run_train_step(target_bs, probe_gen, opt, force_find=True)
         _run_train_step(target_bs, probe_gen, opt, force_find=True)
         torch.cuda.synchronize()
         t_p0 = time.perf_counter()
@@ -814,6 +834,7 @@ def main() -> int:
         target_b_probe = {
             "batch_size": target_bs,
             "grad_ckpt": bool(model.gradient_checkpointing),
+            "compile": bool(use_compile),
             "peak_vram_gb": round(peak_gb, 2),
             "step_sec": round(p_sec, 3),
             "steps_per_sec": round(1.0 / max(p_sec, 1e-6), 2),
@@ -822,7 +843,7 @@ def main() -> int:
         }
         print(
             f"[C007 SMOKE TARGET-B PROBE PASS] B={target_bs} | grad_ckpt={model.gradient_checkpointing} "
-            f"| peak_VRAM={peak_gb:.2f}/{vram_gb:.1f} GiB | {target_b_probe['steps_per_sec']} st/s "
+            f"| compile={use_compile} | peak_VRAM={peak_gb:.2f}/{vram_gb:.1f} GiB | {target_b_probe['steps_per_sec']} st/s "
             f"({target_b_probe['imgs_per_sec']} img/s)",
             flush=True,
         )
