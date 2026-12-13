@@ -797,10 +797,10 @@ def _build_model_card(
         n_tok_card = g_sz * g_sz
         if "ffhq" in str(track_name).lower():
             lic_block = "license: cc-by-nc-sa-4.0\n"
-            weights_lic_note = "Model weights inherit **CC BY-NC-SA 4.0** (non-commercial) from the FFHQ training corpus; custom `AutoModel` code is licensed under **[Apache License 2.0](LICENSE)**."
+            weights_lic_note = "Model weights inherit **CC BY-NC-SA 4.0** (non-commercial) from the FFHQ training corpus; custom `AutoModel` code files remain licensed under **[Apache License 2.0](LICENSE)**."
         elif "coco" in str(track_name).lower():
-            lic_block = "license: other\nlicense_name: apache-2.0-code-coco-flickr-data\nlicense_link: LICENSE\n"
-            weights_lic_note = "Custom `AutoModel` code and model architecture are licensed under **[Apache License 2.0](LICENSE)** (`Copyright 2026 AbstractEyes / AbstractPhil`). Weights were trained on MS-COCO 2017 images (mixed Flickr Creative Commons licenses; annotations CC BY 4.0)."
+            lic_block = "license: cc-by-nc-sa-4.0\n"
+            weights_lic_note = "Model weights are licensed under **CC BY-NC-SA 4.0** (MS-COCO 2017 training photos include non-commercial Flickr Creative Commons licenses; annotations CC BY 4.0); custom `AutoModel` code files remain licensed under **[Apache License 2.0](LICENSE)** (`Copyright 2026 AbstractEyes / AbstractPhil`)."
         else:
             lic_block = "license: apache-2.0\n"
             weights_lic_note = "Licensed under the **[Apache License 2.0](LICENSE)** (`Copyright 2026 AbstractEyes / AbstractPhil`)."
