@@ -619,23 +619,44 @@ class SharedWeightHelpedLuciaRunner:
 
     @torch.no_grad()
     def encode_texts_bf16(
-        self, texts: Sequence[str], max_len: int = 128, batch_size: int = 64
+        self,
+        texts: Sequence[str],
+        max_len: int = 128,
+        batch_size: int = 64,
+        mmap_path: Optional[Path] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Encode captions with the merged Lucia LM -> (states [N, max_len, D] bf16 CPU, mask bool CPU)."""
+        """Encode captions with the merged Lucia LM -> (states [N, max_len, D] bf16 CPU, mask bool CPU).
+
+        Pre-allocates output buffers directly (optionally file-backed via `mmap_path`) to avoid
+        `torch.cat` peak RAM doubling on 100k-scale caption sets.
+        """
         if not self._merged:
             self.merge_for_lucia()
+        n = len(texts)
+        L = int(max_len)
+        D = int(self.spec["hidden_dim"])
+        if mmap_path is not None:
+            mp = Path(mmap_path)
+            mp.parent.mkdir(parents=True, exist_ok=True)
+            if mp.exists():
+                mp.unlink()
+            st = torch.UntypedStorage.from_file(str(mp), shared=True, nbytes=max(1, n * L * D * 2))
+            out_h = torch.empty(0, dtype=torch.bfloat16).set_(st, 0, (n, L, D))
+        else:
+            out_h = torch.empty((n, L, D), dtype=torch.bfloat16)
+        out_m = torch.empty((n, L), dtype=torch.bool)
+
         orig_side = self.tokenizer.padding_side
         self.tokenizer.padding_side = "right"
-        all_h: List[torch.Tensor] = []
-        all_m: List[torch.Tensor] = []
         try:
-            for s0 in range(0, len(texts), batch_size):
-                chunk = [t if (t and t.strip()) else " " for t in texts[s0 : s0 + batch_size]]
+            for s0 in range(0, n, batch_size):
+                s1 = min(n, s0 + batch_size)
+                chunk = [t if (t and t.strip()) else " " for t in texts[s0:s1]]
                 tok = self.tokenizer(
                     chunk,
                     padding="max_length",
                     truncation=True,
-                    max_length=int(max_len),
+                    max_length=L,
                     return_tensors="pt",
                 )
                 ids = tok["input_ids"].to(self.device)
@@ -646,12 +667,11 @@ class SharedWeightHelpedLuciaRunner:
                 out = self.lm(input_ids=ids, attention_mask=am, output_hidden_states=True, use_cache=False)
                 h = out.hidden_states[-2]
                 m_bool = am.bool()
-                h = (h.float() * m_bool[..., None].float()).cpu().to(torch.bfloat16)
-                all_h.append(h)
-                all_m.append(m_bool.cpu())
+                out_h[s0:s1] = (h.float() * m_bool[..., None].float()).cpu().to(torch.bfloat16)
+                out_m[s0:s1] = m_bool.cpu()
         finally:
             self.tokenizer.padding_side = orig_side
-        return torch.cat(all_h, dim=0), torch.cat(all_m, dim=0)
+        return out_h, out_m
 
     @torch.no_grad()
     def encode_pooled_phrases_bf16(self, phrases: Sequence[str], batch_size: int = 128) -> torch.Tensor:
@@ -1023,3 +1043,489 @@ def build_coco_helped_multiview_cache(
     torch.save(bundle_payload, bundle_path)
     print(f"[CACHE:C007] Saved complete multi-view cache -> {lat_path} & {bundle_path}", flush=True)
     return {"latents": lat_path, "jsonl": jsonl_path, "bundle": bundle_path}
+
+
+def _try_load_existing_helped_from_hf(dataset_hf_repo: str, filename: str = "helped_captions_coco512.jsonl") -> Dict[int, Dict[str, Any]]:
+    """If an Apache-2.0 helped-look JSONL already exists on HF, load it keyed by `image_id` to skip Pass 1-3."""
+    if not dataset_hf_repo:
+        return {}
+    try:
+        from huggingface_hub import hf_hub_download
+
+        lp = hf_hub_download(dataset_hf_repo, filename, repo_type="dataset")
+        by_id: Dict[int, Dict[str, Any]] = {}
+        with open(lp, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                by_id[int(rec["image_id"])] = rec
+        print(f"[CACHE:ALL92K] Loaded {len(by_id):,} pre-existing helped-look rows from hf://{dataset_hf_repo}", flush=True)
+        return by_id
+    except Exception:
+        return {}
+
+
+def _bank_helped_dataset_to_hf(
+    jsonl_path: Path,
+    out_ds_dir: Path,
+    dataset_hf_repo: str,
+    n_helped_tr: int,
+    n_helped_va: int,
+    well_formed_rate: float,
+    lucia_model: str,
+) -> Optional[str]:
+    """Immediately upload the Apache-2.0 helped-look JSONL dataset to HF right after Pass 3 (before training!)."""
+    from .hf_export import _APACHE_2_0_LICENSE
+
+    out_ds_dir.mkdir(parents=True, exist_ok=True)
+    dst_jsonl = out_ds_dir / "helped_captions_coco512.jsonl"
+    if jsonl_path.resolve() != dst_jsonl.resolve():
+        import shutil
+        shutil.copyfile(jsonl_path, dst_jsonl)
+    (out_ds_dir / "LICENSE").write_text(_APACHE_2_0_LICENSE.strip() + "\n", encoding="utf-8")
+    spec = LUCIA_ADAPTER_SPECS[lucia_model]
+    card = f"""---
+license: apache-2.0
+task_categories:
+  - image-to-text
+  - text-to-image
+  - object-detection
+language:
+  - en
+tags:
+  - coco
+  - lucia
+  - helped-look
+  - symbolic-image-captions
+  - apache-2.0
+---
+
+# COCO-512 Apache-2.0 Multi-Model Helped-Look Captions & GT Boxes
+
+Reusable Apache-2.0 helped-look caption and symbolic scene manifest covering **`{n_helped_tr:,}` train + `{n_helped_va:,}` val** high-resolution (`512x512` center-cropped) MS-COCO 2017 images, built with the exact 3-pass Apache-2.0 chain from `AbstractPhil/think-symbolic-images-testbed`:
+
+1. **Guaranteed Ground-Truth COCO Boxes**: strict `[x_min, y_min, x_max, y_max]` annotations from `detection-datasets/coco` joined 1-to-1 by `image_id` to all 5 official MS-COCO 2017 human captions (`phiyodr/coco2017`).
+2. **Pass 1 — Pre-Tagger (`Helper tags`)**: `{WD_EVA02_TAGGER_REPO}` (`Apache-2.0`, strict `float32`, BGR, thresholds `0.35`/`0.75`, rating + gender/count tags stripped).
+3. **Pass 2 — Pre-Captioner (`Helper caption`)**: original base `{spec['base_model']}` (`Apache-2.0`, no LoRA) refining the official COCO human caption as `DRAFT` with the anti-hallucination `detailed` prompt.
+4. **Pass 3 — Final Looker**: `{spec['lora_adapter']}` (`Apache-2.0`, `Lucia 2B v1.2`) called with `Helper caption:` + `Helper tags:` (`{well_formed_rate*100:.1f}%` well-formed structured rows).
+
+## Licensing & Attribution
+- **Generated helper tags, refined helper captions, and Lucia symbolic rows**: **Apache-2.0** (every model in the chain is Apache-2.0).
+- **No images redistributed**: stores only `image_id`, normalized GT boxes, and text annotations.
+- **MS-COCO 2017 annotations (`detection-datasets/coco`, `phiyodr/coco2017`)**: CC BY 4.0 (underlying Flickr photos retain their original Creative Commons licenses).
+"""
+    (out_ds_dir / "README.md").write_text(card, encoding="utf-8")
+
+    tok = (os.environ.get("HF_WRITE_TOKEN") or os.environ.get("HF_TOKEN") or "").strip()
+    if not tok or not dataset_hf_repo:
+        return None
+    try:
+        from huggingface_hub import HfApi
+        api = HfApi(token=tok)
+        api.create_repo(dataset_hf_repo, repo_type="dataset", exist_ok=True)
+        api.upload_folder(folder_path=str(out_ds_dir), repo_id=dataset_hf_repo, repo_type="dataset")
+        url = f"https://huggingface.co/datasets/{dataset_hf_repo}"
+        print(f"[CACHE:ALL92K] Banked reusable Apache-2.0 helped-look dataset immediately -> {url}", flush=True)
+        return url
+    except Exception as exc:
+        print(f"[CACHE:ALL92K] Immediate dataset upload skipped/failed (will retry at end): {exc}", flush=True)
+        return None
+
+
+def build_coco_all92k_with_helped_cache(
+    cache_dir: Path,
+    *,
+    n_train: int = 96000,
+    n_val: int = 5000,
+    n_helped_train: int = 12000,
+    n_helped_val: int = 256,
+    image_size: int = 512,
+    min_side: int = 420,
+    val_min_side: int = 0,
+    grid_size: int = 32,
+    max_objects: int = 8,
+    lucia_model: str = "lucia_2b_v12",
+    lucia_depth: str = "medium",
+    max_len_human: int = 32,
+    max_len_dense: int = 128,
+    spec_n_train: int = 2048,
+    vlm_batch_size: int = 48,
+    tagger_batch_size: int = 64,
+    dataset_hf_repo: str = "",
+    bank_dataset_now: bool = True,
+    compute_val_inception: bool = True,
+    device: torch.device = torch.device("cuda"),
+) -> Dict[str, Any]:
+    """Stream ALL high-res COCO-2017 train photos (~92.6k) + ALL COCO-2017 val photos (~4.95k)
+    directly into disk-backed (`UntypedStorage.from_file`) normalized `fp16` patch tokens (zero
+    double-buffering, zero host-RAM OOM!), encode 2 real official human COCO captions per photo for
+    ALL ~97.5k photos into disk-backed `bf16` storage, extract full `COCO-5k` real Inception-v3
+    features (40 MB) before freeing full val pixels, and run the 3-pass Apache-2.0 Helped-Look +
+    Pentachoron SceneDoc chain on `n_helped_train + n_helped_val` photos (reusing existing HF rows
+    if present, and banking newly generated rows to HF immediately BEFORE training starts!).
+    """
+    from datasets import load_dataset
+
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    jsonl_path = cache_dir / f"helped_captions_coco{image_size}.jsonl"
+    existing_helped = _try_load_existing_helped_from_hf(dataset_hf_repo) if dataset_hf_repo else {}
+
+    cap_map = load_coco2017_human_captions()
+    print(
+        f"[CACHE:ALL92K] Streaming up to {n_train:,} train (min_side>={min_side}) + {n_val:,} val "
+        f"(min_side>={val_min_side}) COCO-{image_size} photos w/ strict xyxy GT boxes...",
+        flush=True,
+    )
+    ds_tr = load_dataset("detection-datasets/coco", split="train", streaming=True)
+    try:
+        ds_va = load_dataset("detection-datasets/coco", split="val", streaming=True)
+    except ValueError:
+        ds_va = load_dataset("detection-datasets/coco", split="validation", streaming=True)
+    cat_names = _extract_coco_category_names(ds_tr.features)
+
+    # Pre-allocate file-backed fp16 patch-token buffer (eliminates 25.6+25.6 GB torch.cat spike & host OOM!)
+    n_tok = int(grid_size) * int(grid_size)
+    cap_n = int(n_train) + int(n_val)
+    tok_mmap_path = cache_dir / f"all_tokens_coco{image_size}_fp16.bin"
+    if tok_mmap_path.exists():
+        tok_mmap_path.unlink()
+    tok_storage = torch.UntypedStorage.from_file(str(tok_mmap_path), shared=True, nbytes=max(1, cap_n * n_tok * 128 * 2))
+    all_tokens_buf = torch.empty(0, dtype=torch.float16).set_(tok_storage, 0, (cap_n, n_tok, 128))
+    tok_cursor = 0
+
+    vae = Flux2VAEWrapper(device=device)
+    vae_bs = 32 if int(image_size) >= 512 else 64
+
+    val_raw_lat_chunks: List[torch.Tensor] = []
+    val_imgs_u8_all: List[torch.Tensor] = []
+    helped_vlm_imgs: List[Image.Image] = []
+    helped_global_indices: List[int] = []
+
+    query_key_ids_list: List[torch.Tensor] = []
+    obj_cat_ids_list: List[List[int]] = []
+    bboxes_norm_list: List[List[Tuple[float, float, float, float]]] = []
+    image_ids_list: List[int] = []
+    primary_human: List[str] = []
+    alt_human: List[str] = []
+    human_captions_helped: List[List[str]] = []
+
+    # Streaming float64 stats over train split
+    sum_c = torch.zeros(32, dtype=torch.float64)
+    sq_c = torch.zeros(32, dtype=torch.float64)
+    n_pix_tr = 0
+    sum_p = torch.zeros(128, dtype=torch.float64)
+    sq_p = torch.zeros(128, dtype=torch.float64)
+    n_tok_tr = 0
+
+    buf_imgs: List[Image.Image] = []
+    n_val_raw_keep = max(256, int(n_helped_val))
+    t_vae0 = time.perf_counter()
+
+    def _flush_vae(is_val: bool, val_seen_before: int) -> None:
+        nonlocal n_pix_tr, n_tok_tr, tok_cursor
+        if not buf_imgs:
+            return
+        z = vae.encode_pil_batch(buf_imgs, batch_size=vae_bs)  # [b, 32, 64, 64] fp16
+        b_now = int(z.shape[0])
+        zf = z.to(torch.float64)
+        pf = patchify_latents(zf, patch_size=2)                # [b, 1024, 128] float64
+        if not is_val:
+            sum_c.add_(zf.sum(dim=(0, 2, 3)))
+            sq_c.add_(zf.pow(2).sum(dim=(0, 2, 3)))
+            n_pix_tr += int(zf.shape[0] * zf.shape[2] * zf.shape[3])
+            sum_p.add_(pf.sum(dim=(0, 1)))
+            sq_p.add_(pf.pow(2).sum(dim=(0, 1)))
+            n_tok_tr += int(pf.shape[0] * pf.shape[1])
+        else:
+            if val_seen_before < n_val_raw_keep:
+                take = min(b_now, n_val_raw_keep - val_seen_before)
+                val_raw_lat_chunks.append(z[:take].clone())
+        all_tokens_buf[tok_cursor : tok_cursor + b_now] = pf.to(torch.float16)
+        tok_cursor += b_now
+        buf_imgs.clear()
+
+    def _stream(ds, limit: int, is_val: bool, min_s: int, helped_cap: int) -> int:
+        cnt = 0
+        helped_cnt = 0
+        for row in ds:
+            if cnt >= limit:
+                break
+            im = row.get("image")
+            iid = int(row.get("image_id", -1))
+            objs = row.get("objects") or {}
+            bboxes = objs.get("bbox") or []
+            cats = objs.get("category") or []
+            if im is None or not bboxes or iid not in cap_map:
+                continue
+            if int(min_s) > 0 and min(im.size) < int(min_s):
+                continue
+            pil_im, crop_box = center_crop_resize_pil(im, size=int(image_size))
+            q_flat, obj_cids, obj_boxes = parse_coco_xyxy_boxes(
+                bboxes, cats, crop_box, grid_size=grid_size, max_objects=max_objects, min_area=0.015
+            )
+            if not obj_cids:
+                continue
+
+            clist = cap_map[iid]
+            ph = max(clist, key=len)
+            ah = clist[0] if clist[0] != ph else (clist[1] if len(clist) > 1 else ph)
+            g_idx = len(image_ids_list)
+
+            primary_human.append(ph)
+            alt_human.append(ah)
+            query_key_ids_list.append(q_flat)
+            obj_cat_ids_list.append(obj_cids)
+            bboxes_norm_list.append(obj_boxes)
+            image_ids_list.append(iid)
+
+            if helped_cnt < helped_cap:
+                helped_global_indices.append(g_idx)
+                human_captions_helped.append(clist)
+                if iid not in existing_helped:
+                    helped_vlm_imgs.append(pil_im.resize((384, 384), Image.BICUBIC))
+                else:
+                    helped_vlm_imgs.append(None)  # type: ignore[arg-type]
+                helped_cnt += 1
+
+            buf_imgs.append(pil_im)
+            if is_val:
+                val_imgs_u8_all.append(torch.from_numpy(np.array(pil_im, dtype=np.uint8, copy=True)).permute(2, 0, 1))
+            cnt += 1
+            if len(buf_imgs) >= vae_bs:
+                _flush_vae(is_val=is_val, val_seen_before=cnt - len(buf_imgs))
+                if cnt % 5000 < vae_bs:
+                    el = time.perf_counter() - t_vae0
+                    print(
+                        f"  [VAE:ALL92K] encoded {cnt:,}/{limit:,} {'val' if is_val else 'train'} photos "
+                        f"({(len(image_ids_list))/max(el,1e-6):.1f} img/s, {el:.0f}s)...",
+                        flush=True,
+                    )
+        _flush_vae(is_val=is_val, val_seen_before=cnt - len(buf_imgs))
+        return cnt
+
+    actual_tr = _stream(ds_tr, n_train, is_val=False, min_s=min_side, helped_cap=n_helped_train)
+    actual_va = _stream(ds_va, n_val, is_val=True, min_s=val_min_side, helped_cap=n_helped_val)
+    vae.unload()
+
+    N = actual_tr + actual_va
+    assert tok_cursor == N, f"Token cursor mismatch: {tok_cursor} != {N}"
+    all_tokens = all_tokens_buf[:N]  # zero-copy file-backed view
+
+    ch_mean = (sum_c / max(n_pix_tr, 1)).float()
+    ch_std = (sq_c / max(n_pix_tr, 1) - (sum_c / max(n_pix_tr, 1)).pow(2)).clamp_min(1e-10).sqrt().float()
+    patch_mean_128 = (sum_p / max(n_tok_tr, 1)).float()
+    patch_std_128 = (sq_p / max(n_tok_tr, 1) - (sum_p / max(n_tok_tr, 1)).pow(2)).clamp_min(1e-10).sqrt().float()
+
+    # Normalize patch tokens IN-PLACE chunk-by-chunk directly on file-backed storage!
+    print(f"[CACHE:ALL92K] Normalizing {actual_tr:,} train + {actual_va:,} val patch tokens in-place...", flush=True)
+    pm_v = patch_mean_128.view(1, 1, 128)
+    ps_v = patch_std_128.clamp_min(1e-5).view(1, 1, 128)
+    for s0 in range(0, N, 2048):
+        s1 = min(N, s0 + 2048)
+        all_tokens[s0:s1] = ((all_tokens[s0:s1].float() - pm_v) / ps_v).to(torch.float16)
+
+    # Extract full COCO-5k real Inception-v3 features (40 MB) immediately, then keep only head val pixels (200 MB)!
+    val_inception_features: Optional[torch.Tensor] = None
+    if compute_val_inception and val_imgs_u8_all:
+        from geofractal.router.prefab.agatha_v2.metrics import inception_extractor
+
+        t_inc0 = time.perf_counter()
+        inc = inception_extractor(device=str(device))
+        inc_chunks = []
+        for s0 in range(0, len(val_imgs_u8_all), 64):
+            batch_u8 = torch.stack(val_imgs_u8_all[s0 : s0 + 64], dim=0)
+            inc_chunks.append(inc(batch_u8).float().cpu())
+        val_inception_features = torch.cat(inc_chunks, dim=0)
+        del inc, inc_chunks
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        print(
+            f"[CACHE:ALL92K] Extracted real COCO-{len(val_imgs_u8_all)} Inception-v3 features "
+            f"{tuple(val_inception_features.shape)} in {time.perf_counter()-t_inc0:.1f}s (freed full val pixels)",
+            flush=True,
+        )
+    val_images_uint8 = torch.stack(val_imgs_u8_all[:n_val_raw_keep], dim=0) if val_imgs_u8_all else torch.zeros((0, 3, image_size, image_size), dtype=torch.uint8)
+    del val_imgs_u8_all
+    gc.collect()
+
+    val_raw_latents = torch.cat(val_raw_lat_chunks, dim=0) if val_raw_lat_chunks else torch.zeros((0, 32, grid_size * 2, grid_size * 2), dtype=torch.float16)
+    del val_raw_lat_chunks
+
+    obj_cat_mat = torch.full((N, max_objects), -1, dtype=torch.int16)
+    bboxes_mat = torch.zeros((N, max_objects, 4), dtype=torch.float32)
+    for i, (rc, rb) in enumerate(zip(obj_cat_ids_list, bboxes_norm_list)):
+        obj_cat_mat[i, : len(rc)] = torch.tensor(rc, dtype=torch.int16)
+        if rb:
+            bboxes_mat[i, : len(rb)] = torch.tensor(rb, dtype=torch.float32)
+
+    # Helped-look 3-pass chain on the `M_help = n_h_tr + n_h_va` slice (reusing any HF-cached rows!)
+    M_help = len(helped_global_indices)
+    n_h_tr = sum(1 for gi in helped_global_indices if gi < actual_tr)
+    n_h_va = M_help - n_h_tr
+    assert helped_global_indices[:n_h_tr] == list(range(n_h_tr)), "Helped train indices must be contiguous [0..n_h_tr)"
+    assert helped_global_indices[n_h_tr:] == list(range(actual_tr, actual_tr + n_h_va)), "Helped val indices must be contiguous [actual_tr..actual_tr+n_h_va)"
+    need_pos = [pos for pos, gi in enumerate(helped_global_indices) if image_ids_list[gi] not in existing_helped]
+
+    helper_tags_h: List[str] = [""] * M_help
+    helper_caps_h: List[str] = [""] * M_help
+    lucia_docs_h: List[Optional[LuciaSceneDocument]] = [None] * M_help
+
+    for pos, gi in enumerate(helped_global_indices):
+        iid = image_ids_list[gi]
+        if iid in existing_helped:
+            rec = existing_helped[iid]
+            helper_tags_h[pos] = str(rec.get("helper_tags", ""))
+            helper_caps_h[pos] = str(rec.get("helper_caption", primary_human[gi]))
+            lucia_docs_h[pos] = parse_lucia_document(str(rec.get("lucia_raw", "")), depth=lucia_depth)
+
+    if need_pos:
+        need_imgs = [helped_vlm_imgs[p] for p in need_pos]
+        print(f"\n[CACHE:ALL92K PASS 1] Running {WD_EVA02_TAGGER_REPO} on {len(need_pos):,} images (reused {M_help - len(need_pos):,})...", flush=True)
+        tagger = WDTaggerV3BatchRunner(device=device)
+        new_tags = tagger.tag_images_batch(need_imgs, batch_size=tagger_batch_size, max_tags=MAX_HELPER_TAGS)
+        tagger.unload()
+        for p, tg in zip(need_pos, new_tags):
+            helper_tags_h[p] = tg
+
+    vlm = SharedWeightHelpedLuciaRunner(model_key=lucia_model, device=device)
+    if need_pos:
+        need_imgs = [helped_vlm_imgs[p] for p in need_pos]
+        need_drafts = [primary_human[helped_global_indices[p]] for p in need_pos]
+        need_tags_l = [helper_tags_h[p] for p in need_pos]
+
+        print(f"\n[CACHE:ALL92K PASS 2] Running base Qwen3.5 (NO LoRA) DRAFT captioner on {len(need_pos):,} images...", flush=True)
+        new_caps = vlm.generate_helper_captions_batch(
+            need_imgs, need_drafts, preset="detailed", max_new_tokens=140, batch_size=vlm_batch_size
+        )
+        for p, hc in zip(need_pos, new_caps):
+            helper_caps_h[p] = hc
+
+        print(f"\n[CACHE:ALL92K PASS 3] Merging {lucia_model} & running helped-look Lucia on {len(need_pos):,} images...", flush=True)
+        vlm.merge_for_lucia()
+        new_docs = vlm.generate_helped_lucia_docs_batch(
+            need_imgs, new_caps, need_tags_l, depth=lucia_depth, full=True, max_new_tokens=320, batch_size=vlm_batch_size
+        )
+        for p, doc in zip(need_pos, new_docs):
+            lucia_docs_h[p] = doc
+    else:
+        vlm.merge_for_lucia()
+
+    del helped_vlm_imgs
+    gc.collect()
+
+    lucia_docs_final: List[LuciaSceneDocument] = [d for d in lucia_docs_h if d is not None]
+    assert len(lucia_docs_final) == M_help
+    well_formed_count = sum(1 for d in lucia_docs_final if d.is_well_formed)
+    wf_rate = round(well_formed_count / max(M_help, 1), 4)
+    print(f"[CACHE:ALL92K PASS 3 SUMMARY] helped_docs={M_help:,} | well_formed={well_formed_count:,}/{M_help:,} ({100.0*wf_rate:.1f}%)", flush=True)
+
+    # Write reusable Apache-2.0 JSONL & IMMEDIATELY bank it to HF BEFORE training starts!
+    with open(jsonl_path, "w", encoding="utf-8") as fh:
+        for pos, gi in enumerate(helped_global_indices):
+            doc = lucia_docs_final[pos]
+            rec = {
+                "split": "train" if gi < actual_tr else "val",
+                "image_id": int(image_ids_list[gi]),
+                "image_size": int(image_size),
+                "bboxes_norm": [[round(v, 5) for v in b] for b in bboxes_norm_list[gi]],
+                "obj_cat_ids": obj_cat_ids_list[gi],
+                "obj_cat_names": [cat_names[c] for c in obj_cat_ids_list[gi]],
+                "human_captions": human_captions_helped[pos],
+                "primary_human_caption": primary_human[gi],
+                "helper_tags": helper_tags_h[pos],
+                "helper_caption": helper_caps_h[pos],
+                "lucia_depth": lucia_depth,
+                "lucia_well_formed": bool(doc.is_well_formed),
+                "lucia_caption": clean_one_line(doc.wordings.get("caption", "")),
+                "lucia_prompt": clean_one_line(doc.wordings.get("prompt", "")),
+                "lucia_tags": clean_one_line(doc.wordings.get("tags", "")),
+                "lucia_raw": doc.raw_text,
+                "models_all_apache_2_0": True,
+                "chain": {
+                    "tagger": WD_EVA02_TAGGER_REPO,
+                    "captioner_base": LUCIA_ADAPTER_SPECS[lucia_model]["base_model"],
+                    "final_looker": LUCIA_ADAPTER_SPECS[lucia_model]["lora_adapter"],
+                },
+            }
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    ds_dir = cache_dir / "helped_dataset_repo"
+    banked_url = _bank_helped_dataset_to_hf(
+        jsonl_path, ds_dir, dataset_hf_repo, n_h_tr, n_h_va, wf_rate, lucia_model
+    ) if bank_dataset_now else None
+
+    # Encode SceneDoc bundles (helped slice + picture-free SPEC_T2I) + ALL ~97.5k real human captions in bf16!
+    print(f"\n[CACHE:ALL92K ENCODE] Encoding {M_help:,} helped SceneDocs + SPEC_T2I + ALL {N:,} real human captions in bf16...", flush=True)
+    lucia_wording_h = [build_lucia_wording_text(doc, fallback=hc) for doc, hc in zip(lucia_docs_final, helper_caps_h)]
+    vis_bundle = vlm.encode_documents_to_section_bundle(lucia_docs_final, max_sections=24, exclude_wordings=(), batch_size=32)
+
+    n_spec_tr = min(int(spec_n_train), n_h_tr)
+    spec_helped_pos = list(range(n_spec_tr)) + list(range(n_h_tr, M_help))
+    spec_prompts = [primary_human[helped_global_indices[p]] for p in spec_helped_pos]
+    spec_docs = vlm.generate_spec_docs_batch(
+        spec_prompts, depth=lucia_depth, full=True, max_new_tokens=320, batch_size=max(32, vlm_batch_size)
+    )
+    spec_bundle = vlm.encode_documents_to_section_bundle(spec_docs, max_sections=24, exclude_wordings=(), batch_size=32)
+
+    t_enc0 = time.perf_counter()
+    human_h, human_m = vlm.encode_texts_bf16(
+        primary_human, max_len=max_len_human, batch_size=128, mmap_path=cache_dir / "human_states_bf16.bin"
+    )
+    alt_human_h, alt_human_m = vlm.encode_texts_bf16(
+        alt_human, max_len=max_len_human, batch_size=128, mmap_path=cache_dir / "alt_human_states_bf16.bin"
+    )
+    helper_h, helper_m = vlm.encode_texts_bf16(helper_caps_h, max_len=max_len_dense, batch_size=64)
+    lucia_h, lucia_m = vlm.encode_texts_bf16(lucia_wording_h, max_len=max_len_dense, batch_size=64)
+    null_dense_h, null_dense_m = vlm.encode_texts_bf16([""], max_len=max_len_dense, batch_size=1)
+    cat_embs = vlm.encode_pooled_phrases_bf16(cat_names, batch_size=128)
+    vlm.unload()
+    print(f"[CACHE:ALL92K ENCODE] Encoded ALL {N:,}x2 human + {M_help:,}x2 helped captions in {time.perf_counter()-t_enc0:.1f}s", flush=True)
+
+    return {
+        "n_train": actual_tr,
+        "n_val": actual_va,
+        "n_helped_train": n_h_tr,
+        "n_helped_val": n_h_va,
+        "helped_global_indices": torch.tensor(helped_global_indices, dtype=torch.long),
+        "all_tokens": all_tokens,                                     # [N, n_tok, 128] fp16 file-backed normalized
+        "val_raw_latents": val_raw_latents,                           # [<=256, 32, 64, 64] fp16 raw
+        "val_images_uint8": val_images_uint8,                         # [<=256, 3, 512, 512] uint8
+        "val_inception_features": val_inception_features,             # [actual_va, 2048] fp32 for full COCO-5k FID/KID
+        "latent_mean": ch_mean,
+        "latent_std": ch_std,
+        "patch_mean_128": patch_mean_128,
+        "patch_std_128": patch_std_128,
+        "cat_names": cat_names,
+        "query_key_ids": torch.stack(query_key_ids_list, dim=0),      # [N, n_tok] int8
+        "obj_cat_ids": obj_cat_mat,                                   # [N, max_objects] int16
+        "bboxes_norm": bboxes_mat,                                    # [N, max_objects, 4] float32
+        "image_ids": torch.tensor(image_ids_list, dtype=torch.int64),
+        "max_objects": max_objects,
+        "primary_human_captions": primary_human,
+        "helper_captions": helper_caps_h,
+        "helper_tags": helper_tags_h,
+        "lucia_wording_texts": lucia_wording_h,
+        "lucia_well_formed_rate": wf_rate,
+        "max_len_human": int(max_len_human),
+        "max_len_dense": int(max_len_dense),
+        "human_states": human_h,                                      # [N, max_len_human, D] bf16 file-backed
+        "human_mask": human_m,
+        "alt_human_states": alt_human_h,                              # [N, max_len_human, D] bf16 file-backed
+        "alt_human_mask": alt_human_m,
+        "helper_states": helper_h,                                    # [M_help, max_len_dense, D] bf16
+        "helper_mask": helper_m,
+        "lucia_states": lucia_h,                                      # [M_help, max_len_dense, D] bf16
+        "lucia_mask": lucia_m,
+        "null_dense_states": null_dense_h[0],
+        "null_dense_mask": null_dense_m[0],
+        "cat_embs": cat_embs,
+        "vis_bundle": vis_bundle,                                     # [M_help, ...]
+        "spec_n_train": n_spec_tr,
+        "spec_bundle": spec_bundle,                                   # [n_spec_tr + n_h_va, ...]
+        "jsonl_path": jsonl_path,
+        "dataset_bundle_dir": ds_dir,
+        "banked_dataset_url": banked_url,
+    }
+

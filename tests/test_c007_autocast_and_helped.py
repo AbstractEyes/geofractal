@@ -244,3 +244,76 @@ def test_helped_look_hygiene_and_strict_coco_xyxy_boxes():
     # Top-left belongs to slot 0 (large box), bottom-right foreground belongs to slot 1 (painted on top)
     assert int(q_grid[1, 1].item()) == 0
     assert int(q_grid[10, 10].item()) == 1
+
+
+def test_gradient_checkpointing_with_scene_conditioners_and_fusers():
+    """Verify gradient_checkpointing=True wraps BOTH FlowDiTBlock and scene_conditioners with exact parity & finite grads."""
+    torch.manual_seed(123)
+    m_ref = _build_tiny_c006_model()
+    m_ref.enable_bridge_scene_fusion(scene_dim=64)
+    # Give non-zero weights to zero-born heads so scene_conditioners and scene_fusers actively participate
+    with torch.no_grad():
+        nn.init.normal_(m_ref.patch_out.weight, std=0.05)
+        nn.init.normal_(m_ref.cond_bridge.out_proj.weight, std=0.05)
+        for sf in m_ref.cond_bridge.scene_fusers:
+            nn.init.normal_(sf.out_proj.weight, std=0.05)
+        for sc in m_ref.scene_conditioners.values():
+            nn.init.normal_(sc.out_proj.weight, std=0.05)
+
+    m_ckpt = _build_tiny_c006_model()
+    m_ckpt.enable_bridge_scene_fusion(scene_dim=64)
+    m_ckpt.load_state_dict(m_ref.state_dict(), strict=True)
+    m_ref.gradient_checkpointing = False
+    m_ckpt.gradient_checkpointing = True
+
+    # Mixed batch mirroring 70/30 all-92.6k + helped-look training: rows 0,2 active scene; rows 1,3 empty (all-False)
+    B = 4
+    x0 = torch.randn(B, 16, 16)
+    t = torch.tensor([0.2, 0.4, 0.6, 0.8])
+    noise = torch.randn_like(x0)
+    c = torch.randn(B, 8, 48)
+    cm = torch.ones(B, 8, dtype=torch.bool)
+    se = torch.randn(B, 6, 48)
+    ri = torch.zeros(B, 6, dtype=torch.long)
+    fi = torch.arange(6, dtype=torch.long).remainder(5)[None].expand(B, -1)
+    pi = torch.zeros(B, 6, dtype=torch.long)
+    sm = torch.tensor(
+        [[True] * 6, [False] * 6, [True] * 6, [False] * 6],
+        dtype=torch.bool,
+    )
+
+    m_ref.train()
+    m_ckpt.train()
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        sc_ref = m_ref.encode_scene_bundle(se, ri, fi, pi, sm)
+        out_ref = m_ref.rectified_flow_loss(
+            x0, 4, 4, cond=c, cond_valid_mask=cm, t=t, noise=noise,
+            find_enabled=False, scene_cond=sc_ref.scene_tokens,
+            scene_valid_mask=sc_ref.scene_mask, scene_global=sc_ref.scene_global,
+            scene_scale=1.0, scene_fusion_scale=1.0, grad_weight=0.15, patch_size=2,
+        )
+        sc_ck = m_ckpt.encode_scene_bundle(se, ri, fi, pi, sm)
+        out_ck = m_ckpt.rectified_flow_loss(
+            x0, 4, 4, cond=c, cond_valid_mask=cm, t=t, noise=noise,
+            find_enabled=False, scene_cond=sc_ck.scene_tokens,
+            scene_valid_mask=sc_ck.scene_mask, scene_global=sc_ck.scene_global,
+            scene_scale=1.0, scene_fusion_scale=1.0, grad_weight=0.15, patch_size=2,
+        )
+
+    assert torch.isfinite(out_ck["loss"]), "Checkpointed loss is non-finite on mixed active/empty scene batch"
+    assert float((out_ref["v_pred"] - out_ck["v_pred"]).abs().max().item()) <= 1e-5
+
+    out_ref["loss"].backward()
+    out_ck["loss"].backward()
+
+    fuser_g = sum(float(p.grad.abs().sum().item()) for p in m_ckpt.cond_bridge.scene_fusers.parameters() if p.grad is not None)
+    cond_g = sum(float(p.grad.abs().sum().item()) for p in m_ckpt.scene_conditioners.parameters() if p.grad is not None)
+    assert fuser_g > 0.0, "Zero grad into cond_bridge.scene_fusers under gradient_checkpointing=True"
+    assert cond_g > 0.0, "Zero grad into scene_conditioners under gradient_checkpointing=True"
+    for (n1, p1), (n2, p2) in zip(m_ref.named_parameters(), m_ckpt.named_parameters()):
+        assert n1 == n2
+        if p1.grad is not None:
+            assert p2.grad is not None, f"Missing checkpointed grad for {n2}"
+            assert torch.isfinite(p2.grad).all(), f"Non-finite checkpointed grad for {n2}"
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-4, rtol=1e-3), f"Grad mismatch for {n2}"
+

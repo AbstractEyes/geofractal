@@ -772,10 +772,42 @@ def _build_model_card(
 | Failing Control: `WRONG_PHASE` | `{find_ev.get('wrong_phase_v_mse')}` | `{find_ev.get('wrong_phase_grounding')}` |
 """
 
+        coco5k_ev = (receipt or {}).get("eval_coco5k") or {}
+        coco5k_md = ""
+        if coco5k_ev:
+            rows5k = []
+            for cname, cres in coco5k_ev.items():
+                rows5k.append(
+                    f"| `{cname}` | `{cres.get('n_prompts')}` | **`{cres.get('fid_5k')}`** | "
+                    f"**`{cres.get('kid_5k_mean')}`** ± `{cres.get('kid_5k_std')}` | "
+                    f"**`{cres.get('clip_5k_mean')}`** ± `{cres.get('clip_5k_se')}` |"
+                )
+            coco5k_md = (
+                "\n### Full `COCO-5k` Held-Out Evaluation (`25`-Step Midpoint `CFG=5.0`, Real MS-COCO Human Captions)\n"
+                "| Condition | Prompts | `FID-5k` ↓ | `KID-5k (100×1000)` ↓ | `CLIP ViT-L/14` ↑ |\n"
+                "|---|---:|---:|---:|---:|\n"
+                + "\n".join(rows5k)
+                + "\n"
+            )
+
+        g_sz = int(config_dict.get("grid_size", 16))
+        p_sd = int(config_dict.get("latent_patch_size", 2))
+        lat_side = g_sz * p_sd
+        img_px = lat_side * 8
+        n_tok_card = g_sz * g_sz
+        if "ffhq" in str(track_name).lower():
+            lic_block = "license: cc-by-nc-sa-4.0\n"
+            weights_lic_note = "Model weights inherit **CC BY-NC-SA 4.0** (non-commercial) from the FFHQ training corpus; custom `AutoModel` code is licensed under **[Apache License 2.0](LICENSE)**."
+        elif "coco" in str(track_name).lower():
+            lic_block = "license: other\nlicense_name: apache-2.0-code-coco-flickr-data\nlicense_link: LICENSE\n"
+            weights_lic_note = "Custom `AutoModel` code and model architecture are licensed under **[Apache License 2.0](LICENSE)** (`Copyright 2026 AbstractEyes / AbstractPhil`). Weights were trained on MS-COCO 2017 images (mixed Flickr Creative Commons licenses; annotations CC BY 4.0)."
+        else:
+            lic_block = "license: apache-2.0\n"
+            weights_lic_note = "Licensed under the **[Apache License 2.0](LICENSE)** (`Copyright 2026 AbstractEyes / AbstractPhil`)."
+
         return f"""---
 library_name: transformers
-license: apache-2.0
-{bm_block}{ds_block}tags:
+{lic_block}{bm_block}{ds_block}tags:
   - geofractal
   - text-to-image
   - rectified-flow
@@ -797,20 +829,20 @@ Real-image research checkpoint from the **AbstractEyes / geofractal** geometric 
 
 | Field | Value |
 |---|---|
-| Track / Dataset | `{track_name}` (`256×256` RGB) |
-| VAE | `{config_dict.get('vae_id')}` (`subfolder="vae"`, `32×32×32` latent, `2×2` patches → `256` tokens × `128`-d) |
+| Track / Dataset | `{track_name}` (`{img_px}×{img_px}` RGB) |
+| VAE | `{config_dict.get('vae_id')}` (`subfolder="vae"`, `32×{lat_side}×{lat_side}` latent, `{p_sd}×{p_sd}` patches → `{n_tok_card}` tokens × `128`-d) |
 | Text Encoder | {enc_label} (`cond_dim={config_dict['cond_dim']}`) |
 | Trunk Architecture | `UnifiedFlowDiT`: `{config_dict['num_layers']}` layers, `d={config_dict['hidden_dim']}`, `h={config_dict['num_heads']}`, `{n_trunk}` params, `GoldenIrrational` 2D axial RoPE + alternating `[chordal, softmax]` (`Golden_HybridChordal`) + Unit-Carrier Rotary `FIND` cross-attention (`find_layers={config_dict['find_layers']}`) |
-| Optimizer & EMA | Scoped Matrix `AdamW` (`wd=0.1` transport/readout, `wd=0.0` norms/biases/gates) + `pHEMA (g=8)` + `bf16` GEMMs with strict `fp32` attention logits |
+| Optimizer & EMA | Scoped Matrix `AdamW` (`wd=0.1` transport/readout, `wd=0.0` norms/biases/gates) + `pHEMA (g=8)` + `bf16` GEMMs with strict `fp32_guard` attention/head precision |
 
-{eval_md}{find_md}{spec_md}{img_md}
+{eval_md}{coco5k_md}{find_md}{spec_md}{img_md}
 ## Quickstart (`AutoModel`)
 
-See [`example_inference.py`](example_inference.py) for a complete runnable script that loads this checkpoint with `AutoModel.from_pretrained("{repo_id}", trust_remote_code=True)`, encodes prompts, runs 25-step Midpoint `CFG=3.0` sampling, and decodes `256×256` PNGs via `AutoencoderKLFlux2`.
+See [`example_inference.py`](example_inference.py) for a complete runnable script that loads this checkpoint with `AutoModel.from_pretrained("{repo_id}", trust_remote_code=True)`, encodes prompts, runs 25-step Midpoint sampling, and decodes `{img_px}×{img_px}` PNGs via `AutoencoderKLFlux2`.
 
 ## License & Upstream Attribution
 
-- **Model Weights & Custom `AutoModel` Code**: Licensed under the **[Apache License 2.0](LICENSE)** (`Copyright 2026 AbstractEyes / AbstractPhil`).
+- **Model Weights & Custom `AutoModel` Code**: {weights_lic_note}
 - **Upstream Components**:
   - Autoencoder (`{config_dict.get('vae_id')}`): Apache License 2.0.
   - Conditioning backbone ({enc_label}): Apache License 2.0.

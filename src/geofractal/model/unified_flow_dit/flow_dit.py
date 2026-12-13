@@ -754,6 +754,8 @@ class UnifiedFlowDiT(nn.Module):
 
         find_attns: Dict[int, torch.Tensor] = {}
         for idx, blk in enumerate(self.blocks):
+            sidx = str(idx)
+            sc_mod = self.scene_conditioners[sidx] if (use_scene and sidx in self.scene_conditioners) else None
             if use_ckpt:
                 def _run_blk(
                     h_in: torch.Tensor,
@@ -764,7 +766,11 @@ class UnifiedFlowDiT(nn.Module):
                     qbm_in: Optional[torch.Tensor],
                     kbm_in: Optional[torch.Tensor],
                     cvm_in: Optional[torch.Tensor],
+                    sc_in: Optional[torch.Tensor],
+                    svm_in: Optional[torch.Tensor],
+                    sg_in: Optional[torch.Tensor],
                     _blk: FlowDiTBlock = blk,
+                    _sc_mod: Optional[nn.Module] = sc_mod,
                 ) -> torch.Tensor:
                     out_h, _ = _blk(
                         h_in,
@@ -781,6 +787,15 @@ class UnifiedFlowDiT(nn.Module):
                         find_enabled=find_enabled,
                         return_find_attn=False,
                     )
+                    if _sc_mod is not None and sc_in is not None:
+                        out_h = _sc_mod(
+                            out_h,
+                            scene_cond=sc_in,
+                            scene_valid_mask=svm_in,
+                            scene_global=sg_in,
+                            t_emb=t_in,
+                            scale=eff_scene_scale,
+                        )
                     return out_h
 
                 h = torch.utils.checkpoint.checkpoint(
@@ -793,6 +808,9 @@ class UnifiedFlowDiT(nn.Module):
                     query_bound_mask,
                     key_bound_mask,
                     cond_valid_mask,
+                    scene_cond,
+                    scene_valid_mask,
+                    scene_global,
                     use_reentrant=False,
                 )
                 fa = None
@@ -812,19 +830,17 @@ class UnifiedFlowDiT(nn.Module):
                     find_enabled=find_enabled,
                     return_find_attn=return_find_attns,
                 )
+                if sc_mod is not None:
+                    h = sc_mod(
+                        h,
+                        scene_cond=scene_cond,
+                        scene_valid_mask=scene_valid_mask,
+                        scene_global=scene_global,
+                        t_emb=t_emb,
+                        scale=eff_scene_scale,
+                    )
             if fa is not None:
                 find_attns[idx] = fa
-
-            sidx = str(idx)
-            if use_scene and sidx in self.scene_conditioners:
-                h = self.scene_conditioners[sidx](
-                    h,
-                    scene_cond=scene_cond,
-                    scene_valid_mask=scene_valid_mask,
-                    scene_global=scene_global,
-                    t_emb=t_emb,
-                    scale=eff_scene_scale,
-                )
             for sname in spec_names:
                 scale = self.specialist_scales.get(sname, 1.0)
                 if scale != 0.0 and sidx in self.specialists[sname]:
