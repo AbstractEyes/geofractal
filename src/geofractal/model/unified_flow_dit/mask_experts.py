@@ -513,6 +513,7 @@ class MaskGovernedFlowLoss(nn.Module):
         outside_anchor_weight: float = 0.0,
         min_domain_tokens: float = 16.0,
         eps: float = 1e-6,
+        per_sample_domain_norm: bool = False,
     ):
         super().__init__()
         self.base_weight = float(base_weight)
@@ -524,6 +525,7 @@ class MaskGovernedFlowLoss(nn.Module):
         self.outside_anchor_weight = float(outside_anchor_weight)
         self.min_domain_tokens = max(0.0, float(min_domain_tokens))
         self.eps = float(eps)
+        self.per_sample_domain_norm = bool(per_sample_domain_norm)
 
     def _time_weight(self, t: torch.Tensor) -> torch.Tensor:
         tf = t.float()
@@ -540,6 +542,7 @@ class MaskGovernedFlowLoss(nn.Module):
         mask_4d: Optional[torch.Tensor],
         min_tokens: float = 0.0,
         eps: float = 1e-6,
+        per_sample: bool = False,
     ) -> torch.Tensor:
         dx_err = ((vp[:, :, :, 1:] - vp[:, :, :, :-1]) - (vt[:, :, :, 1:] - vt[:, :, :, :-1])).pow(2)
         dy_err = ((vp[:, :, 1:, :] - vp[:, :, :-1, :]) - (vt[:, :, 1:, :] - vt[:, :, :-1, :])).pow(2)
@@ -548,6 +551,21 @@ class MaskGovernedFlowLoss(nn.Module):
         mx = mask_4d[:, :, :, 1:] * mask_4d[:, :, :, :-1]
         my = mask_4d[:, :, 1:, :] * mask_4d[:, :, :-1, :]
         c = float(vp.shape[1])
+        if per_sample:
+            mx_sum = mx.flatten(1).sum(dim=1)
+            my_sum = my.flatten(1).sum(dim=1)
+            zeros = torch.zeros_like(mx_sum)
+            lx_b = torch.where(
+                mx_sum > 0.0,
+                (dx_err * mx).flatten(1).sum(dim=1) / (mx_sum.clamp_min(min_tokens) * c + eps),
+                zeros,
+            )
+            ly_b = torch.where(
+                my_sum > 0.0,
+                (dy_err * my).flatten(1).sum(dim=1) / (my_sum.clamp_min(min_tokens) * c + eps),
+                zeros,
+            )
+            return (0.5 * (lx_b + ly_b)).mean()
         lx = (
             (dx_err * mx).sum() / (mx.sum().clamp_min(min_tokens) * c + eps)
             if bool((mx > 0).any())
@@ -594,13 +612,24 @@ class MaskGovernedFlowLoss(nn.Module):
                 if sm.shape[-2:] != (H, W):
                     sm = F.interpolate(sm, size=(H, W), mode="area")
                 sm = sm.to(vp.device).clamp_min(0.0)
-                base_loss = (sq_err * sm).sum() / (sm.sum() * float(C) + self.eps)
+                if self.per_sample_domain_norm:
+                    sm_sum = sm.flatten(1).sum(dim=1)
+                    base_b = torch.where(
+                        sm_sum > 0.0,
+                        (sq_err * sm).flatten(1).sum(dim=1) / (sm_sum * float(C) + self.eps),
+                        torch.zeros_like(sm_sum),
+                    )
+                    base_loss = base_b.mean()
+                else:
+                    base_loss = (sq_err * sm).sum() / (sm.sum() * float(C) + self.eps)
             else:
                 sm = None
                 base_loss = sq_err.mean()
 
             grad_loss = (
-                self._masked_spatial_grad_mse(vp, vt, sm, min_tokens=0.0, eps=self.eps)
+                self._masked_spatial_grad_mse(
+                    vp, vt, sm, min_tokens=0.0, eps=self.eps, per_sample=self.per_sample_domain_norm
+                )
                 if self.grad_weight > 0.0
                 else vp.new_zeros(())
             )
@@ -627,17 +656,38 @@ class MaskGovernedFlowLoss(nn.Module):
                     active_mass = float(m.sum().detach().item())
                     domain_active_tokens[dom] = active_mass
                     if active_mass > 0.0:
-                        denom_tokens = max(active_mass, self.min_domain_tokens)
-                        d_flow = (sq_err * m).sum() / (denom_tokens * float(C) + self.eps)
-                        d_grad = (
-                            self._masked_spatial_grad_mse(
-                                vp, vt, m, min_tokens=self.min_domain_tokens, eps=self.eps
+                        if self.per_sample_domain_norm:
+                            mass_b = m.flatten(1).sum(dim=1)
+                            has_b = mass_b > 0.0
+                            denom_b = mass_b.clamp_min(self.min_domain_tokens)
+                            flow_b = torch.where(
+                                has_b,
+                                (sq_err * m).flatten(1).sum(dim=1) / (denom_b * float(C) + self.eps),
+                                torch.zeros_like(mass_b),
                             )
-                            if dgw > 0.0
-                            else vp.new_zeros(())
-                        )
-                        d_tot = dw * d_flow + dgw * d_grad
-                        domain_loss_scales[dom] = float(dw / denom_tokens)
+                            d_flow = flow_b.mean()
+                            d_grad = (
+                                self._masked_spatial_grad_mse(
+                                    vp, vt, m, min_tokens=self.min_domain_tokens, eps=self.eps, per_sample=True
+                                )
+                                if dgw > 0.0
+                                else vp.new_zeros(())
+                            )
+                            d_tot = dw * d_flow + dgw * d_grad
+                            active_scales = torch.where(has_b, dw / denom_b, torch.zeros_like(mass_b))
+                            domain_loss_scales[dom] = float(active_scales.mean().detach().item())
+                        else:
+                            denom_tokens = max(active_mass, self.min_domain_tokens)
+                            d_flow = (sq_err * m).sum() / (denom_tokens * float(C) + self.eps)
+                            d_grad = (
+                                self._masked_spatial_grad_mse(
+                                    vp, vt, m, min_tokens=self.min_domain_tokens, eps=self.eps, per_sample=False
+                                )
+                                if dgw > 0.0
+                                else vp.new_zeros(())
+                            )
+                            d_tot = dw * d_flow + dgw * d_grad
+                            domain_loss_scales[dom] = float(dw / denom_tokens)
                     else:
                         d_tot = vp.new_zeros(())
                         domain_loss_scales[dom] = 0.0
@@ -650,7 +700,16 @@ class MaskGovernedFlowLoss(nn.Module):
                 out_m = (1.0 - union_mask).clamp(0.0, 1.0)
                 if bool((out_m > 0).any()):
                     diff_ref = (vp - v_ref.detach().float()).pow(2)
-                    outside_anchor_loss = (diff_ref * out_m).sum() / (out_m.sum() * float(C) + self.eps)
+                    if self.per_sample_domain_norm:
+                        om_sum = out_m.flatten(1).sum(dim=1)
+                        out_b = torch.where(
+                            om_sum > 0.0,
+                            (diff_ref * out_m).flatten(1).sum(dim=1) / (om_sum * float(C) + self.eps),
+                            torch.zeros_like(om_sum),
+                        )
+                        outside_anchor_loss = out_b.mean()
+                    else:
+                        outside_anchor_loss = (diff_ref * out_m).sum() / (out_m.sum() * float(C) + self.eps)
                     total = total + self.outside_anchor_weight * outside_anchor_loss
 
         return {

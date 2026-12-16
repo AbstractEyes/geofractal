@@ -353,3 +353,74 @@ def test_member_dropout_wrong_mask_and_write_effective_rank(tmp_path: Path):
     dit2 = _tiny_dit()
     with pytest.raises(ValueError, match="content_sha256 mismatch"):
         load_mask_expert_bundle(dit2, bundle, verify_trunk=True, verify_sha256=True)
+
+
+def test_per_sample_domain_norm_exact_ddp_and_ga_parity():
+    """Verify per_sample_domain_norm=True makes masked loss + gradients algebraically invariant
+    across (1-GPU mbs=4, 1-GPU mbs=2 GA=2, 4-GPU DDP mbs=1) even when ranks have wildly
+    different mask areas or completely empty masks (0 pixels).
+    """
+    torch.manual_seed(17)
+    B, C, H, W = 4, 4, 8, 8
+    v_target = torch.randn(B, C, H, W)
+    v_pred_base = (v_target + 0.35 * torch.randn_like(v_target)).detach()
+    v_ref = (v_target + 0.05 * torch.randn_like(v_target)).detach()
+    t = torch.tensor([0.2, 0.4, 0.6, 0.8])
+
+    # Deliberately asymmetric masks: sample 0 has tiny 2px face, sample 1 has huge 25px face,
+    # samples 2 and 3 have ZERO face pixels (simulating empty-mask DDP ranks!)
+    face_m = torch.zeros(B, 1, H, W)
+    face_m[0, 0, 1, 1:3] = 1.0
+    face_m[1, 0, 1:6, 1:6] = 1.0
+    body_m = torch.zeros(B, 1, H, W)
+    body_m[0, 0, 0:4, 0:4] = 1.0
+    body_m[1, 0, 0:7, 0:7] = 1.0
+    body_m[2, 0, 2:6, 2:6] = 1.0
+    # sample 3 has empty body AND empty face
+    spatial_m = torch.ones(B, 1, H, W)
+    spatial_m[2, 0, :4, :] = 0.25
+
+    def _eval_split(per_sample: bool, n_splits: int):
+        crit = MaskGovernedFlowLoss(
+            base_weight=1.0,
+            x0_weight=0.25,
+            grad_weight=0.15,
+            domain_weights={"face": 2.0, "body": 1.5},
+            domain_grad_weights={"face": 0.2, "body": 0.1},
+            outside_anchor_weight=0.5,
+            min_domain_tokens=4.0,
+            per_sample_domain_norm=per_sample,
+        )
+        v_in = v_pred_base.clone().requires_grad_(True)
+        total_loss = 0.0
+        chunk = B // n_splits
+        for s in range(n_splits):
+            sl = slice(s * chunk, (s + 1) * chunk)
+            out = crit(
+                v_in[sl],
+                v_target[sl],
+                t[sl],
+                domain_masks={"face": face_m[sl], "body": body_m[sl]},
+                spatial_loss_mask=spatial_m[sl],
+                v_ref=v_ref[sl],
+            )
+            (out["loss"] / float(n_splits)).backward()
+            total_loss += float(out["loss"].item()) / float(n_splits)
+        return total_loss, v_in.grad.detach().clone()
+
+    l_b4, g_b4 = _eval_split(per_sample=True, n_splits=1)
+    l_b2, g_b2 = _eval_split(per_sample=True, n_splits=2)
+    l_b1, g_b1 = _eval_split(per_sample=True, n_splits=4)
+
+    assert abs(l_b4 - l_b2) < 1e-6, f"b4 vs b2 loss drift: {l_b4} vs {l_b2}"
+    assert abs(l_b4 - l_b1) < 1e-6, f"b4 vs b1 loss drift: {l_b4} vs {l_b1}"
+    assert (g_b4 - g_b2).abs().max().item() < 1e-6
+    assert (g_b4 - g_b1).abs().max().item() < 1e-6
+
+    # Negative control: batch-pooled normalization (per_sample=False) breaks invariance when mbs changes
+    l_pool_b4, _ = _eval_split(per_sample=False, n_splits=1)
+    l_pool_b1, _ = _eval_split(per_sample=False, n_splits=4)
+    assert abs(l_pool_b4 - l_pool_b1) > 0.05, (
+        f"Expected batch-pooled loss to diverge across mbs=4 vs mbs=1 ({l_pool_b4} vs {l_pool_b1})"
+    )
+
