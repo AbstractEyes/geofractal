@@ -64,6 +64,10 @@ from .rotary_find import (
     UnitCarrierRotaryFindCrossAttention,
     fp32_guard,
 )
+from .scene_blob_bridge import (
+    SceneBlobBridgeConfig,
+    ZeroBornSceneBlobBridge,
+)
 
 
 @dataclass
@@ -541,6 +545,10 @@ class UnifiedFlowDiT(nn.Module):
         self.imprint3d_looseness: float = 0.0
         self.imprint3d_mid_layer_idx: int = self.config.num_layers // 2
         self.imprint3d_late_layer_idx: int = max(self.imprint3d_mid_layer_idx + 1, (3 * self.config.num_layers) // 4)
+        # Bidirectional causal Scene-Control <-> 3D Blob cooperation bridge (zero-born, 0.0 skip)
+        self.scene_blob_bridge: Optional[ZeroBornSceneBlobBridge] = None
+        self.scene_blob_bridge_config: Optional[SceneBlobBridgeConfig] = None
+        self.scene_blob_coop_scale: float = 1.0
         # Zero-born Anima-style bidirectional conditioning bridge + token-0 sink guard
         self.cond_bridge: Optional[AnimaCondBridge] = None
         self.cond_bridge_scale: float = 1.0
@@ -891,6 +899,51 @@ class UnifiedFlowDiT(nn.Module):
         if self.imprint3d_subpredictor is not None:
             freeze_module_parameters(self.imprint3d_subpredictor)
 
+    @property
+    def has_scene_blob_bridge(self) -> bool:
+        return self.scene_blob_bridge is not None
+
+    def attach_scene_blob_bridge(
+        self,
+        config: Optional[SceneBlobBridgeConfig] = None,
+        *,
+        dtype: Optional[torch.dtype] = None,
+    ) -> SceneBlobBridgeConfig:
+        """Attach the bidirectional zero-born Scene-Control <-> 3D Blob cooperation bridge.
+
+        Defaults to `torch.float32` master precision so zero-born write-backs never suffer bf16
+        sub-ULP freeze. Infers `imprint3d_dim` and `scene_dim` automatically from attached organs
+        when `config` is omitted. Bit-exact `0.0` output delta at birth and at `coop_scale == 0.0`.
+        """
+        if config is None:
+            i3d_d = int(self.imprint3d_config.inner_dim) if self.imprint3d_config is not None else 384
+            sc_d = int(self.scene_dim) if self.scene_dim is not None else int(self.config.hidden_dim)
+            nh = int(self.config.num_heads)
+            while nh > 1 and (i3d_d % nh != 0 or sc_d % nh != 0):
+                nh //= 2
+            cfg = SceneBlobBridgeConfig(imprint3d_dim=i3d_d, scene_dim=sc_d, num_heads=max(1, nh))
+        else:
+            cfg = copy.deepcopy(config)
+        dev = self.patch_in.weight.device
+        eff_dt = dtype if dtype is not None else torch.float32
+        self.scene_blob_bridge = ZeroBornSceneBlobBridge(cfg).to(device=dev, dtype=eff_dt)
+        self.scene_blob_bridge_config = cfg
+        self.scene_blob_coop_scale = 1.0
+        return cfg
+
+    def set_scene_blob_coop_scale(self, scale: float) -> None:
+        """Dial Scene-Control <-> 3D Blob cooperation strength (`0.0` activates bit-exact skip)."""
+        self.scene_blob_coop_scale = float(scale)
+
+    def unfreeze_scene_blob_bridge(self) -> int:
+        if self.scene_blob_bridge is None:
+            return 0
+        return unfreeze_modules([self.scene_blob_bridge])
+
+    def freeze_scene_blob_bridge(self) -> None:
+        if self.scene_blob_bridge is not None:
+            freeze_module_parameters(self.scene_blob_bridge)
+
     def set_specialist_scale(self, name: str, scale: float) -> None:
         if name not in self.specialists:
             raise KeyError(f"Unknown specialist: {name!r}")
@@ -974,6 +1027,9 @@ class UnifiedFlowDiT(nn.Module):
         imprint3d_scale: Optional[float] = None,
         imprint3d_active_mask: Optional[torch.Tensor] = None,
         imprint3d_use_taper: Optional[bool] = None,
+        imprint3d_token_cluster_map: Optional[torch.Tensor] = None,
+        scene_blob_assign_mask: Optional[torch.Tensor] = None,
+        scene_blob_coop_scale: Optional[float] = None,
         return_imprint3d_pred: bool = False,
         return_imprint3d_writes: bool = False,
     ) -> Tuple[
@@ -991,19 +1047,10 @@ class UnifiedFlowDiT(nn.Module):
         eff_scene_scale = self.scene_scale if scene_scale is None else float(scene_scale)
         eff_fusion_scale = eff_scene_scale if scene_fusion_scale is None else float(scene_fusion_scale)
         eff_cb_scale = self.cond_bridge_scale if cond_bridge_scale is None else float(cond_bridge_scale)
-        if self.cond_bridge is not None and cond is not None and eff_cb_scale != 0.0:
-            cond = self.cond_bridge(
-                cond,
-                cond_valid_mask=cond_valid_mask,
-                scale=eff_cb_scale,
-                scene_cond=scene_cond,
-                scene_valid_mask=scene_valid_mask,
-                scene_global=scene_global,
-                scene_fusion_scale=eff_fusion_scale,
-            )
+        eff_i3d_scale = self.imprint3d_scale if imprint3d_scale is None else float(imprint3d_scale)
+        eff_coop_scale = self.scene_blob_coop_scale if scene_blob_coop_scale is None else float(scene_blob_coop_scale)
 
         # Permanent Core 3D Imprint shared encoding (bit-exact early skip when absent or scale == 0.0)
-        eff_i3d_scale = self.imprint3d_scale if imprint3d_scale is None else float(imprint3d_scale)
         use_i3d = (
             self.has_imprint3d
             and (imprint3d_undertone is not None)
@@ -1017,9 +1064,33 @@ class UnifiedFlowDiT(nn.Module):
         if use_i3d:
             B = x_t.shape[0]
             eff_loose = self.imprint3d_looseness if imprint3d_looseness is None else imprint3d_looseness
-            feat_3d = self.imprint3d_encoder(imprint3d_undertone, height, width)
+            feat_3d = self.imprint3d_encoder(imprint3d_undertone, height, width, looseness=eff_loose)
             if feat_3d.shape[0] == 1 and B > 1:
                 feat_3d = feat_3d.expand(B, -1, -1)
+
+            # Causal Scene-Control <-> 3D Blob Cooperation Bridge (runs BEFORE AnimaCondBridge & injectors!)
+            # Three independent bit-exact 0.0 skips: scene_scale, imprint3d_scale, and scene_blob_coop_scale.
+            if (
+                self.scene_blob_bridge is not None
+                and scene_cond is not None
+                and eff_scene_scale != 0.0
+                and eff_coop_scale != 0.0
+            ):
+                feat_3d, scene_cond, scene_global, _ = self.scene_blob_bridge(
+                    feat_3d,
+                    scene_cond,
+                    gh=height,
+                    gw=width,
+                    token_cluster_map=imprint3d_token_cluster_map,
+                    undertone_fallback=imprint3d_undertone,
+                    scene_valid_mask=scene_valid_mask,
+                    scene_global=scene_global,
+                    blob_to_scene_mask=scene_blob_assign_mask,
+                    active_mask=imprint3d_active_mask,
+                    coop_scale=eff_coop_scale,
+                    return_attn=False,
+                )
+
             cond_t_i3d = t_emb
             if self.imprint3d_looseness_embed is not None:
                 l_emb = self.imprint3d_looseness_embed(eff_loose, B, x_t.device)
@@ -1038,27 +1109,39 @@ class UnifiedFlowDiT(nn.Module):
                     lo_slope=cfg3d.taper_lo_slope,
                     hi_base=cfg3d.taper_hi_base,
                     hi_slope=cfg3d.taper_hi_slope,
+                    amp_min=float(getattr(cfg3d, "taper_amp_min", 0.70)),
                 )
             if imprint3d_active_mask is not None:
                 am = imprint3d_active_mask.to(device=x_t.device, dtype=torch.float32).reshape(B, 1, 1)
                 sigma_gate_i3d = am if sigma_gate_i3d is None else (sigma_gate_i3d * am)
 
-            if "early" in self.imprint3d_injectors:
-                h_before = h
-                res_e = self.imprint3d_injectors["early"](
-                    h,
-                    feat_3d,
-                    cond_time_emb=cond_t_i3d,
-                    sigma_gate=sigma_gate_i3d,
-                    scale=eff_i3d_scale,
-                    return_delta=return_imprint3d_writes,
-                )
-                if return_imprint3d_writes:
-                    h, d_e = res_e
-                    if d_e is not None:
-                        writes_3d["early"] = (d_e, h_before)
-                else:
-                    h = res_e
+        if self.cond_bridge is not None and cond is not None and eff_cb_scale != 0.0:
+            cond = self.cond_bridge(
+                cond,
+                cond_valid_mask=cond_valid_mask,
+                scale=eff_cb_scale,
+                scene_cond=scene_cond,
+                scene_valid_mask=scene_valid_mask,
+                scene_global=scene_global,
+                scene_fusion_scale=eff_fusion_scale,
+            )
+
+        if use_i3d and "early" in self.imprint3d_injectors:
+            h_before = h
+            res_e = self.imprint3d_injectors["early"](
+                h,
+                feat_3d,
+                cond_time_emb=cond_t_i3d,
+                sigma_gate=sigma_gate_i3d,
+                scale=eff_i3d_scale,
+                return_delta=return_imprint3d_writes,
+            )
+            if return_imprint3d_writes:
+                h, d_e = res_e
+                if d_e is not None:
+                    writes_3d["early"] = (d_e, h_before)
+            else:
+                h = res_e
 
         spec_names = list(self.specialists.keys()) if active_specialists is None else list(active_specialists)
         slider_names = list(self.sliders.keys()) if active_sliders is None else list(active_sliders)
@@ -1258,6 +1341,9 @@ class UnifiedFlowDiT(nn.Module):
         imprint3d_scale: Optional[float] = None,
         imprint3d_active_mask: Optional[torch.Tensor] = None,
         imprint3d_use_taper: Optional[bool] = None,
+        imprint3d_token_cluster_map: Optional[torch.Tensor] = None,
+        scene_blob_assign_mask: Optional[torch.Tensor] = None,
+        scene_blob_coop_scale: Optional[float] = None,
     ) -> Tuple[torch.Tensor, Dict[int, torch.Tensor]]:
         """Predict Rectified Flow velocity v(x_t, t) with shape (B, H*W, patch_dim)."""
         v_pred, find_attns, _, _ = self._forward_core(
@@ -1288,6 +1374,9 @@ class UnifiedFlowDiT(nn.Module):
             imprint3d_scale=imprint3d_scale,
             imprint3d_active_mask=imprint3d_active_mask,
             imprint3d_use_taper=imprint3d_use_taper,
+            imprint3d_token_cluster_map=imprint3d_token_cluster_map,
+            scene_blob_assign_mask=scene_blob_assign_mask,
+            scene_blob_coop_scale=scene_blob_coop_scale,
             return_imprint3d_pred=False,
             return_imprint3d_writes=False,
         )
@@ -1308,6 +1397,9 @@ class UnifiedFlowDiT(nn.Module):
         imprint3d_scale: Optional[float] = None,
         imprint3d_active_mask: Optional[torch.Tensor] = None,
         imprint3d_use_taper: Optional[bool] = None,
+        imprint3d_token_cluster_map: Optional[torch.Tensor] = None,
+        scene_blob_assign_mask: Optional[torch.Tensor] = None,
+        scene_blob_coop_scale: Optional[float] = None,
         return_imprint3d_pred: bool = True,
         return_imprint3d_writes: bool = False,
         scene_cond: Optional[torch.Tensor] = None,
@@ -1339,6 +1431,9 @@ class UnifiedFlowDiT(nn.Module):
             imprint3d_scale=imprint3d_scale,
             imprint3d_active_mask=imprint3d_active_mask,
             imprint3d_use_taper=imprint3d_use_taper,
+            imprint3d_token_cluster_map=imprint3d_token_cluster_map,
+            scene_blob_assign_mask=scene_blob_assign_mask,
+            scene_blob_coop_scale=scene_blob_coop_scale,
             return_imprint3d_pred=return_imprint3d_pred,
             return_imprint3d_writes=return_imprint3d_writes,
         )

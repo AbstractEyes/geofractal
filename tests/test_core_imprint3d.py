@@ -73,24 +73,38 @@ def test_zero_birth_and_exact_scale_zero_skip() -> None:
 
 
 def test_looseness_sigma_gate_and_per_sample_active_mask() -> None:
-    t = torch.tensor([0.90, 0.50, 0.15, 0.02])
+    t = torch.tensor([0.90, 0.68, 0.50, 0.15, 0.02])
     g_strict = looseness_sigma_gate(t, 0.0).reshape(-1)
     g_morph = looseness_sigma_gate(t, 0.75).reshape(-1)
 
     # At looseness=0.0: full lock at t>=0.20, tapers smoothly between 0.20 and 0.05
     assert float(g_strict[0]) == pytest.approx(1.0, abs=1e-6)
-    assert float(g_strict[1]) == pytest.approx(1.0, abs=1e-6)
-    assert 0.3 < float(g_strict[2]) < 0.9
-    assert float(g_strict[3]) == pytest.approx(0.0, abs=1e-6)
+    assert float(g_strict[2]) == pytest.approx(1.0, abs=1e-6)
+    assert 0.3 < float(g_strict[3]) < 0.9
+    assert float(g_strict[4]) == pytest.approx(0.0, abs=1e-6)
 
-    # At looseness=0.75: full lock in high noise (0.90), already tapering at 0.50, completely off at 0.15
-    assert float(g_morph[0]) == pytest.approx(1.0, abs=1e-6)
-    assert 0.1 < float(g_morph[1]) < 0.6
+    # At looseness=0.75 (calibrated from Sheet G1): amp=0.825 at t>=0.77, tapering at 0.68, fully off by 0.59!
+    assert float(g_morph[0]) == pytest.approx(0.825, abs=1e-5)
+    assert 0.20 < float(g_morph[1]) < 0.65
     assert float(g_morph[2]) == pytest.approx(0.0, abs=1e-6)
+    assert float(g_morph[3]) == pytest.approx(0.0, abs=1e-6)
 
-    # Verify per-sample active_mask=0 gives exact bare output on dropped rows inside a mixed batch!
+    # Verify automatic edge-channel attenuation (grad_depth 4:6 & clay_luma 15) at high looseness >= 0.80
     dit = _tiny_dit().eval()
     dit.attach_imprint3d(CoreImprint3DConfig(inner_dim=48, patch_size=2, encoder_layers=2))
+    u_a = torch.randn(1, 16, 16, 16)
+    u_b = u_a.clone()
+    u_b[:, 4:6] += 5.0
+    u_b[:, 15:16] += 5.0
+    with torch.no_grad():
+        f0_a = dit.imprint3d_encoder(u_a, 8, 8, looseness=0.0)
+        f0_b = dit.imprint3d_encoder(u_b, 8, 8, looseness=0.0)
+        f8_a = dit.imprint3d_encoder(u_a, 8, 8, looseness=0.85)
+        f8_b = dit.imprint3d_encoder(u_b, 8, 8, looseness=0.85)
+    assert float((f0_a - f0_b).abs().max().item()) > 1e-2
+    assert float((f8_a - f8_b).abs().max().item()) == 0.0
+
+    # Verify per-sample active_mask=0 gives exact bare output on dropped rows inside a mixed batch!
     with torch.no_grad():
         for inj in dit.imprint3d_injectors.values():
             inj.out_proj.weight.normal_(0.0, 0.25)

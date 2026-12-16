@@ -61,6 +61,7 @@ class UnifiedFlowDiTPretrainedConfig(PretrainedConfig):
         attached_scene_encoder: Optional[Dict[str, Any]] = None,
         attached_cond_bridge: Optional[Dict[str, Any]] = None,
         attached_imprint3d: Optional[Dict[str, Any]] = None,
+        attached_scene_blob_bridge: Optional[Dict[str, Any]] = None,
         fast_sdpa: bool = False,
         flow_shift: float = 1.0,
         vae_id: Optional[str] = None,
@@ -98,6 +99,7 @@ class UnifiedFlowDiTPretrainedConfig(PretrainedConfig):
         self.attached_scene_encoder = dict(attached_scene_encoder) if attached_scene_encoder else None
         self.attached_cond_bridge = dict(attached_cond_bridge) if attached_cond_bridge else None
         self.attached_imprint3d = dict(attached_imprint3d) if attached_imprint3d else None
+        self.attached_scene_blob_bridge = dict(attached_scene_blob_bridge) if attached_scene_blob_bridge else None
         self.vae_id = vae_id
         self.text_encoder_id = text_encoder_id
         self.lora_adapter_id = lora_adapter_id
@@ -129,6 +131,7 @@ from .flow_dit import UnifiedFlowDiT, UnifiedFlowDiTConfig
 from .imprint_3d import CoreImprint3DConfig
 from .lucia_scene import LuciaSceneDocumentEncoderConfig, LuciaSceneEncoding
 from .rotary_find import PhaseKeyBank
+from .scene_blob_bridge import SceneBlobBridgeConfig
 
 
 @dataclass
@@ -209,6 +212,11 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
             self.model.attach_imprint3d(CoreImprint3DConfig(**i3d))
             self.model.set_imprint3d_scale(i3d_scale)
             self.model.set_imprint3d_looseness(i3d_looseness)
+        if getattr(config, "attached_scene_blob_bridge", None):
+            sbb = dict(config.attached_scene_blob_bridge)
+            sbb_scale = float(sbb.pop("scale", 1.0))
+            self.model.attach_scene_blob_bridge(SceneBlobBridgeConfig(**sbb))
+            self.model.set_scene_blob_coop_scale(sbb_scale)
         self.post_init()
 
     def _init_weights(self, module: torch.nn.Module) -> None:
@@ -236,6 +244,10 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
     def set_imprint3d_looseness(self, looseness: float) -> None:
         """Set Core 3D Imprint blob-to-shape morph freedom in [0.0, 1.0]."""
         self.model.set_imprint3d_looseness(looseness)
+
+    def set_scene_blob_coop_scale(self, scale: float) -> None:
+        """Set causal Scene-Control <-> 3D Blob cooperation strength (0.0 activates bit-exact skip)."""
+        self.model.set_scene_blob_coop_scale(scale)
 
     def encode_scene_bundle(
         self,
@@ -674,6 +686,12 @@ def _build_model_card(
     config_dict: Dict[str, Any],
     receipt: Optional[Dict[str, Any]],
     image_names: Sequence[str],
+    *,
+    license_id: Optional[str] = None,
+    license_name: Optional[str] = None,
+    license_note: Optional[str] = None,
+    dataset_notice: Optional[str] = None,
+    datasets: Optional[Sequence[str]] = None,
 ) -> str:
     n_trunk = (
         receipt.get("n_total_params")
@@ -684,7 +702,9 @@ def _build_model_card(
     )
     is_real = bool(config_dict.get("vae_id"))
     track_name = str(config_dict.get("track_name") or ("real_image" if is_real else "synthetic_8x8"))
-    ds_yaml, ds_notice = _dataset_license_notice(track_name)
+    ds_yaml_def, ds_notice_def = _dataset_license_notice(track_name)
+    ds_yaml = list(datasets) if datasets is not None else ds_yaml_def
+    ds_notice = str(dataset_notice) if dataset_notice is not None else ds_notice_def
 
     base_models: List[str] = []
     if receipt and receipt.get("base_repo"):
@@ -837,7 +857,16 @@ def _build_model_card(
                 + "\n"
             )
 
-        if "ffhq" in str(track_name).lower():
+        if license_id is not None:
+            lic_block = f"license: {license_id}\n"
+            if license_name:
+                lic_block += f"license_name: {license_name}\n"
+            weights_lic_note = (
+                str(license_note)
+                if license_note is not None
+                else f"Model weights are licensed under `{license_name or license_id}`; custom `AutoModel` code files remain licensed under **[Apache License 2.0](LICENSE)** (`Copyright 2026 AbstractEyes / AbstractPhil`)."
+            )
+        elif "ffhq" in str(track_name).lower():
             lic_block = "license: cc-by-nc-sa-4.0\n"
             weights_lic_note = "Model weights inherit **CC BY-NC-SA 4.0** (non-commercial) from the FFHQ training corpus; custom `AutoModel` code files remain licensed under **[Apache License 2.0](LICENSE)**."
         elif "coco" in str(track_name).lower():
@@ -1067,7 +1096,11 @@ def _inspect_attached_modules(
         imprint3d_cfg = dict(model.imprint3d_config.to_dict())
         imprint3d_cfg["scale"] = float(model.imprint3d_scale)
         imprint3d_cfg["looseness"] = float(model.imprint3d_looseness)
-    return specs, sliders, scene_cond_cfg, scene_enc_cfg, cond_bridge_cfg, imprint3d_cfg
+    sbb_cfg: Optional[Dict[str, Any]] = None
+    if getattr(model, "has_scene_blob_bridge", False) and getattr(model, "scene_blob_bridge_config", None) is not None:
+        sbb_cfg = dict(model.scene_blob_bridge_config.to_dict())
+        sbb_cfg["scale"] = float(model.scene_blob_coop_scale)
+    return specs, sliders, scene_cond_cfg, scene_enc_cfg, cond_bridge_cfg, imprint3d_cfg, sbb_cfg
 
 
 def export_hf_automodel(
@@ -1088,6 +1121,11 @@ def export_hf_automodel(
     latent_mean: Optional[Sequence[float]] = None,
     latent_std: Optional[Sequence[float]] = None,
     track_name: Optional[str] = None,
+    license_id: Optional[str] = None,
+    license_name: Optional[str] = None,
+    license_note: Optional[str] = None,
+    dataset_notice: Optional[str] = None,
+    datasets: Optional[Sequence[str]] = None,
 ) -> Path:
     """Export a UnifiedFlowDiT checkpoint as a self-contained HF AutoModel directory."""
     from safetensors.torch import save_file
@@ -1097,16 +1135,24 @@ def export_hf_automodel(
 
     # 1. Copy exact sibling source modules so exported repo has zero drift & zero geofractal dependency
     pkg_dir = Path(__file__).resolve().parent
-    for fname in ("rotary_find.py", "kl_specialist.py", "lucia_scene.py", "mask_experts.py", "imprint_3d.py", "flow_dit.py"):
+    for fname in (
+        "rotary_find.py",
+        "kl_specialist.py",
+        "lucia_scene.py",
+        "mask_experts.py",
+        "imprint_3d.py",
+        "scene_blob_bridge.py",
+        "flow_dit.py",
+    ):
         shutil.copyfile(pkg_dir / fname, dst / fname)
 
-    # 2. Write HF PretrainedConfig + PreTrainedModel wrapper files + Apache-2.0 LICENSE
+    # 2. Write HF PretrainedConfig + PreTrainedModel wrapper files + Apache-2.0 LICENSE (code)
     (dst / "configuration_unified_flow_dit.py").write_text(_CONFIGURATION_PY, encoding="utf-8")
     (dst / "modeling_unified_flow_dit.py").write_text(_MODELING_PY, encoding="utf-8")
     (dst / "LICENSE").write_text(_APACHE_2_0_LICENSE.strip() + "\n", encoding="utf-8")
 
     # 3. Build config.json with auto_map for AutoConfig & AutoModel
-    specs, sliders, scene_cond_cfg, scene_enc_cfg, cond_bridge_cfg, imprint3d_cfg = _inspect_attached_modules(model)
+    specs, sliders, scene_cond_cfg, scene_enc_cfg, cond_bridge_cfg, imprint3d_cfg, sbb_cfg = _inspect_attached_modules(model)
     cfg = model.config
     config_dict: Dict[str, Any] = {
         "architectures": ["UnifiedFlowDiTForConditionalFlow"],
@@ -1139,6 +1185,7 @@ def export_hf_automodel(
         "attached_scene_encoder": scene_enc_cfg,
         "attached_cond_bridge": cond_bridge_cfg,
         "attached_imprint3d": imprint3d_cfg,
+        "attached_scene_blob_bridge": sbb_cfg,
         "vae_id": vae_id,
         "text_encoder_id": text_encoder_id,
         "lora_adapter_id": lora_adapter_id,
@@ -1168,7 +1215,20 @@ def export_hf_automodel(
 
     ex_src = _build_real_image_example_script(repo_id, config_dict) if vae_id else _build_example_script(repo_id)
     (dst / "example_inference.py").write_text(ex_src, encoding="utf-8")
-    (dst / "README.md").write_text(_build_model_card(repo_id, config_dict, receipt, copied_images), encoding="utf-8")
+    (dst / "README.md").write_text(
+        _build_model_card(
+            repo_id,
+            config_dict,
+            receipt,
+            copied_images,
+            license_id=license_id,
+            license_name=license_name,
+            license_note=license_note,
+            dataset_notice=dataset_notice,
+            datasets=datasets,
+        ),
+        encoding="utf-8",
+    )
     return dst
 
 

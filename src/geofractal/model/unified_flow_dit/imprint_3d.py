@@ -59,10 +59,14 @@ class CoreImprint3DConfig:
     late_layer_idx: Optional[int] = None
     with_subpredictor: bool = True
     use_looseness_taper: bool = True
+    # Empirically calibrated from Sheet G1 Gate Probe + Apache-2.0 feeler:
+    # l=0.00 -> [0.05, 0.20] amp=1.00 (exact 3D lock); l=0.75 -> [0.59, 0.77] amp=0.825 (creative morph)
     taper_lo_base: float = 0.05
-    taper_lo_slope: float = 0.50
+    taper_lo_slope: float = 0.72
     taper_hi_base: float = 0.20
-    taper_hi_slope: float = 0.55
+    taper_hi_slope: float = 0.76
+    taper_amp_min: float = 0.70
+    auto_attenuate_edges: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -84,17 +88,18 @@ def looseness_sigma_gate(
     looseness: torch.Tensor | float,
     *,
     lo_base: float = 0.05,
-    lo_slope: float = 0.50,
+    lo_slope: float = 0.72,
     hi_base: float = 0.20,
-    hi_slope: float = 0.55,
+    hi_slope: float = 0.76,
+    amp_min: float = 0.70,
 ) -> torch.Tensor:
     """Smooth cosine noise-band gate `[B, 1, 1]` in `[0, 1]` driven by `(t, looseness)`.
 
-    Stage 0 proved that 3D placement is decided in high noise (`t >= 0.66`), while releasing late
-    low-noise steps preserves sharpness and unlocks semantic shape morphing:
-      - `looseness = 0.00`: 1.0 for `t >= 0.20`, smooth cosine ramp to 0.0 at `t = 0.05`
-      - `looseness = 0.40`: 1.0 for `t >= 0.42`, smooth cosine ramp to 0.0 at `t = 0.25`
-      - `looseness = 0.75`: 1.0 for `t >= 0.61`, smooth cosine ramp to 0.0 at `t = 0.425`
+    Calibrated from Stage 0 + Sheet G1 Gate Probe:
+      - `looseness = 0.00`: full 1.0 down to `t = 0.20`, tapering smoothly to `0.0` at `t = 0.05`.
+      - `looseness = 0.40`: coarse silhouette lock for `t >= 0.50`, releasing by `t = 0.34`.
+      - `looseness = 0.75`: high-noise blob volume anchor (`t >= 0.77`, amp `0.825`), stepping out
+        by `t = 0.59` so text/scene control freely morphs blobs into real shapes!
     """
     tf = t.float().reshape(-1)
     if isinstance(looseness, torch.Tensor):
@@ -109,7 +114,10 @@ def looseness_sigma_gate(
     span = (t_hi - t_lo).clamp_min(1e-4)
     u = ((tf - t_lo) / span).clamp(0.0, 1.0)
     gate = 0.5 * (1.0 - torch.cos(math.pi * u))
-    return gate[:, None, None]
+    # Smooth amplitude release for high looseness (l > 0.40 -> linearly down to amp_min at l = 1.0)
+    amp_drop = (1.0 - float(amp_min)) * ((lf - 0.40) / 0.60).clamp(0.0, 1.0)
+    amp = (1.0 - amp_drop).clamp(0.0, 1.0)
+    return (gate * amp)[:, None, None]
 
 
 class LoosenessEmbedder(nn.Module):
@@ -188,14 +196,38 @@ class CoreImprint3DEncoder(nn.Module):
         )
         self.out_norm = RMSNorm(self.inner_dim)
 
-    def forward(self, undertone: torch.Tensor, gh: int, gw: int) -> torch.Tensor:
-        """Encode `[B, 16, H_lat, W_lat]` -> `[B, gh*gw, inner_dim]` once per forward pass."""
+    def forward(
+        self,
+        undertone: torch.Tensor,
+        gh: int,
+        gw: int,
+        looseness: Optional[torch.Tensor | float] = None,
+    ) -> torch.Tensor:
+        """Encode `[B, 16, H_lat, W_lat]` -> `[B, gh*gw, inner_dim]` once per forward pass.
+
+        When `config.auto_attenuate_edges` is enabled and `looseness > 0.35`, smoothly attenuates
+        sharp silhouette channels (`grad_depth` ch 4:6 and `clay_luma` ch 15:16) down to `0.0` by
+        `looseness = 0.80` (empirically proven on Sheet G1 to unlock clean blob-to-shape morphing).
+        """
         u = undertone.to(device=self.in_proj.weight.device, dtype=self.in_proj.weight.dtype)
         if u.ndim == 3:
             u = u.unsqueeze(0)
         exp_h, exp_w = int(gh) * self.patch_size, int(gw) * self.patch_size
         if u.shape[-2:] != (exp_h, exp_w):
             u = F.interpolate(u, size=(exp_h, exp_w), mode="area")
+        if bool(getattr(self.config, "auto_attenuate_edges", False)) and looseness is not None and u.shape[1] >= 16:
+            B = u.shape[0]
+            if isinstance(looseness, torch.Tensor):
+                lf = looseness.to(device=u.device, dtype=torch.float32).reshape(-1)
+                if lf.numel() == 1 and B > 1:
+                    lf = lf.expand(B)
+            else:
+                lf = torch.full((B,), float(looseness), device=u.device, dtype=torch.float32)
+            edge_keep = (1.0 - ((lf.clamp(0.0, 1.0) - 0.35) / 0.45).clamp(0.0, 1.0)).to(u.dtype)
+            ch_mult = torch.ones((B, u.shape[1], 1, 1), device=u.device, dtype=u.dtype)
+            ch_mult[:, 4:6] = edge_keep[:, None, None, None]
+            ch_mult[:, 15:16] = edge_keep[:, None, None, None]
+            u = u * ch_mult
         tok, _, _ = patchify_undertone_4d(u, self.patch_size)
         h = self.in_proj(self.in_norm(tok))
         for blk in self.blocks:
@@ -375,9 +407,33 @@ def is_imprint3d_readout_or_scalar(name: str, param: torch.Tensor) -> bool:
     if param.ndim != 2:
         return True
     low = name.lower()
-    if low.endswith(".out_proj.weight") or low.endswith(".head.weight"):
+    if (
+        low.endswith(".out_proj.weight")
+        or low.endswith(".s2b_out_proj.weight")
+        or low.endswith(".b2s_out_proj.weight")
+        or low.endswith(".b2s_global_proj.weight")
+        or low.endswith(".s2b_film.weight")
+        or low.endswith(".global_ada.weight")
+        or low.endswith(".head.weight")
+    ):
         return True
-    if any(k in low for k in ("time_looseness_mod", "looseness_embed", "norm", "bias", "dw_conv", "dw_refine")):
+    if any(
+        k in low
+        for k in (
+            "time_looseness_mod",
+            "looseness_embed",
+            "slot_geom_proj",
+            "slot_id_emb",
+            "role_emb",
+            "facet_emb",
+            "prov_emb",
+            "facet_query_emb",
+            "norm",
+            "bias",
+            "dw_conv",
+            "dw_refine",
+        )
+    ):
         return True
     return False
 
@@ -387,17 +443,22 @@ def build_core_imprint3d_param_groups(
     *,
     trunk_lr: float = 0.0,
     imprint3d_lr: float = 2e-4,
+    scene_lr: float = 0.0,
+    coop_lr: float = 0.0,
     muon_lr_ratio: float = 3.0,
     trunk_muon_lr: Optional[float] = None,
     imprint3d_muon_lr: Optional[float] = None,
+    scene_muon_lr: Optional[float] = None,
+    coop_muon_lr: Optional[float] = None,
     weight_decay: float = 0.0,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Build differential `muon_adam_readout` parameter groups for Stage A (frozen trunk) or Stage B (unfrozen trunk).
 
-    Routes interior 2D matrices of both `imprint3d_*` and `trunk` to Muon at independent learning rates
-    (e.g. `trunk_muon = 0.25x`, `imprint3d_muon = 1.0x`), while keeping every residual write-back
-    (`out_proj`, `patch_out`, `final_ada`, `time_looseness_mod`, `head`), norm, bias, and depthwise
-    conv strictly on Adam (`wd = 0.0`).
+    Routes interior 2D matrices of `imprint3d_*`, `scene_*`, `scene_blob_bridge`, and `trunk` to Muon at
+    independent learning rates (e.g. `trunk_muon = 0.25x`, `imprint3d/scene/coop_muon = 1.0x`), while keeping
+    every residual write-back (`out_proj`, `s2b_out_proj`, `b2s_out_proj`, `b2s_global_proj`, `s2b_film`,
+    `global_ada`, `patch_out`, `final_ada`, `time_looseness_mod`, `head`), norm, bias, embedding, and
+    depthwise conv strictly on Adam (`wd = 0.0`).
     """
     imprint_prefixes = (
         "imprint3d_encoder.",
@@ -405,27 +466,33 @@ def build_core_imprint3d_param_groups(
         "imprint3d_subpredictor.",
         "imprint3d_looseness_embed.",
     )
-    inactive_tokens = (".find_gain", ".scene_fusion.", "scene_encoder.", "scene_conditioners.")
+    coop_prefixes = ("scene_blob_bridge.",)
+    scene_prefixes = ("scene_encoder.", "scene_conditioners.", "cond_bridge.scene_fusers.")
     no_muon_kw = ("emb", "codebook", "norm", "bias", "gain", "scale", "gate", "alpha", "phase", "carrier", "chord")
 
     buckets: Dict[Tuple[str, float, float, bool], List[nn.Parameter]] = {}
     manifest: Dict[str, List[str]] = {
         "imprint3d_muon": [],
         "imprint3d_adam": [],
+        "scene_muon": [],
+        "scene_adam": [],
+        "coop_muon": [],
+        "coop_adam": [],
         "trunk_muon": [],
         "trunk_adam": [],
     }
-    param_counts = {"imprint3d_muon": 0, "imprint3d_adam": 0, "trunk_muon": 0, "trunk_adam": 0}
+    param_counts = {k: 0 for k in manifest}
 
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         low = name.lower()
-        if any(tok in low for tok in inactive_tokens):
+        if ".find_gain" in low:
+            continue
+        if ".scene_fusion." in low and float(scene_lr) <= 0.0:
             continue
 
-        is_i3d = low.startswith(imprint_prefixes)
-        if is_i3d:
+        if low.startswith(imprint_prefixes):
             if float(imprint3d_lr) <= 0.0:
                 continue
             use_muon = not is_imprint3d_readout_or_scalar(name, p)
@@ -435,6 +502,28 @@ def build_core_imprint3d_param_groups(
             else:
                 lr_val = float(imprint3d_lr)
                 key_m = "imprint3d_adam"
+            wd_val = 0.0
+        elif low.startswith(coop_prefixes):
+            if float(coop_lr) <= 0.0:
+                continue
+            use_muon = not is_imprint3d_readout_or_scalar(name, p)
+            if use_muon:
+                lr_val = float(coop_muon_lr) if coop_muon_lr is not None else float(coop_lr) * float(muon_lr_ratio)
+                key_m = "coop_muon"
+            else:
+                lr_val = float(coop_lr)
+                key_m = "coop_adam"
+            wd_val = 0.0
+        elif low.startswith(scene_prefixes) or ".scene_fusers." in low:
+            if float(scene_lr) <= 0.0:
+                continue
+            use_muon = not is_imprint3d_readout_or_scalar(name, p)
+            if use_muon:
+                lr_val = float(scene_muon_lr) if scene_muon_lr is not None else float(scene_lr) * float(muon_lr_ratio)
+                key_m = "scene_muon"
+            else:
+                lr_val = float(scene_lr)
+                key_m = "scene_adam"
             wd_val = 0.0
         else:
             if float(trunk_lr) <= 0.0:
@@ -473,9 +562,11 @@ def build_core_imprint3d_param_groups(
         )
 
     i3d_total = param_counts["imprint3d_muon"] + param_counts["imprint3d_adam"]
+    coop_total = param_counts["coop_muon"] + param_counts["coop_adam"]
     stats = {
         "param_counts": param_counts,
         "imprint3d_muon_fraction": round(param_counts["imprint3d_muon"] / max(1, i3d_total), 4),
+        "coop_muon_fraction": round(param_counts["coop_muon"] / max(1, coop_total), 4),
         "manifest": manifest,
     }
     return groups, stats

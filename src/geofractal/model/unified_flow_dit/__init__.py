@@ -79,6 +79,12 @@ from .rotary_find import (
     apply_rotate_half,
     build_rotary_frequencies,
 )
+from .scene_blob_bridge import (
+    SceneBlobBridgeConfig,
+    ZeroBornSceneBlobBridge,
+    derive_cluster_map_from_undertone,
+    pool_blob_slots_with_geometry,
+)
 from .hf_export import (
     export_hf_automodel,
     upload_hf_automodel,
@@ -125,6 +131,7 @@ __all__ = [
     "PhaseKeyBank",
     "PostHocEMA",
     "RMSNorm",
+    "SceneBlobBridgeConfig",
     "SimplexMaskAddressBank",
     "TimestepEmbedder",
     "TrainerConfig",
@@ -133,6 +140,7 @@ __all__ = [
     "UnifiedFlowDiTConfig",
     "UnifiedFlowDiTTrainer",
     "UnitCarrierRotaryFindCrossAttention",
+    "ZeroBornSceneBlobBridge",
     "ZeroBornSceneConditioningBlock",
     "ZeroBornSpecialistBlock",
     "apply_mask_control_mode",
@@ -143,6 +151,7 @@ __all__ = [
     "compute_subpredictor_3d_loss",
     "compute_trunk_fingerprint",
     "compute_write_effective_rank",
+    "derive_cluster_map_from_undertone",
     "downsample_pixel_mask_to_tokens",
     "expand_tiny_mask_halo",
     "export_hf_automodel",
@@ -161,6 +170,7 @@ __all__ = [
     "partition_mask_expert_param_groups",
     "partition_scoped_weight_decay",
     "patchify_undertone_4d",
+    "pool_blob_slots_with_geometry",
     "render_lucia_document",
     "render_with_section_spans",
     "save_image_grid",
