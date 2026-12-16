@@ -953,10 +953,22 @@ See [`example_inference.py`](example_inference.py) for a complete runnable scrip
 | Failing Control: No Abstention (`λ=0`) | `{s2_raw.get('zero_birth_max_err')}` | `{s2_raw.get('toggle_off_max_err')}` | `{s2_raw.get('trunk_in_domain_v_mse')}` → `{s2_raw.get('spec_in_domain_v_mse')}` | `{s2_raw.get('off_domain_drift_mse')}` |
 """
 
+    if license_id is not None:
+        syn_lic_block = f"license: {license_id}\n"
+        if license_name:
+            syn_lic_block += f"license_name: {license_name}\n"
+        syn_weights_note = (
+            str(license_note)
+            if license_note is not None
+            else f"Model weights are licensed under `{license_name or license_id}`; custom `AutoModel` code files remain licensed under **[Apache License 2.0](LICENSE)** (`Copyright 2026 AbstractEyes / AbstractPhil`)."
+        )
+    else:
+        syn_lic_block = "license: apache-2.0\n"
+        syn_weights_note = "Licensed under the **[Apache License 2.0](LICENSE)** (`Copyright 2026 AbstractEyes / AbstractPhil`)."
+
     return f"""---
 library_name: transformers
-license: apache-2.0
-tags:
+{syn_lic_block}{bm_block}{ds_block}tags:
   - geofractal
   - rectified-flow
   - dit
@@ -1019,7 +1031,7 @@ See [`example_inference.py`](example_inference.py) for a complete runnable scrip
 
 ## License & Upstream Attribution
 
-- **Model Weights & Custom `AutoModel` Code**: Licensed under the **[Apache License 2.0](LICENSE)** (`Copyright 2026 AbstractEyes / AbstractPhil`).
+- **Model Weights & Custom `AutoModel` Code**: {syn_weights_note}
 {ds_notice}
 - **Source Library**: [AbstractEyes/geofractal](https://github.com/AbstractEyes/geofractal) (`src/geofractal/model/unified_flow_dit/`)
 """
@@ -1146,10 +1158,21 @@ def export_hf_automodel(
     ):
         shutil.copyfile(pkg_dir / fname, dst / fname)
 
-    # 2. Write HF PretrainedConfig + PreTrainedModel wrapper files + Apache-2.0 LICENSE (code)
+    # 2. Write HF PretrainedConfig + PreTrainedModel wrapper files + scoped Apache-2.0 LICENSE
     (dst / "configuration_unified_flow_dit.py").write_text(_CONFIGURATION_PY, encoding="utf-8")
     (dst / "modeling_unified_flow_dit.py").write_text(_MODELING_PY, encoding="utf-8")
-    (dst / "LICENSE").write_text(_APACHE_2_0_LICENSE.strip() + "\n", encoding="utf-8")
+    weights_non_apache = (
+        (license_id is not None and str(license_id).lower() != "apache-2.0")
+        or (license_id is None and any(k in str(track_name or "").lower() for k in ("coco", "ffhq")))
+    )
+    lic_prefix = (
+        "SCOPE NOTICE: This Apache License 2.0 applies strictly to the custom Hugging Face AutoModel\n"
+        "Python wrapper and architecture code files in this repository. Model weight license terms and\n"
+        "upstream dataset notices are specified in README.md.\n\n"
+        if weights_non_apache
+        else ""
+    )
+    (dst / "LICENSE").write_text(lic_prefix + _APACHE_2_0_LICENSE.strip() + "\n", encoding="utf-8")
 
     # 3. Build config.json with auto_map for AutoConfig & AutoModel
     specs, sliders, scene_cond_cfg, scene_enc_cfg, cond_bridge_cfg, imprint3d_cfg, sbb_cfg = _inspect_attached_modules(model)
