@@ -41,6 +41,14 @@ from .lucia_scene import (
     LuciaSceneEncoding,
     ZeroBornSceneConditioningBlock,
 )
+from .mask_experts import (
+    AddressServedMaskExpertBlock,
+    MaskExpertConfig,
+    SimplexMaskAddressBank,
+    apply_mask_control_mode,
+    downsample_pixel_mask_to_tokens,
+    expand_tiny_mask_halo,
+)
 from .rotary_find import (
     Axial2DRotaryEmbedding,
     PhaseKeyBank,
@@ -505,6 +513,11 @@ class UnifiedFlowDiT(nn.Module):
         self.specialist_scales: Dict[str, float] = {}
         self.sliders = nn.ModuleDict()
         self.slider_alphas: Dict[str, float] = {}
+        # Snappable mask-governed address-served experts (read-global, write-local, zero-born)
+        self.mask_experts = nn.ModuleDict()
+        self.mask_expert_scales: Dict[str, float] = {}
+        self.mask_expert_configs: Dict[str, MaskExpertConfig] = {}
+        self.mask_address_bank = SimplexMaskAddressBank(phase_pairs=self.config.phase_pairs)
         # Secondary structured scene conditioning (Lucia Scene Document stream — zero-born, 0.0 skip)
         self.scene_conditioners = nn.ModuleDict()
         self.scene_scale: float = 1.0
@@ -520,6 +533,87 @@ class UnifiedFlowDiT(nn.Module):
         self.config.fast_sdpa = bool(enabled)
         for blk in self.blocks:
             blk.fast_sdpa = bool(enabled)
+        for mod_map in self.mask_experts.values():
+            for blk in mod_map.values():
+                blk.fast_sdpa = bool(enabled)
+
+    def attach_mask_expert(
+        self,
+        name: str,
+        mask_domain: Optional[str] = None,
+        layer_indices: Optional[Sequence[int]] = None,
+        num_heads: Optional[int] = None,
+        hidden_mult: float = 2.0,
+        halo_min_tokens: int = 2,
+        halo_radius: int = 1,
+        allow_unmasked: bool = False,
+        mask_mode: str = "true",
+        member_dropout: float = 0.0,
+        use_cond: bool = True,
+    ) -> nn.ModuleDict:
+        """Snap a zero-born, read-global/write-local mask-governed expert onto chosen DiT depths."""
+        if name in self.mask_experts:
+            raise ValueError(f"Mask expert {name!r} already attached")
+        dom = str(mask_domain or name).strip().lower()
+        self.mask_address_bank.register_domain(dom)
+        default_layers = tuple(range(self.config.num_layers // 2, self.config.num_layers))
+        indices = tuple(int(i) for i in (default_layers if layer_indices is None else layer_indices))
+        nh = int(num_heads or self.config.num_heads)
+        cond_d = self.config.cond_dim if use_cond else None
+        eff_mode = "unmasked" if allow_unmasked else str(mask_mode or "true").strip().lower()
+        mod_map = nn.ModuleDict()
+        for idx in indices:
+            if not (0 <= idx < self.config.num_layers):
+                raise ValueError(f"Layer index {idx} out of range [0, {self.config.num_layers})")
+            mod_map[str(idx)] = AddressServedMaskExpertBlock(
+                dim=self.config.hidden_dim,
+                cond_dim=cond_d,
+                time_dim=self.time_dim,
+                num_heads=nh,
+                hidden_mult=float(hidden_mult),
+                member_dropout=float(member_dropout),
+                fast_sdpa=self.config.fast_sdpa,
+            )
+        mod_map.to(device=self.patch_in.weight.device, dtype=self.patch_in.weight.dtype)
+        self.mask_experts[name] = mod_map
+        self.mask_expert_scales[name] = 1.0
+        self.mask_expert_configs[name] = MaskExpertConfig(
+            name=str(name),
+            mask_domain=dom,
+            layer_indices=indices,
+            dim=self.config.hidden_dim,
+            cond_dim=cond_d,
+            time_dim=self.time_dim,
+            num_heads=nh,
+            hidden_mult=float(hidden_mult),
+            halo_min_tokens=int(halo_min_tokens),
+            halo_radius=int(halo_radius),
+            allow_unmasked=(eff_mode == "unmasked"),
+            mask_mode=eff_mode,
+            member_dropout=float(member_dropout),
+            fast_sdpa=self.config.fast_sdpa,
+        )
+        return mod_map
+
+    def detach_mask_expert(self, name: str) -> nn.ModuleDict:
+        """Snap out a mask expert cleanly, restoring exact pre-attachment behavior."""
+        if name not in self.mask_experts:
+            raise KeyError(f"Unknown mask expert: {name!r}")
+        removed = self.mask_experts.pop(name)
+        self.mask_expert_scales.pop(name, None)
+        self.mask_expert_configs.pop(name, None)
+        return removed
+
+    def set_mask_expert_scale(self, name: str, scale: float) -> None:
+        if name not in self.mask_experts:
+            raise KeyError(f"Unknown mask expert: {name!r}")
+        self.mask_expert_scales[name] = float(scale)
+
+    def unfreeze_mask_expert(self, name: str) -> int:
+        return unfreeze_modules([self.mask_experts[name]])
+
+    def freeze_mask_expert(self, name: str) -> None:
+        freeze_module_parameters(self.mask_experts[name])
 
     def attach_cond_bridge(
         self,
@@ -705,6 +799,46 @@ class UnifiedFlowDiT(nn.Module):
         """Dial secondary Lucia scene conditioning strength (0.0 activates bit-exact code-path skip)."""
         self.scene_scale = float(scale)
 
+    def _resolve_mask_expert_gates(
+        self,
+        expert_names: Sequence[str],
+        domain_masks: Optional[Dict[str, torch.Tensor]],
+        batch_size: int,
+        height: int,
+        width: int,
+        device: torch.device,
+    ) -> Dict[str, Optional[torch.Tensor]]:
+        """Precompute `[B, H*W]` token write gates for each active mask expert."""
+        gates: Dict[str, Optional[torch.Tensor]] = {}
+        for ename in expert_names:
+            if ename not in self.mask_experts:
+                continue
+            cfg = self.mask_expert_configs[ename]
+            raw = None
+            if domain_masks is not None:
+                raw = domain_masks.get(ename)
+                if raw is None:
+                    raw = domain_masks.get(cfg.mask_domain)
+            if raw is None:
+                if cfg.allow_unmasked or cfg.mask_mode == "unmasked":
+                    gates[ename] = None
+                else:
+                    # Strictly zero outside mask (no accidental global write when mask absent!)
+                    gates[ename] = torch.zeros((batch_size, height * width), device=device, dtype=torch.float32)
+                continue
+            if cfg.allow_unmasked or cfg.mask_mode == "unmasked":
+                gates[ename] = None
+                continue
+            if raw.ndim == 2 and raw.shape == (batch_size, height * width):
+                m2d = raw.view(batch_size, height, width).float().clamp(0.0, 1.0)
+            else:
+                m2d = downsample_pixel_mask_to_tokens(raw, height, width, mode="area").view(batch_size, height, width)
+            if cfg.halo_min_tokens > 0 and cfg.halo_radius > 0:
+                m2d = expand_tiny_mask_halo(m2d, min_tokens=cfg.halo_min_tokens, halo_radius=cfg.halo_radius)
+            gate = m2d.reshape(batch_size, height * width).to(device=device)
+            gates[ename] = apply_mask_control_mode(gate, mode=cfg.mask_mode)
+        return gates
+
     def forward(
         self,
         x_t: torch.Tensor,
@@ -727,6 +861,8 @@ class UnifiedFlowDiT(nn.Module):
         scene_scale: Optional[float] = None,
         cond_bridge_scale: Optional[float] = None,
         scene_fusion_scale: Optional[float] = None,
+        domain_masks: Optional[Dict[str, torch.Tensor]] = None,
+        active_mask_experts: Optional[Sequence[str]] = None,
     ) -> Tuple[torch.Tensor, Dict[int, torch.Tensor]]:
         """Predict Rectified Flow velocity v(x_t, t) with shape (B, H*W, patch_dim)."""
         if x_t.shape[1] != height * width:
@@ -751,6 +887,14 @@ class UnifiedFlowDiT(nn.Module):
 
         spec_names = list(self.specialists.keys()) if active_specialists is None else list(active_specialists)
         slider_names = list(self.sliders.keys()) if active_sliders is None else list(active_sliders)
+        mask_expert_names = (
+            list(self.mask_experts.keys()) if active_mask_experts is None else list(active_mask_experts)
+        )
+        mask_expert_gates = (
+            self._resolve_mask_expert_gates(mask_expert_names, domain_masks, x_t.shape[0], height, width, x_t.device)
+            if mask_expert_names
+            else {}
+        )
         use_scene = (scene_cond is not None) and (eff_scene_scale != 0.0) and (len(self.scene_conditioners) > 0)
         use_ckpt = self.training and self.gradient_checkpointing and (not return_find_attns)
 
@@ -861,6 +1005,17 @@ class UnifiedFlowDiT(nn.Module):
                 alpha = self.slider_alphas.get(lname, 1.0)
                 if alpha != 0.0 and sidx in self.sliders[lname]:
                     h = self.sliders[lname][sidx](h, t_emb=t_emb, alpha=alpha)
+            for ename in mask_expert_names:
+                escale = self.mask_expert_scales.get(ename, 1.0)
+                if escale != 0.0 and ename in self.mask_experts and sidx in self.mask_experts[ename]:
+                    h = self.mask_experts[ename][sidx](
+                        h,
+                        t_emb=t_emb,
+                        cond=cond,
+                        cond_valid_mask=cond_valid_mask,
+                        write_mask=mask_expert_gates.get(ename),
+                        scale=escale,
+                    )
 
         # Keep final velocity readout strictly in fp32 even under bf16 autocast (prevents VAE channel quantization)
         with fp32_guard(h.device):
@@ -897,6 +1052,8 @@ class UnifiedFlowDiT(nn.Module):
         patch_size: int = 2,
         cond_bridge_scale: Optional[float] = None,
         scene_fusion_scale: Optional[float] = None,
+        domain_masks: Optional[Dict[str, torch.Tensor]] = None,
+        active_mask_experts: Optional[Sequence[str]] = None,
     ) -> Dict[str, torch.Tensor]:
         """Rectified Flow velocity MSE + linear x0 supervision + optional 2D spatial-gradient loss."""
         B = x0.shape[0]
@@ -941,6 +1098,8 @@ class UnifiedFlowDiT(nn.Module):
             scene_scale=scene_scale,
             cond_bridge_scale=cond_bridge_scale,
             scene_fusion_scale=scene_fusion_scale,
+            domain_masks=domain_masks,
+            active_mask_experts=active_mask_experts,
         )
         with fp32_guard(x0.device):
             vp_f = v_pred.float()
@@ -1000,12 +1159,16 @@ class UnifiedFlowDiT(nn.Module):
         flow_shift: Optional[float] = None,
         cond_bridge_scale: Optional[float] = None,
         scene_fusion_scale: Optional[float] = None,
+        domain_masks: Optional[Dict[str, torch.Tensor]] = None,
+        uncond_domain_masks: Optional[Dict[str, torch.Tensor]] = None,
+        active_mask_experts: Optional[Sequence[str]] = None,
     ) -> torch.Tensor:
         """Rectified Flow ODE sampler supporting Euler, 2nd-order Midpoint, resolution shift, and dual CFG."""
         x = noise.float().clone()
         B = x.shape[0]
         use_cfg = (float(cfg_scale) != 1.0) and (cond is not None) and (uncond is not None)
         eff_shift = float(self.config.flow_shift if flow_shift is None else flow_shift)
+        eff_uncond_masks = domain_masks if uncond_domain_masks is None else uncond_domain_masks
 
         def _vel(x_in: torch.Tensor, t_scalar: float) -> torch.Tensor:
             tb = torch.full((B,), t_scalar, device=x.device, dtype=torch.float32)
@@ -1028,6 +1191,8 @@ class UnifiedFlowDiT(nn.Module):
                 scene_scale=scene_scale,
                 cond_bridge_scale=cond_bridge_scale,
                 scene_fusion_scale=scene_fusion_scale,
+                domain_masks=domain_masks,
+                active_mask_experts=active_mask_experts,
             )
             if not use_cfg:
                 return v_c.float()
@@ -1050,6 +1215,8 @@ class UnifiedFlowDiT(nn.Module):
                 scene_scale=scene_scale if uncond_scene_cond is not None else 0.0,
                 cond_bridge_scale=cond_bridge_scale,
                 scene_fusion_scale=scene_fusion_scale if uncond_scene_cond is not None else 0.0,
+                domain_masks=eff_uncond_masks,
+                active_mask_experts=active_mask_experts,
             )
             with fp32_guard(x.device):
                 return v_u.float() + float(cfg_scale) * (v_c.float() - v_u.float())
