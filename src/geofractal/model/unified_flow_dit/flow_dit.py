@@ -35,6 +35,14 @@ from .kl_specialist import (
     off_domain_flow_abstention_loss,
     unfreeze_modules,
 )
+from .imprint_3d import (
+    CoreImprint3DConfig,
+    CoreImprint3DEncoder,
+    CoreSubPredictor3DHead,
+    Imprint3DInjector,
+    LoosenessEmbedder,
+    looseness_sigma_gate,
+)
 from .lucia_scene import (
     LuciaSceneDocumentEncoder,
     LuciaSceneDocumentEncoderConfig,
@@ -523,6 +531,16 @@ class UnifiedFlowDiT(nn.Module):
         self.scene_scale: float = 1.0
         self.scene_dim: Optional[int] = None
         self.scene_encoder: Optional[LuciaSceneDocumentEncoder] = None
+        # Permanent Core 3D Imprint organ (Muon-native 2D encoder + looseness-tapered injectors + fp32 spine head)
+        self.imprint3d_encoder: Optional[CoreImprint3DEncoder] = None
+        self.imprint3d_looseness_embed: Optional[LoosenessEmbedder] = None
+        self.imprint3d_injectors = nn.ModuleDict()
+        self.imprint3d_subpredictor: Optional[CoreSubPredictor3DHead] = None
+        self.imprint3d_config: Optional[CoreImprint3DConfig] = None
+        self.imprint3d_scale: float = 1.0
+        self.imprint3d_looseness: float = 0.0
+        self.imprint3d_mid_layer_idx: int = self.config.num_layers // 2
+        self.imprint3d_late_layer_idx: int = max(self.imprint3d_mid_layer_idx + 1, (3 * self.config.num_layers) // 4)
         # Zero-born Anima-style bidirectional conditioning bridge + token-0 sink guard
         self.cond_bridge: Optional[AnimaCondBridge] = None
         self.cond_bridge_scale: float = 1.0
@@ -785,6 +803,94 @@ class UnifiedFlowDiT(nn.Module):
             mods.append(self.scene_encoder)
         return unfreeze_modules(mods)
 
+    @property
+    def has_imprint3d(self) -> bool:
+        return self.imprint3d_encoder is not None and len(self.imprint3d_injectors) > 0
+
+    def attach_imprint3d(
+        self,
+        config: Optional[CoreImprint3DConfig] = None,
+        *,
+        dtype: Optional[torch.dtype] = None,
+    ) -> CoreImprint3DConfig:
+        """Attach the permanent Muon-native Core 3D Imprint organ right beside Scene Control.
+
+        Defaults to `torch.float32` master precision (preventing bf16 sub-ULP freezing on
+        zero-born `out_proj` & `time_looseness_mod` weights). Bit-exact `0.0` output delta at
+        birth and literal zero-cost skip when `imprint3d_undertone is None` or `scale == 0.0`.
+        """
+        cfg = copy.deepcopy(config) if config is not None else CoreImprint3DConfig()
+        dev = self.patch_in.weight.device
+        eff_dt = dtype if dtype is not None else torch.float32
+        num_layers = int(self.config.num_layers)
+        mid_idx = int(cfg.mid_layer_idx) if cfg.mid_layer_idx is not None else (num_layers // 2)
+        late_idx = (
+            int(cfg.late_layer_idx)
+            if cfg.late_layer_idx is not None
+            else min(num_layers - 1, max(mid_idx + 1, (3 * num_layers) // 4))
+        )
+        cfg.mid_layer_idx = mid_idx
+        cfg.late_layer_idx = late_idx
+
+        self.imprint3d_encoder = CoreImprint3DEncoder(cfg).to(device=dev, dtype=eff_dt)
+        self.imprint3d_looseness_embed = LoosenessEmbedder(out_dim=self.time_dim).to(device=dev, dtype=eff_dt)
+        injectors = nn.ModuleDict()
+        if cfg.inject_early:
+            injectors["early"] = Imprint3DInjector(
+                inner_dim=cfg.inner_dim, hidden_dim=self.config.hidden_dim, time_dim=self.time_dim
+            )
+        if 0 <= mid_idx < num_layers:
+            injectors[str(mid_idx)] = Imprint3DInjector(
+                inner_dim=cfg.inner_dim, hidden_dim=self.config.hidden_dim, time_dim=self.time_dim
+            )
+        if 0 <= late_idx < num_layers and late_idx != mid_idx:
+            injectors[str(late_idx)] = Imprint3DInjector(
+                inner_dim=cfg.inner_dim, hidden_dim=self.config.hidden_dim, time_dim=self.time_dim
+            )
+        self.imprint3d_injectors = injectors.to(device=dev, dtype=eff_dt)
+        if cfg.with_subpredictor:
+            self.imprint3d_subpredictor = CoreSubPredictor3DHead(
+                hidden_dim=self.config.hidden_dim,
+                inner_dim=cfg.inner_dim,
+                patch_size=cfg.patch_size,
+            ).to(device=dev, dtype=torch.float32)
+        else:
+            self.imprint3d_subpredictor = None
+
+        self.imprint3d_config = cfg
+        self.imprint3d_mid_layer_idx = mid_idx
+        self.imprint3d_late_layer_idx = late_idx
+        self.imprint3d_scale = 1.0
+        self.imprint3d_looseness = 0.0
+        return cfg
+
+    def set_imprint3d_scale(self, scale: float) -> None:
+        """Dial Core 3D Imprint injection strength (0.0 activates bit-exact code-path skip)."""
+        self.imprint3d_scale = float(scale)
+
+    def set_imprint3d_looseness(self, looseness: float) -> None:
+        """Dial default blob-to-shape freedom in `[0.0, 1.0]` (`0.0`=exact lock, `0.75`=creative morph)."""
+        self.imprint3d_looseness = float(max(0.0, min(1.0, float(looseness))))
+
+    def unfreeze_imprint3d(self) -> int:
+        mods: List[nn.Module] = [self.imprint3d_injectors]
+        if self.imprint3d_encoder is not None:
+            mods.append(self.imprint3d_encoder)
+        if self.imprint3d_looseness_embed is not None:
+            mods.append(self.imprint3d_looseness_embed)
+        if self.imprint3d_subpredictor is not None:
+            mods.append(self.imprint3d_subpredictor)
+        return unfreeze_modules(mods)
+
+    def freeze_imprint3d(self) -> None:
+        freeze_module_parameters(self.imprint3d_injectors)
+        if self.imprint3d_encoder is not None:
+            freeze_module_parameters(self.imprint3d_encoder)
+        if self.imprint3d_looseness_embed is not None:
+            freeze_module_parameters(self.imprint3d_looseness_embed)
+        if self.imprint3d_subpredictor is not None:
+            freeze_module_parameters(self.imprint3d_subpredictor)
+
     def set_specialist_scale(self, name: str, scale: float) -> None:
         if name not in self.specialists:
             raise KeyError(f"Unknown specialist: {name!r}")
@@ -839,7 +945,7 @@ class UnifiedFlowDiT(nn.Module):
             gates[ename] = apply_mask_control_mode(gate, mode=cfg.mask_mode)
         return gates
 
-    def forward(
+    def _forward_core(
         self,
         x_t: torch.Tensor,
         t: torch.Tensor,
@@ -863,8 +969,19 @@ class UnifiedFlowDiT(nn.Module):
         scene_fusion_scale: Optional[float] = None,
         domain_masks: Optional[Dict[str, torch.Tensor]] = None,
         active_mask_experts: Optional[Sequence[str]] = None,
-    ) -> Tuple[torch.Tensor, Dict[int, torch.Tensor]]:
-        """Predict Rectified Flow velocity v(x_t, t) with shape (B, H*W, patch_dim)."""
+        imprint3d_undertone: Optional[torch.Tensor] = None,
+        imprint3d_looseness: Optional[torch.Tensor | float] = None,
+        imprint3d_scale: Optional[float] = None,
+        imprint3d_active_mask: Optional[torch.Tensor] = None,
+        imprint3d_use_taper: Optional[bool] = None,
+        return_imprint3d_pred: bool = False,
+        return_imprint3d_writes: bool = False,
+    ) -> Tuple[
+        torch.Tensor,
+        Dict[int, torch.Tensor],
+        Optional[Dict[str, torch.Tensor]],
+        Dict[str, Tuple[torch.Tensor, torch.Tensor]],
+    ]:
         if x_t.shape[1] != height * width:
             raise ValueError(f"x_t tokens ({x_t.shape[1]}) != height*width ({height * width})")
 
@@ -885,6 +1002,64 @@ class UnifiedFlowDiT(nn.Module):
                 scene_fusion_scale=eff_fusion_scale,
             )
 
+        # Permanent Core 3D Imprint shared encoding (bit-exact early skip when absent or scale == 0.0)
+        eff_i3d_scale = self.imprint3d_scale if imprint3d_scale is None else float(imprint3d_scale)
+        use_i3d = (
+            self.has_imprint3d
+            and (imprint3d_undertone is not None)
+            and (eff_i3d_scale != 0.0)
+        )
+        feat_3d: Optional[torch.Tensor] = None
+        cond_t_i3d: Optional[torch.Tensor] = None
+        sigma_gate_i3d: Optional[torch.Tensor] = None
+        writes_3d: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+
+        if use_i3d:
+            B = x_t.shape[0]
+            eff_loose = self.imprint3d_looseness if imprint3d_looseness is None else imprint3d_looseness
+            feat_3d = self.imprint3d_encoder(imprint3d_undertone, height, width)
+            if feat_3d.shape[0] == 1 and B > 1:
+                feat_3d = feat_3d.expand(B, -1, -1)
+            cond_t_i3d = t_emb
+            if self.imprint3d_looseness_embed is not None:
+                l_emb = self.imprint3d_looseness_embed(eff_loose, B, x_t.device)
+                cond_t_i3d = t_emb.to(l_emb.dtype) + l_emb
+            cfg3d = self.imprint3d_config
+            want_taper = (
+                bool(cfg3d.use_looseness_taper)
+                if (imprint3d_use_taper is None and cfg3d is not None)
+                else bool(imprint3d_use_taper)
+            )
+            if want_taper and cfg3d is not None:
+                sigma_gate_i3d = looseness_sigma_gate(
+                    t,
+                    eff_loose,
+                    lo_base=cfg3d.taper_lo_base,
+                    lo_slope=cfg3d.taper_lo_slope,
+                    hi_base=cfg3d.taper_hi_base,
+                    hi_slope=cfg3d.taper_hi_slope,
+                )
+            if imprint3d_active_mask is not None:
+                am = imprint3d_active_mask.to(device=x_t.device, dtype=torch.float32).reshape(B, 1, 1)
+                sigma_gate_i3d = am if sigma_gate_i3d is None else (sigma_gate_i3d * am)
+
+            if "early" in self.imprint3d_injectors:
+                h_before = h
+                res_e = self.imprint3d_injectors["early"](
+                    h,
+                    feat_3d,
+                    cond_time_emb=cond_t_i3d,
+                    sigma_gate=sigma_gate_i3d,
+                    scale=eff_i3d_scale,
+                    return_delta=return_imprint3d_writes,
+                )
+                if return_imprint3d_writes:
+                    h, d_e = res_e
+                    if d_e is not None:
+                        writes_3d["early"] = (d_e, h_before)
+                else:
+                    h = res_e
+
         spec_names = list(self.specialists.keys()) if active_specialists is None else list(active_specialists)
         slider_names = list(self.sliders.keys()) if active_sliders is None else list(active_sliders)
         mask_expert_names = (
@@ -899,6 +1074,7 @@ class UnifiedFlowDiT(nn.Module):
         use_ckpt = self.training and self.gradient_checkpointing and (not return_find_attns)
 
         find_attns: Dict[int, torch.Tensor] = {}
+        h_mid_for_3d: Optional[torch.Tensor] = None
         for idx, blk in enumerate(self.blocks):
             sidx = str(idx)
             sc_mod = self.scene_conditioners[sidx] if (use_scene and sidx in self.scene_conditioners) else None
@@ -987,6 +1163,29 @@ class UnifiedFlowDiT(nn.Module):
                     )
             if fa is not None:
                 find_attns[idx] = fa
+
+            # Capture mid-layer spine representation BEFORE mid-layer 3D injection (enables blind RGB 3D!)
+            if idx == self.imprint3d_mid_layer_idx and return_imprint3d_pred and self.imprint3d_subpredictor is not None:
+                h_mid_for_3d = h
+
+            # Mid / Late Core 3D Imprint injection
+            if use_i3d and sidx in self.imprint3d_injectors:
+                h_before = h
+                res_l = self.imprint3d_injectors[sidx](
+                    h,
+                    feat_3d,
+                    cond_time_emb=cond_t_i3d,
+                    sigma_gate=sigma_gate_i3d,
+                    scale=eff_i3d_scale,
+                    return_delta=return_imprint3d_writes,
+                )
+                if return_imprint3d_writes:
+                    h, d_l = res_l
+                    if d_l is not None:
+                        writes_3d[sidx] = (d_l, h_before)
+                else:
+                    h = res_l
+
             for sname in spec_names:
                 scale = self.specialist_scales.get(sname, 1.0)
                 if scale != 0.0 and sidx in self.specialists[sname]:
@@ -1024,7 +1223,126 @@ class UnifiedFlowDiT(nn.Module):
             shift_f, scale_f = self.final_ada(F.silu(tf)).chunk(2, dim=-1)
             hf = self.final_norm(hf) * (1.0 + scale_f[:, None, :]) + shift_f[:, None, :]
             v_pred = self.patch_out(hf)
+
+        pred_3d: Optional[Dict[str, torch.Tensor]] = None
+        if return_imprint3d_pred and self.imprint3d_subpredictor is not None and h_mid_for_3d is not None:
+            pred_3d = self.imprint3d_subpredictor(h_mid_for_3d, height, width)
+        return v_pred, find_attns, pred_3d, writes_3d
+
+    def forward(
+        self,
+        x_t: torch.Tensor,
+        t: torch.Tensor,
+        height: int,
+        width: int,
+        cond: Optional[torch.Tensor] = None,
+        query_phases: Optional[torch.Tensor] = None,
+        key_phases: Optional[torch.Tensor] = None,
+        query_bound_mask: Optional[torch.Tensor] = None,
+        key_bound_mask: Optional[torch.Tensor] = None,
+        cond_valid_mask: Optional[torch.Tensor] = None,
+        find_enabled: bool = True,
+        active_specialists: Optional[Sequence[str]] = None,
+        active_sliders: Optional[Sequence[str]] = None,
+        return_find_attns: bool = False,
+        scene_cond: Optional[torch.Tensor] = None,
+        scene_valid_mask: Optional[torch.Tensor] = None,
+        scene_global: Optional[torch.Tensor] = None,
+        scene_scale: Optional[float] = None,
+        cond_bridge_scale: Optional[float] = None,
+        scene_fusion_scale: Optional[float] = None,
+        domain_masks: Optional[Dict[str, torch.Tensor]] = None,
+        active_mask_experts: Optional[Sequence[str]] = None,
+        imprint3d_undertone: Optional[torch.Tensor] = None,
+        imprint3d_looseness: Optional[torch.Tensor | float] = None,
+        imprint3d_scale: Optional[float] = None,
+        imprint3d_active_mask: Optional[torch.Tensor] = None,
+        imprint3d_use_taper: Optional[bool] = None,
+    ) -> Tuple[torch.Tensor, Dict[int, torch.Tensor]]:
+        """Predict Rectified Flow velocity v(x_t, t) with shape (B, H*W, patch_dim)."""
+        v_pred, find_attns, _, _ = self._forward_core(
+            x_t=x_t,
+            t=t,
+            height=height,
+            width=width,
+            cond=cond,
+            query_phases=query_phases,
+            key_phases=key_phases,
+            query_bound_mask=query_bound_mask,
+            key_bound_mask=key_bound_mask,
+            cond_valid_mask=cond_valid_mask,
+            find_enabled=find_enabled,
+            active_specialists=active_specialists,
+            active_sliders=active_sliders,
+            return_find_attns=return_find_attns,
+            scene_cond=scene_cond,
+            scene_valid_mask=scene_valid_mask,
+            scene_global=scene_global,
+            scene_scale=scene_scale,
+            cond_bridge_scale=cond_bridge_scale,
+            scene_fusion_scale=scene_fusion_scale,
+            domain_masks=domain_masks,
+            active_mask_experts=active_mask_experts,
+            imprint3d_undertone=imprint3d_undertone,
+            imprint3d_looseness=imprint3d_looseness,
+            imprint3d_scale=imprint3d_scale,
+            imprint3d_active_mask=imprint3d_active_mask,
+            imprint3d_use_taper=imprint3d_use_taper,
+            return_imprint3d_pred=False,
+            return_imprint3d_writes=False,
+        )
         return v_pred, find_attns
+
+    def forward_with_imprint3d(
+        self,
+        x_t: torch.Tensor,
+        t: torch.Tensor,
+        height: int,
+        width: int,
+        cond: Optional[torch.Tensor] = None,
+        *,
+        cond_valid_mask: Optional[torch.Tensor] = None,
+        find_enabled: bool = False,
+        imprint3d_undertone: Optional[torch.Tensor] = None,
+        imprint3d_looseness: Optional[torch.Tensor | float] = None,
+        imprint3d_scale: Optional[float] = None,
+        imprint3d_active_mask: Optional[torch.Tensor] = None,
+        imprint3d_use_taper: Optional[bool] = None,
+        return_imprint3d_pred: bool = True,
+        return_imprint3d_writes: bool = False,
+        scene_cond: Optional[torch.Tensor] = None,
+        scene_valid_mask: Optional[torch.Tensor] = None,
+        scene_global: Optional[torch.Tensor] = None,
+        scene_scale: Optional[float] = None,
+        cond_bridge_scale: Optional[float] = None,
+    ) -> Tuple[
+        torch.Tensor,
+        Optional[Dict[str, torch.Tensor]],
+        Dict[str, Tuple[torch.Tensor, torch.Tensor]],
+    ]:
+        """Explicit Core-3D forward returning `(v_pred, pred_3d, writes_3d)` with zero hidden state."""
+        v_pred, _, pred_3d, writes_3d = self._forward_core(
+            x_t=x_t,
+            t=t,
+            height=height,
+            width=width,
+            cond=cond,
+            cond_valid_mask=cond_valid_mask,
+            find_enabled=find_enabled,
+            scene_cond=scene_cond,
+            scene_valid_mask=scene_valid_mask,
+            scene_global=scene_global,
+            scene_scale=scene_scale,
+            cond_bridge_scale=cond_bridge_scale,
+            imprint3d_undertone=imprint3d_undertone,
+            imprint3d_looseness=imprint3d_looseness,
+            imprint3d_scale=imprint3d_scale,
+            imprint3d_active_mask=imprint3d_active_mask,
+            imprint3d_use_taper=imprint3d_use_taper,
+            return_imprint3d_pred=return_imprint3d_pred,
+            return_imprint3d_writes=return_imprint3d_writes,
+        )
+        return v_pred, pred_3d, writes_3d
 
     def rectified_flow_loss(
         self,

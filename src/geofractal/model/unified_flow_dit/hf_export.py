@@ -60,6 +60,7 @@ class UnifiedFlowDiTPretrainedConfig(PretrainedConfig):
         attached_scene_conditioner: Optional[Dict[str, Any]] = None,
         attached_scene_encoder: Optional[Dict[str, Any]] = None,
         attached_cond_bridge: Optional[Dict[str, Any]] = None,
+        attached_imprint3d: Optional[Dict[str, Any]] = None,
         fast_sdpa: bool = False,
         flow_shift: float = 1.0,
         vae_id: Optional[str] = None,
@@ -96,6 +97,7 @@ class UnifiedFlowDiTPretrainedConfig(PretrainedConfig):
         self.attached_scene_conditioner = dict(attached_scene_conditioner) if attached_scene_conditioner else None
         self.attached_scene_encoder = dict(attached_scene_encoder) if attached_scene_encoder else None
         self.attached_cond_bridge = dict(attached_cond_bridge) if attached_cond_bridge else None
+        self.attached_imprint3d = dict(attached_imprint3d) if attached_imprint3d else None
         self.vae_id = vae_id
         self.text_encoder_id = text_encoder_id
         self.lora_adapter_id = lora_adapter_id
@@ -124,6 +126,7 @@ from transformers.utils import ModelOutput
 
 from .configuration_unified_flow_dit import UnifiedFlowDiTPretrainedConfig
 from .flow_dit import UnifiedFlowDiT, UnifiedFlowDiTConfig
+from .imprint_3d import CoreImprint3DConfig
 from .lucia_scene import LuciaSceneDocumentEncoderConfig, LuciaSceneEncoding
 from .rotary_find import PhaseKeyBank
 
@@ -199,6 +202,13 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
                 scene_fusion_dim=int(cb["scene_fusion_dim"]) if cb.get("scene_fusion_dim") is not None else None,
             )
             self.model.set_cond_bridge_scale(float(cb.get("scale", 1.0)))
+        if getattr(config, "attached_imprint3d", None):
+            i3d = dict(config.attached_imprint3d)
+            i3d_scale = float(i3d.pop("scale", 1.0))
+            i3d_looseness = float(i3d.pop("looseness", 0.0))
+            self.model.attach_imprint3d(CoreImprint3DConfig(**i3d))
+            self.model.set_imprint3d_scale(i3d_scale)
+            self.model.set_imprint3d_looseness(i3d_looseness)
         self.post_init()
 
     def _init_weights(self, module: torch.nn.Module) -> None:
@@ -218,6 +228,14 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
     def set_cond_bridge_scale(self, scale: float) -> None:
         """Set AnimaCondBridge strength (0.0 activates bit-exact code-path skip)."""
         self.model.set_cond_bridge_scale(scale)
+
+    def set_imprint3d_scale(self, scale: float) -> None:
+        """Set Core 3D Imprint conditioning strength (0.0 activates bit-exact code-path skip)."""
+        self.model.set_imprint3d_scale(scale)
+
+    def set_imprint3d_looseness(self, looseness: float) -> None:
+        """Set Core 3D Imprint blob-to-shape morph freedom in [0.0, 1.0]."""
+        self.model.set_imprint3d_looseness(looseness)
 
     def encode_scene_bundle(
         self,
@@ -1044,7 +1062,12 @@ def _inspect_attached_modules(
             "scale": float(model.cond_bridge_scale),
             "scene_fusion_dim": int(cb.scene_fusion_dim) if getattr(cb, "scene_fusion_dim", None) is not None else None,
         }
-    return specs, sliders, scene_cond_cfg, scene_enc_cfg, cond_bridge_cfg
+    imprint3d_cfg: Optional[Dict[str, Any]] = None
+    if getattr(model, "has_imprint3d", False) and getattr(model, "imprint3d_config", None) is not None:
+        imprint3d_cfg = dict(model.imprint3d_config.to_dict())
+        imprint3d_cfg["scale"] = float(model.imprint3d_scale)
+        imprint3d_cfg["looseness"] = float(model.imprint3d_looseness)
+    return specs, sliders, scene_cond_cfg, scene_enc_cfg, cond_bridge_cfg, imprint3d_cfg
 
 
 def export_hf_automodel(
@@ -1074,7 +1097,7 @@ def export_hf_automodel(
 
     # 1. Copy exact sibling source modules so exported repo has zero drift & zero geofractal dependency
     pkg_dir = Path(__file__).resolve().parent
-    for fname in ("rotary_find.py", "kl_specialist.py", "lucia_scene.py", "flow_dit.py"):
+    for fname in ("rotary_find.py", "kl_specialist.py", "lucia_scene.py", "mask_experts.py", "imprint_3d.py", "flow_dit.py"):
         shutil.copyfile(pkg_dir / fname, dst / fname)
 
     # 2. Write HF PretrainedConfig + PreTrainedModel wrapper files + Apache-2.0 LICENSE
@@ -1083,7 +1106,7 @@ def export_hf_automodel(
     (dst / "LICENSE").write_text(_APACHE_2_0_LICENSE.strip() + "\n", encoding="utf-8")
 
     # 3. Build config.json with auto_map for AutoConfig & AutoModel
-    specs, sliders, scene_cond_cfg, scene_enc_cfg, cond_bridge_cfg = _inspect_attached_modules(model)
+    specs, sliders, scene_cond_cfg, scene_enc_cfg, cond_bridge_cfg, imprint3d_cfg = _inspect_attached_modules(model)
     cfg = model.config
     config_dict: Dict[str, Any] = {
         "architectures": ["UnifiedFlowDiTForConditionalFlow"],
@@ -1115,6 +1138,7 @@ def export_hf_automodel(
         "attached_scene_conditioner": scene_cond_cfg,
         "attached_scene_encoder": scene_enc_cfg,
         "attached_cond_bridge": cond_bridge_cfg,
+        "attached_imprint3d": imprint3d_cfg,
         "vae_id": vae_id,
         "text_encoder_id": text_encoder_id,
         "lora_adapter_id": lora_adapter_id,
