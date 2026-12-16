@@ -424,3 +424,148 @@ def test_per_sample_domain_norm_exact_ddp_and_ga_parity():
         f"Expected batch-pooled loss to diverge across mbs=4 vs mbs=1 ({l_pool_b4} vs {l_pool_b1})"
     )
 
+
+def test_masked_abstention_union_off_domain_and_per_member_nested():
+    from geofractal.model.unified_flow_dit import compute_abstention_diagnostics
+
+    torch.manual_seed(11)
+    B, C, H, W = 2, 4, 8, 8
+    v_bare = torch.randn(B, C, H, W)
+    v_target = torch.randn(B, C, H, W)
+    t = torch.tensor([0.3, 0.7])
+
+    # Sample 0 has nested face inside body; sample 1 is completely off-domain (empty masks!)
+    body_m = torch.zeros(B, H, W)
+    body_m[0, 1:7, 1:7] = 1.0
+    face_m = torch.zeros(B, H, W)
+    face_m[0, 2:4, 2:4] = 1.0
+
+    # Construct v_armed that ONLY writes inside union mask (0 outside) -> union abstention == 0!
+    v_armed_clean = v_bare.clone()
+    v_armed_clean[0, :, 1:7, 1:7] += 1.5
+    crit_u = MaskGovernedFlowLoss(
+        base_weight=0.0,
+        grad_weight=0.0,
+        domain_weights={"face": 0.0, "body": 0.0},
+        domain_grad_weights={"face": 0.0, "body": 0.0},
+        per_sample_domain_norm=True,
+        abstention_weight=2.0,
+        abstention_mode="union",
+    )
+    out_clean = crit_u(v_armed_clean, v_target, t, domain_masks={"face": face_m, "body": body_m}, v_ref=v_bare)
+    assert float(out_clean["abstention_loss"].item()) == pytest.approx(0.0, abs=1e-7)
+    assert out_clean["outside_drift_l2"] == pytest.approx(0.0, abs=1e-7)
+
+    # Now leak +1.0 on off-domain sample 1 (empty mask -> whole image is outside!)
+    v_armed_leak = v_armed_clean.clone().requires_grad_(True)
+    v_armed_leak_mod = v_armed_leak + torch.stack([torch.zeros(C, H, W), torch.ones(C, H, W)], dim=0)
+    out_leak = crit_u(v_armed_leak_mod, v_target, t, domain_masks={"face": face_m, "body": body_m}, v_ref=v_bare)
+    # Sample 0 outside mse = 0, sample 1 outside mse = 1.0 -> mean = 0.5 -> weighted = 2.0 * 0.5 = 1.0
+    assert float(out_leak["abstention_loss"].item()) == pytest.approx(0.5, rel=1e-4)
+    assert float(out_leak["loss"].item()) == pytest.approx(1.0, rel=1e-4)
+    out_leak["loss"].backward()
+    # Gradient pushes sample 1 everywhere, and is zero inside sample 0's union mask!
+    assert v_armed_leak.grad[0, :, 1:7, 1:7].abs().max().item() == 0.0
+    assert v_armed_leak.grad[1].abs().mean().item() > 0.0
+
+    # Per-member nested abstention: body legitimately writes in body\face; face only writes in face!
+    # v_without_face = v_bare + body_delta (so v_armed == v_without_face everywhere outside face!)
+    # v_without_body = v_bare + face_delta (so v_armed == v_without_body everywhere outside body!)
+    body_delta = torch.zeros(B, C, H, W)
+    body_delta[0, :, 1:7, 1:7] = 0.8
+    face_delta = torch.zeros(B, C, H, W)
+    face_delta[0, :, 2:4, 2:4] = 1.2
+    v_armed_nested = v_bare + body_delta + face_delta
+    v_without_face = v_bare + body_delta
+    v_without_body = v_bare + face_delta
+
+    crit_pm = MaskGovernedFlowLoss(
+        base_weight=0.0,
+        grad_weight=0.0,
+        domain_weights={"face": 0.0, "body": 0.0},
+        domain_grad_weights={"face": 0.0, "body": 0.0},
+        per_sample_domain_norm=True,
+        abstention_weight=1.0,
+        abstention_mode="per_member",
+    )
+    out_pm = crit_pm(
+        v_armed_nested,
+        v_target,
+        t,
+        domain_masks={"face": face_m, "body": body_m},
+        v_ref=v_bare,
+        v_ref_by_domain={"face": v_without_face, "body": v_without_body},
+    )
+    # Neither member fights the other's valid write inside its own domain!
+    assert float(out_pm["domain_abstention_losses"]["face"].item()) == pytest.approx(0.0, abs=1e-7)
+    assert float(out_pm["domain_abstention_losses"]["body"].item()) == pytest.approx(0.0, abs=1e-7)
+
+    # Diagnostics helper check
+    diag = compute_abstention_diagnostics(v_armed_clean, v_bare, v_target, domain_masks={"face": face_m, "body": body_m})
+    assert diag["outside_drift_l2"] == pytest.approx(0.0, abs=1e-7)
+    assert "face" in diag["inside_armed_mse"] and "body" in diag["inside_bare_mse"]
+
+
+def test_sample_weights_and_abstention_exact_batch_split_parity():
+    """Verify Lever 3 (sample_weights) + Lever 4 (abstention) preserve 1-GPU GA vs 4-GPU DDP invariance."""
+    torch.manual_seed(99)
+    B, C, H, W = 4, 4, 8, 8
+    v_pred = torch.randn(B, C, H, W)
+    v_target = torch.randn(B, C, H, W)
+    v_bare = torch.randn(B, C, H, W)
+    v_wo_face = torch.randn(B, C, H, W)
+    v_wo_body = torch.randn(B, C, H, W)
+    t = torch.tensor([0.2, 0.4, 0.6, 0.8])
+    # Dataset-normalized weights (mean == 1.0)
+    sw = torch.tensor([0.4, 0.8, 1.2, 1.6])
+
+    face_m = torch.zeros(B, H, W)
+    face_m[0, 2:4, 2:4] = 1.0
+    face_m[2, 1:3, 5:7] = 1.0
+    body_m = torch.zeros(B, H, W)
+    body_m[0, 1:7, 1:7] = 1.0
+    body_m[1, 2:6, 2:6] = 1.0
+    body_m[2, 0:6, 3:8] = 1.0
+    # Sample 3 has empty masks (pure off-domain row)
+
+    for amode in ("union", "per_member"):
+        crit = MaskGovernedFlowLoss(
+            base_weight=1.0,
+            x0_weight=0.25,
+            grad_weight=0.15,
+            domain_weights={"face": 3.0, "body": 1.5},
+            domain_grad_weights={"face": 0.2, "body": 0.1},
+            min_domain_tokens=4.0,
+            per_sample_domain_norm=True,
+            abstention_weight=2.0,
+            abstention_mode=amode,
+        )
+
+        def _eval(n_splits: int):
+            v_in = v_pred.clone().requires_grad_(True)
+            tot = 0.0
+            chunk = B // n_splits
+            for s in range(n_splits):
+                sl = slice(s * chunk, (s + 1) * chunk)
+                out = crit(
+                    v_in[sl],
+                    v_target[sl],
+                    t[sl],
+                    domain_masks={"face": face_m[sl], "body": body_m[sl]},
+                    v_ref=v_bare[sl],
+                    v_ref_by_domain={"face": v_wo_face[sl], "body": v_wo_body[sl]},
+                    sample_weights=sw[sl],
+                )
+                (out["loss"] / float(n_splits)).backward()
+                tot += float(out["loss"].item()) / float(n_splits)
+            return tot, v_in.grad.detach().clone()
+
+        l4, g4 = _eval(1)
+        l2, g2 = _eval(2)
+        l1, g1 = _eval(4)
+        assert abs(l4 - l2) < 1e-6, f"{amode} b4 vs b2 loss: {l4} vs {l2}"
+        assert abs(l4 - l1) < 1e-6, f"{amode} b4 vs b1 loss: {l4} vs {l1}"
+        assert (g4 - g2).abs().max().item() < 1e-6
+        assert (g4 - g1).abs().max().item() < 1e-6
+
+

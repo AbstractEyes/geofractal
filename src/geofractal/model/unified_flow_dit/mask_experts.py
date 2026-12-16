@@ -498,8 +498,17 @@ class MaskGovernedFlowLoss(nn.Module):
          `spatial_loss_mask` (e.g. hallucination/unannotated downweighting).
       3. Per-domain normalized masked flow loss + masked interior spatial-gradient loss
          so tiny domains (e.g. 2-token COCO faces) receive full normalized gradient signal.
-      4. Optional outside-mask velocity preservation anchor against `v_ref` when partially
-         unfreezing trunk layers alongside experts.
+      4. Optional dataset-normalized per-sample loss weights (`sample_weights` `[B]`,
+         mean 1.0 over the corpus, Lever 3 IDF token-weighted gradient balancer):
+         linearly weights each sample's flow + domain loss `mean_b(w_b * l_b)` so world
+         size, micro-batch size, and gradient accumulation never alter effective gradients.
+      5. Optional flow-form masked abstention (Lever 4, flow form of `KL(bare, armed)`
+         outside each mask):
+         `L_abst,k = lambda * mean_b [ sum_p (1 - M_k(b,p)) ||v_armed - v_ref,k||^2 / max(sum_p (1 - M_k(b,p)), floor) ]`.
+         Supports `"union"` mode (against `v_bare` outside union mask, including full-image
+         off-domain rows where `M_k == 0`) AND `"per_member"` mode (against per-member
+         `v_ref_by_domain[dom]` with all other experts present for nested domains like `face` inside `body`).
+      6. Legacy `outside_anchor_weight` retained intact for backward compatibility.
     """
 
     def __init__(
@@ -514,6 +523,9 @@ class MaskGovernedFlowLoss(nn.Module):
         min_domain_tokens: float = 16.0,
         eps: float = 1e-6,
         per_sample_domain_norm: bool = False,
+        abstention_weight: float = 0.0,
+        abstention_mode: str = "union",
+        min_outside_tokens: float = 1.0,
     ):
         super().__init__()
         self.base_weight = float(base_weight)
@@ -526,6 +538,12 @@ class MaskGovernedFlowLoss(nn.Module):
         self.min_domain_tokens = max(0.0, float(min_domain_tokens))
         self.eps = float(eps)
         self.per_sample_domain_norm = bool(per_sample_domain_norm)
+        self.abstention_weight = float(abstention_weight)
+        mode = str(abstention_mode or "union").strip().lower()
+        if mode not in ("union", "per_member"):
+            raise ValueError(f"Unknown abstention_mode={abstention_mode!r}; expected 'union' or 'per_member'")
+        self.abstention_mode = mode
+        self.min_outside_tokens = max(1e-6, float(min_outside_tokens))
 
     def _time_weight(self, t: torch.Tensor) -> torch.Tensor:
         tf = t.float()
@@ -536,6 +554,36 @@ class MaskGovernedFlowLoss(nn.Module):
         return 1.0 + self.x0_weight * (tf ** 2)
 
     @staticmethod
+    def _masked_spatial_grad_mse_per_sample(
+        vp: torch.Tensor,
+        vt: torch.Tensor,
+        mask_4d: Optional[torch.Tensor],
+        min_tokens: float = 0.0,
+        eps: float = 1e-6,
+    ) -> torch.Tensor:
+        dx_err = ((vp[:, :, :, 1:] - vp[:, :, :, :-1]) - (vt[:, :, :, 1:] - vt[:, :, :, :-1])).pow(2)
+        dy_err = ((vp[:, :, 1:, :] - vp[:, :, :-1, :]) - (vt[:, :, 1:, :] - vt[:, :, :-1, :])).pow(2)
+        if mask_4d is None:
+            return 0.5 * (dx_err.mean(dim=(1, 2, 3)) + dy_err.mean(dim=(1, 2, 3)))
+        mx = mask_4d[:, :, :, 1:] * mask_4d[:, :, :, :-1]
+        my = mask_4d[:, :, 1:, :] * mask_4d[:, :, :-1, :]
+        c = float(vp.shape[1])
+        mx_sum = mx.flatten(1).sum(dim=1)
+        my_sum = my.flatten(1).sum(dim=1)
+        zeros = torch.zeros_like(mx_sum)
+        lx_b = torch.where(
+            mx_sum > 0.0,
+            (dx_err * mx).flatten(1).sum(dim=1) / (mx_sum.clamp_min(min_tokens) * c + eps),
+            zeros,
+        )
+        ly_b = torch.where(
+            my_sum > 0.0,
+            (dy_err * my).flatten(1).sum(dim=1) / (my_sum.clamp_min(min_tokens) * c + eps),
+            zeros,
+        )
+        return 0.5 * (lx_b + ly_b)
+
+    @staticmethod
     def _masked_spatial_grad_mse(
         vp: torch.Tensor,
         vt: torch.Tensor,
@@ -543,7 +591,13 @@ class MaskGovernedFlowLoss(nn.Module):
         min_tokens: float = 0.0,
         eps: float = 1e-6,
         per_sample: bool = False,
+        sample_weights: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if per_sample or sample_weights is not None:
+            gb = MaskGovernedFlowLoss._masked_spatial_grad_mse_per_sample(
+                vp, vt, mask_4d, min_tokens=min_tokens, eps=eps
+            )
+            return (gb * sample_weights).mean() if sample_weights is not None else gb.mean()
         dx_err = ((vp[:, :, :, 1:] - vp[:, :, :, :-1]) - (vt[:, :, :, 1:] - vt[:, :, :, :-1])).pow(2)
         dy_err = ((vp[:, :, 1:, :] - vp[:, :, :-1, :]) - (vt[:, :, 1:, :] - vt[:, :, :-1, :])).pow(2)
         if mask_4d is None:
@@ -551,21 +605,6 @@ class MaskGovernedFlowLoss(nn.Module):
         mx = mask_4d[:, :, :, 1:] * mask_4d[:, :, :, :-1]
         my = mask_4d[:, :, 1:, :] * mask_4d[:, :, :-1, :]
         c = float(vp.shape[1])
-        if per_sample:
-            mx_sum = mx.flatten(1).sum(dim=1)
-            my_sum = my.flatten(1).sum(dim=1)
-            zeros = torch.zeros_like(mx_sum)
-            lx_b = torch.where(
-                mx_sum > 0.0,
-                (dx_err * mx).flatten(1).sum(dim=1) / (mx_sum.clamp_min(min_tokens) * c + eps),
-                zeros,
-            )
-            ly_b = torch.where(
-                my_sum > 0.0,
-                (dy_err * my).flatten(1).sum(dim=1) / (my_sum.clamp_min(min_tokens) * c + eps),
-                zeros,
-            )
-            return (0.5 * (lx_b + ly_b)).mean()
         lx = (
             (dx_err * mx).sum() / (mx.sum().clamp_min(min_tokens) * c + eps)
             if bool((mx > 0).any())
@@ -578,6 +617,24 @@ class MaskGovernedFlowLoss(nn.Module):
         )
         return 0.5 * (lx + ly)
 
+    def _outside_mse_per_sample_mean(
+        self,
+        vp: torch.Tensor,
+        v_ref: torch.Tensor,
+        out_mask_4d: torch.Tensor,
+    ) -> torch.Tensor:
+        """Per-sample normalized outside-mask squared velocity gap `mean_b(outside_mse_b)`."""
+        C = float(vp.shape[1])
+        diff_sq = (vp - v_ref.detach().float().to(vp.device)).pow(2)
+        om_sum = out_mask_4d.flatten(1).sum(dim=1)
+        denom = om_sum.clamp_min(self.min_outside_tokens) * C + self.eps
+        out_b = torch.where(
+            om_sum > 0.0,
+            (diff_sq * out_mask_4d).flatten(1).sum(dim=1) / denom,
+            torch.zeros_like(om_sum),
+        )
+        return out_b.mean()
+
     def forward(
         self,
         v_pred: torch.Tensor,
@@ -586,6 +643,8 @@ class MaskGovernedFlowLoss(nn.Module):
         domain_masks: Optional[Dict[str, torch.Tensor]] = None,
         spatial_loss_mask: Optional[torch.Tensor] = None,
         v_ref: Optional[torch.Tensor] = None,
+        v_ref_by_domain: Optional[Dict[str, torch.Tensor]] = None,
+        sample_weights: Optional[torch.Tensor] = None,
     ) -> Dict[str, object]:
         """Compute mask-governed rectified-flow loss strictly in float32.
 
@@ -595,7 +654,10 @@ class MaskGovernedFlowLoss(nn.Module):
             t: `[B]` timestep in `(0, 1)`.
             domain_masks: optional `domain -> [B, 1, H_lat, W_lat]` (or `[B, H_lat, W_lat]`) masks in `[0, 1]`.
             spatial_loss_mask: optional `[B, 1, H_lat, W_lat]` global weight mask (e.g. hallucination downweight).
-            v_ref: optional `[B, C, H_lat, W_lat]` frozen reference velocity for outside-mask anchor.
+            v_ref: optional `[B, C, H_lat, W_lat]` bare-trunk velocity (`no_grad`, all experts off) for abstention / anchor.
+            v_ref_by_domain: optional `domain -> [B, C, H_lat, W_lat]` per-member reference velocity (`no_grad`,
+                all OTHER active experts present except `domain`) for nested-domain per-member abstention.
+            sample_weights: optional `[B]` dataset-normalized per-sample loss weights (mean 1.0 over corpus).
         """
         with fp32_guard(v_pred.device):
             vp = v_pred.float()
@@ -604,7 +666,11 @@ class MaskGovernedFlowLoss(nn.Module):
             w_t = self._time_weight(t).to(vp.device).view(B, 1, 1, 1)
             sq_err = (vp - vt).pow(2) * w_t  # [B, C, H, W]
 
-            # 1. Base global flow loss (respecting optional spatial_loss_mask)
+            sw: Optional[torch.Tensor] = None
+            if sample_weights is not None:
+                sw = sample_weights.to(device=vp.device, dtype=torch.float32).reshape(B)
+
+            # 1. Base global flow loss (respecting optional spatial_loss_mask & sample_weights)
             if spatial_loss_mask is not None:
                 sm = spatial_loss_mask.float()
                 if sm.ndim == 3:
@@ -612,23 +678,32 @@ class MaskGovernedFlowLoss(nn.Module):
                 if sm.shape[-2:] != (H, W):
                     sm = F.interpolate(sm, size=(H, W), mode="area")
                 sm = sm.to(vp.device).clamp_min(0.0)
-                if self.per_sample_domain_norm:
+                if self.per_sample_domain_norm or sw is not None:
                     sm_sum = sm.flatten(1).sum(dim=1)
                     base_b = torch.where(
                         sm_sum > 0.0,
                         (sq_err * sm).flatten(1).sum(dim=1) / (sm_sum * float(C) + self.eps),
                         torch.zeros_like(sm_sum),
                     )
-                    base_loss = base_b.mean()
+                    base_loss = (base_b * sw).mean() if sw is not None else base_b.mean()
                 else:
                     base_loss = (sq_err * sm).sum() / (sm.sum() * float(C) + self.eps)
             else:
                 sm = None
-                base_loss = sq_err.mean()
+                if sw is not None:
+                    base_loss = (sq_err.mean(dim=(1, 2, 3)) * sw).mean()
+                else:
+                    base_loss = sq_err.mean()
 
             grad_loss = (
                 self._masked_spatial_grad_mse(
-                    vp, vt, sm, min_tokens=0.0, eps=self.eps, per_sample=self.per_sample_domain_norm
+                    vp,
+                    vt,
+                    sm,
+                    min_tokens=0.0,
+                    eps=self.eps,
+                    per_sample=self.per_sample_domain_norm,
+                    sample_weights=sw,
                 )
                 if self.grad_weight > 0.0
                 else vp.new_zeros(())
@@ -640,6 +715,7 @@ class MaskGovernedFlowLoss(nn.Module):
             domain_losses: Dict[str, torch.Tensor] = {}
             domain_active_tokens: Dict[str, float] = {}
             domain_loss_scales: Dict[str, float] = {}
+            prepared_masks: Dict[str, torch.Tensor] = {}
             union_mask: Optional[torch.Tensor] = None
             if domain_masks:
                 for dom, raw_m in domain_masks.items():
@@ -649,6 +725,7 @@ class MaskGovernedFlowLoss(nn.Module):
                     if m.shape[-2:] != (H, W):
                         m = F.interpolate(m, size=(H, W), mode="area")
                     m = m.to(vp.device).clamp(0.0, 1.0)
+                    prepared_masks[dom] = m
                     union_mask = m if union_mask is None else torch.maximum(union_mask, m)
 
                     dw = self.domain_weights.get(dom, 1.0)
@@ -656,7 +733,7 @@ class MaskGovernedFlowLoss(nn.Module):
                     active_mass = float(m.sum().detach().item())
                     domain_active_tokens[dom] = active_mass
                     if active_mass > 0.0:
-                        if self.per_sample_domain_norm:
+                        if self.per_sample_domain_norm or sw is not None:
                             mass_b = m.flatten(1).sum(dim=1)
                             has_b = mass_b > 0.0
                             denom_b = mass_b.clamp_min(self.min_domain_tokens)
@@ -665,10 +742,16 @@ class MaskGovernedFlowLoss(nn.Module):
                                 (sq_err * m).flatten(1).sum(dim=1) / (denom_b * float(C) + self.eps),
                                 torch.zeros_like(mass_b),
                             )
-                            d_flow = flow_b.mean()
+                            d_flow = (flow_b * sw).mean() if sw is not None else flow_b.mean()
                             d_grad = (
                                 self._masked_spatial_grad_mse(
-                                    vp, vt, m, min_tokens=self.min_domain_tokens, eps=self.eps, per_sample=True
+                                    vp,
+                                    vt,
+                                    m,
+                                    min_tokens=self.min_domain_tokens,
+                                    eps=self.eps,
+                                    per_sample=True,
+                                    sample_weights=sw,
                                 )
                                 if dgw > 0.0
                                 else vp.new_zeros(())
@@ -694,12 +777,12 @@ class MaskGovernedFlowLoss(nn.Module):
                     domain_losses[dom] = d_tot
                     total = total + d_tot
 
-            # 3. Optional outside-mask preservation anchor (for partial trunk unfreezing)
+            # 3. Legacy outside-mask preservation anchor (for partial trunk unfreezing)
             outside_anchor_loss = vp.new_zeros(())
             if self.outside_anchor_weight > 0.0 and v_ref is not None and union_mask is not None:
                 out_m = (1.0 - union_mask).clamp(0.0, 1.0)
                 if bool((out_m > 0).any()):
-                    diff_ref = (vp - v_ref.detach().float()).pow(2)
+                    diff_ref = (vp - v_ref.detach().float().to(vp.device)).pow(2)
                     if self.per_sample_domain_norm:
                         om_sum = out_m.flatten(1).sum(dim=1)
                         out_b = torch.where(
@@ -712,15 +795,115 @@ class MaskGovernedFlowLoss(nn.Module):
                         outside_anchor_loss = (diff_ref * out_m).sum() / (out_m.sum() * float(C) + self.eps)
                     total = total + self.outside_anchor_weight * outside_anchor_loss
 
+            # 4. Flow-form masked abstention (Lever 4: KL(bare, armed) outside each mask, unweighted by IDF)
+            abstention_loss = vp.new_zeros(())
+            domain_abstention_losses: Dict[str, torch.Tensor] = {}
+            outside_drift_l2 = 0.0
+            if v_ref is not None:
+                with torch.no_grad():
+                    diag_out_m = (
+                        (1.0 - union_mask).clamp(0.0, 1.0)
+                        if union_mask is not None
+                        else torch.ones((B, 1, H, W), device=vp.device, dtype=torch.float32)
+                    )
+                    if bool((diag_out_m > 0).any()):
+                        diag_mse = self._outside_mse_per_sample_mean(vp.detach(), v_ref, diag_out_m)
+                        outside_drift_l2 = float(diag_mse.clamp_min(0.0).sqrt().item())
+
+            if self.abstention_weight > 0.0 and (v_ref is not None or v_ref_by_domain):
+                if self.abstention_mode == "per_member" and prepared_masks and v_ref_by_domain:
+                    for dom, m_dom in prepared_masks.items():
+                        ref_k = v_ref_by_domain.get(dom, v_ref)
+                        if ref_k is None:
+                            continue
+                        out_k = (1.0 - m_dom).clamp(0.0, 1.0)
+                        d_abst = self._outside_mse_per_sample_mean(vp, ref_k, out_k)
+                        domain_abstention_losses[dom] = d_abst
+                        abstention_loss = abstention_loss + d_abst
+                elif v_ref is not None:
+                    out_u = (
+                        (1.0 - union_mask).clamp(0.0, 1.0)
+                        if union_mask is not None
+                        else torch.ones((B, 1, H, W), device=vp.device, dtype=torch.float32)
+                    )
+                    abstention_loss = self._outside_mse_per_sample_mean(vp, v_ref, out_u)
+                    if len(prepared_masks) == 1:
+                        only_dom = next(iter(prepared_masks.keys()))
+                        domain_abstention_losses[only_dom] = abstention_loss
+                total = total + self.abstention_weight * abstention_loss
+
         return {
             "loss": total,
             "base_loss": base_loss,
             "grad_loss": grad_loss,
             "outside_anchor_loss": outside_anchor_loss,
+            "abstention_loss": abstention_loss,
+            "domain_abstention_losses": domain_abstention_losses,
+            "outside_drift_l2": outside_drift_l2,
             "domain_losses": domain_losses,
             "domain_active_tokens": domain_active_tokens,
             "domain_loss_scales": domain_loss_scales,
         }
+
+
+@torch.no_grad()
+def compute_abstention_diagnostics(
+    v_armed: torch.Tensor,
+    v_bare: torch.Tensor,
+    v_target: torch.Tensor,
+    domain_masks: Optional[Dict[str, torch.Tensor]] = None,
+    eps: float = 1e-6,
+) -> Dict[str, object]:
+    """Compute held-out abstention gate metrics: outside drift vs bare + inside-mask focal MSE."""
+    va = v_armed.detach().float()
+    vb = v_bare.detach().float().to(va.device)
+    vt = v_target.detach().float().to(va.device)
+    B, C, H, W = va.shape
+
+    union_mask: Optional[torch.Tensor] = None
+    inside_armed_mse: Dict[str, float] = {}
+    inside_bare_mse: Dict[str, float] = {}
+    inside_delta_mse: Dict[str, float] = {}
+
+    if domain_masks:
+        for dom, raw_m in domain_masks.items():
+            m = raw_m.detach().float()
+            if m.ndim == 3:
+                m = m.unsqueeze(1)
+            if m.shape[-2:] != (H, W):
+                m = F.interpolate(m, size=(H, W), mode="area")
+            m = m.to(va.device).clamp(0.0, 1.0)
+            union_mask = m if union_mask is None else torch.maximum(union_mask, m)
+            denom = float(m.sum().item()) * float(C)
+            if denom > 0.0:
+                am = float(((va - vt).pow(2) * m).sum().item() / (denom + eps))
+                bm = float(((vb - vt).pow(2) * m).sum().item() / (denom + eps))
+            else:
+                am = bm = 0.0
+            inside_armed_mse[dom] = am
+            inside_bare_mse[dom] = bm
+            inside_delta_mse[dom] = am - bm
+
+    out_m = (
+        (1.0 - union_mask).clamp(0.0, 1.0)
+        if union_mask is not None
+        else torch.ones((B, 1, H, W), device=va.device, dtype=torch.float32)
+    )
+    out_denom = float(out_m.sum().item()) * float(C)
+    if out_denom > 0.0:
+        out_mse = float(((va - vb).pow(2) * out_m).sum().item() / (out_denom + eps))
+    else:
+        out_mse = 0.0
+
+    return {
+        "outside_drift_mse": out_mse,
+        "outside_drift_l2": math.sqrt(max(0.0, out_mse)),
+        "global_armed_mse": float((va - vt).pow(2).mean().item()),
+        "global_bare_mse": float((vb - vt).pow(2).mean().item()),
+        "inside_armed_mse": inside_armed_mse,
+        "inside_bare_mse": inside_bare_mse,
+        "inside_delta_mse": inside_delta_mse,
+    }
 
 
 def compute_trunk_fingerprint(dit: nn.Module) -> str:
