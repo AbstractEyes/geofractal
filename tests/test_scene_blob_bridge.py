@@ -324,3 +324,59 @@ def test_hf_export_scene_blob_bridge_and_license_override(tmp_path: Path) -> Non
     cleaned = {k[len("model.") :]: v for k, v in raw.items()}
     missing, unexpected = m2.load_state_dict(cleaned, strict=True)
     assert not missing and not unexpected
+
+
+def test_direct_full_sequence_cond_coupling_and_find_phases() -> None:
+    """Verify lean attn_dim bottleneck couples feat_3d <-> full-sequence cond directly + FIND phases cleanly."""
+    from geofractal.model.unified_flow_dit import PhaseKeyBank
+
+    torch.manual_seed(23)
+    cfg = UnifiedFlowDiTConfig(
+        patch_dim=32, hidden_dim=64, cond_dim=96, num_layers=4, num_heads=4, mlp_ratio=2.0, find_layers=(1, 3), phase_pairs=8
+    )
+    m = UnifiedFlowDiT(cfg)
+    m.attach_cond_bridge(bridge_dim=64, num_layers=1, num_heads=4)
+    m.attach_imprint3d(CoreImprint3DConfig(in_channels=16, inner_dim=32, patch_size=2, encoder_layers=1), dtype=torch.float32)
+    m.attach_scene_blob_bridge(
+        SceneBlobBridgeConfig(imprint3d_dim=32, scene_dim=96, attn_dim=32, num_heads=4, max_clusters=4),
+        dtype=torch.float32,
+    )
+    _perturb_zero_born_weights(m)
+    m.eval()
+
+    B, gh, gw, L = 2, 4, 4, 8
+    x = torch.randn(B, gh * gw, 32)
+    t = torch.tensor([0.82, 0.75])
+    cond = torch.randn(B, L, 96)
+    cmask = torch.ones(B, L, dtype=torch.bool)
+    u = torch.randn(B, 16, gh * 2, gw * 2)
+    cm = torch.zeros(B, gh, gw, dtype=torch.long)
+    cm[:, 0:2, 0:2] = 1
+    cm[:, 2:4, 2:4] = 2
+
+    bank = PhaseKeyBank(num_keys=5, pairs=8, mode="simplex")
+    q_ph = bank.lookup(cm.reshape(B, -1) - 1)
+    q_bm = cm.reshape(B, -1) > 0
+    tok_owner = torch.tensor([[1, 1, 2, 2, 0, 0, 0, 0], [1, 1, 2, 2, 0, 0, 0, 0]])
+    k_ph = bank.lookup(tok_owner - 1)
+    k_bm = tok_owner > 0
+    assign = torch.ones(B, 5, L, dtype=torch.bool)
+
+    with torch.no_grad():
+        v_off, _, _ = m.forward_with_imprint3d(
+            x, t, gh, gw, cond=cond, cond_valid_mask=cmask, find_enabled=False,
+            imprint3d_undertone=u, imprint3d_token_cluster_map=cm, scene_blob_coop_scale=0.0,
+        )
+        v_on, p3d, _ = m.forward_with_imprint3d(
+            x, t, gh, gw, cond=cond, cond_valid_mask=cmask,
+            query_phases=q_ph, key_phases=k_ph, query_bound_mask=q_bm, key_bound_mask=k_bm, find_enabled=True,
+            imprint3d_undertone=u, imprint3d_token_cluster_map=cm, scene_blob_assign_mask=assign, scene_blob_coop_scale=1.0,
+        )
+    assert p3d is not None and torch.isfinite(v_on).all()
+    assert float((v_on - v_off).abs().max().item()) > 1e-4
+
+    # Confirm train_find_gain routes find_gain cleanly to coop_adam
+    groups, stats = build_core_imprint3d_param_groups(m, trunk_lr=0.0, imprint3d_lr=2e-4, coop_lr=2.5e-4, train_find_gain=True)
+    assert any("find_gain" in n for n in stats["manifest"]["coop_adam"])
+    assert stats["coop_muon_fraction"] > 0.70
+

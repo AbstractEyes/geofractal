@@ -1126,6 +1126,31 @@ class UnifiedFlowDiT(nn.Module):
                 scene_fusion_scale=eff_fusion_scale,
             )
 
+        # Direct full-sequence Scene/Cond <-> 3D Blob cooperation when no separate scene_cond stream is passed
+        # (couples 3D blob slots directly with pretrained full-sequence Lucia 2B tokens — zero mean-pooling!)
+        if (
+            use_i3d
+            and self.scene_blob_bridge is not None
+            and scene_cond is None
+            and cond is not None
+            and eff_coop_scale != 0.0
+            and int(self.scene_blob_bridge.scene_dim) == int(self.config.cond_dim)
+        ):
+            feat_3d, cond, _, _ = self.scene_blob_bridge(
+                feat_3d,
+                cond,
+                gh=height,
+                gw=width,
+                token_cluster_map=imprint3d_token_cluster_map,
+                undertone_fallback=imprint3d_undertone,
+                scene_valid_mask=cond_valid_mask,
+                scene_global=None,
+                blob_to_scene_mask=scene_blob_assign_mask,
+                active_mask=imprint3d_active_mask,
+                coop_scale=eff_coop_scale,
+                return_attn=False,
+            )
+
         if use_i3d and "early" in self.imprint3d_injectors:
             h_before = h
             res_e = self.imprint3d_injectors["early"](
@@ -1391,6 +1416,10 @@ class UnifiedFlowDiT(nn.Module):
         cond: Optional[torch.Tensor] = None,
         *,
         cond_valid_mask: Optional[torch.Tensor] = None,
+        query_phases: Optional[torch.Tensor] = None,
+        key_phases: Optional[torch.Tensor] = None,
+        query_bound_mask: Optional[torch.Tensor] = None,
+        key_bound_mask: Optional[torch.Tensor] = None,
         find_enabled: bool = False,
         imprint3d_undertone: Optional[torch.Tensor] = None,
         imprint3d_looseness: Optional[torch.Tensor | float] = None,
@@ -1419,6 +1448,10 @@ class UnifiedFlowDiT(nn.Module):
             height=height,
             width=width,
             cond=cond,
+            query_phases=query_phases,
+            key_phases=key_phases,
+            query_bound_mask=query_bound_mask,
+            key_bound_mask=key_bound_mask,
             cond_valid_mask=cond_valid_mask,
             find_enabled=find_enabled,
             scene_cond=scene_cond,

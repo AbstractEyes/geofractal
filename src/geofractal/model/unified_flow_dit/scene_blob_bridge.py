@@ -55,6 +55,10 @@ class SceneBlobBridgeConfig:
     mlp_ratio: float = 2.0
     use_film_gate: bool = True
     use_global_sync: bool = True
+    # Optional compact attention bottleneck for Direction 2 (`Blobs -> Scene/Cond`);
+    # None keeps full `scene_dim` width (backwards-compatible); setting e.g. 384 keeps
+    # full-sequence `cond_dim=2048` coupling lean (~4.5M params) and >85% Muon-native.
+    attn_dim: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -141,17 +145,19 @@ class ZeroBornSceneBlobBridge(nn.Module):
         self.config = config
         D3 = int(config.imprint3d_dim)
         DS = int(config.scene_dim)
+        DA = int(config.attn_dim) if config.attn_dim is not None else DS
         H = int(config.num_heads)
         if D3 % H != 0:
             raise ValueError(f"imprint3d_dim ({D3}) must be divisible by num_heads ({H})")
-        if DS % H != 0:
-            raise ValueError(f"scene_dim ({DS}) must be divisible by num_heads ({H})")
+        if DA % H != 0:
+            raise ValueError(f"attn_dim/scene_dim ({DA}) must be divisible by num_heads ({H})")
 
         self.imprint3d_dim = D3
         self.scene_dim = DS
+        self.attn_dim = DA
         self.num_heads = H
         self.head_dim_3d = D3 // H
-        self.head_dim_sc = DS // H
+        self.head_dim_sc = DA // H
         self.max_clusters = int(config.max_clusters)
         self.num_slots = self.max_clusters + 1
         self.use_film_gate = bool(config.use_film_gate)
@@ -187,23 +193,23 @@ class ZeroBornSceneBlobBridge(nn.Module):
             nn.init.zeros_(self.s2b_film.weight)
             nn.init.zeros_(self.s2b_film.bias)
 
-        # ---------------- Direction 2: Blobs -> Scene (tell Scene Control where blobs sit) ----------------
+        # ---------------- Direction 2: Blobs -> Scene/Cond (tell Scene/Cond tokens where blobs sit) ----------------
         self.b2s_norm_q = RMSNorm(DS)
         self.b2s_norm_kv = RMSNorm(D3)
-        self.b2s_q = nn.Linear(DS, DS, bias=False)
-        self.b2s_k = nn.Linear(D3, DS, bias=False)
-        self.b2s_v = nn.Linear(D3, DS, bias=False)
+        self.b2s_q = nn.Linear(DS, DA, bias=False)
+        self.b2s_k = nn.Linear(D3, DA, bias=False)
+        self.b2s_v = nn.Linear(D3, DA, bias=False)
         self.b2s_q_norm = RMSNorm(self.head_dim_sc)
         self.b2s_k_norm = RMSNorm(self.head_dim_sc)
-        self.b2s_attn_proj = nn.Linear(DS, DS, bias=False)
+        self.b2s_attn_proj = nn.Linear(DA, DA, bias=False)
 
-        hid_sc = max(64, int(round(DS * float(config.mlp_ratio))))
-        self.b2s_norm_ff = RMSNorm(DS)
-        self.b2s_w1 = nn.Linear(DS, hid_sc, bias=False)
-        self.b2s_w2 = nn.Linear(hid_sc, DS, bias=False)
+        hid_sc = max(64, int(round(DA * float(config.mlp_ratio))))
+        self.b2s_norm_ff = RMSNorm(DA)
+        self.b2s_w1 = nn.Linear(DA, hid_sc, bias=False)
+        self.b2s_w2 = nn.Linear(hid_sc, DA, bias=False)
 
         # Strict zero-born scene write-backs (Adam wd=0 -> exact 0.0 delta at birth!)
-        self.b2s_out_proj = nn.Linear(DS, DS, bias=False)
+        self.b2s_out_proj = nn.Linear(DA, DS, bias=False)
         nn.init.zeros_(self.b2s_out_proj.weight)
         self.b2s_global_proj = nn.Linear(D3, DS, bias=False) if self.use_global_sync else None
         if self.b2s_global_proj is not None:
@@ -368,10 +374,13 @@ class ZeroBornSceneBlobBridge(nn.Module):
         v2 = self.b2s_v(hkv2).view(B, self.num_slots, self.num_heads, self.head_dim_sc).transpose(1, 2)
 
         a2, b2s_attn = self._safe_cross_attn(q2, k2, v2, b2s_allow, return_attn=return_attn)
-        a2 = self.b2s_attn_proj(a2.transpose(1, 2).reshape(B, M, self.scene_dim))
-        sc_mid = (sc_in + a2) * sc_valid.unsqueeze(-1).to(w_dt)
+        a2 = self.b2s_attn_proj(a2.transpose(1, 2).reshape(B, M, self.attn_dim))
+        if self.attn_dim == self.scene_dim:
+            sc_mid = (sc_in + a2) * sc_valid.unsqueeze(-1).to(w_dt)
+        else:
+            sc_mid = a2 * sc_valid.unsqueeze(-1).to(w_dt)
         sc_ff = self.b2s_w2(F.relu(self.b2s_w1(self.b2s_norm_ff(sc_mid))).square())
-        sc_delta = self.b2s_out_proj(sc_mid + sc_ff) * sc_valid.unsqueeze(-1).to(w_dt)
+        sc_delta = self.b2s_out_proj((sc_mid + sc_ff) * sc_valid.unsqueeze(-1).to(w_dt)) * sc_valid.unsqueeze(-1).to(w_dt)
 
         any_slot = slot_valid.any(dim=-1).to(dtype=scene_cond.dtype)[:, None, None]
         scene_cond_out = scene_cond + (float(coop_scale) * any_slot) * sc_delta.to(dtype=scene_cond.dtype)

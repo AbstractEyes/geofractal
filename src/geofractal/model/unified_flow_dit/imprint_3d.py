@@ -445,6 +445,7 @@ def build_core_imprint3d_param_groups(
     imprint3d_lr: float = 2e-4,
     scene_lr: float = 0.0,
     coop_lr: float = 0.0,
+    train_find_gain: bool = False,
     muon_lr_ratio: float = 3.0,
     trunk_muon_lr: Optional[float] = None,
     imprint3d_muon_lr: Optional[float] = None,
@@ -488,6 +489,15 @@ def build_core_imprint3d_param_groups(
             continue
         low = name.lower()
         if ".find_gain" in low:
+            if not train_find_gain:
+                continue
+            lr_fg = float(coop_lr) if float(coop_lr) > 0.0 else float(imprint3d_lr)
+            if lr_fg <= 0.0:
+                continue
+            key_m = "coop_adam" if float(coop_lr) > 0.0 else "imprint3d_adam"
+            manifest[key_m].append(name)
+            param_counts[key_m] += int(p.numel())
+            buckets.setdefault((key_m, lr_fg, 0.0, False), []).append(p)
             continue
         if ".scene_fusion." in low and float(scene_lr) <= 0.0:
             continue
