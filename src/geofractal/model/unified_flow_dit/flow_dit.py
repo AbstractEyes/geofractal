@@ -1324,13 +1324,15 @@ class UnifiedFlowDiT(nn.Module):
                         scale=escale,
                     )
 
-        # Keep final velocity readout strictly in fp32 even under bf16 autocast (prevents VAE channel quantization)
+        # Keep final velocity readout strictly in fp32 when master weights are fp32 (prevents VAE channel quantization),
+        # while still supporting pure-bf16/fp16 inference casts without dtype mismatch.
         with fp32_guard(h.device):
-            hf = h.float()
-            tf = t_emb.float()
+            w_dt = self.final_ada.weight.dtype
+            hf = h.to(dtype=w_dt)
+            tf = t_emb.to(dtype=w_dt)
             shift_f, scale_f = self.final_ada(F.silu(tf)).chunk(2, dim=-1)
             hf = self.final_norm(hf) * (1.0 + scale_f[:, None, :]) + shift_f[:, None, :]
-            v_pred = self.patch_out(hf)
+            v_pred = self.patch_out(hf.to(dtype=self.patch_out.weight.dtype))
 
         pred_3d: Optional[Dict[str, torch.Tensor]] = None
         if return_imprint3d_pred and self.imprint3d_subpredictor is not None and h_mid_for_3d is not None:
