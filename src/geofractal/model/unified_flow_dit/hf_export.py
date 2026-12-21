@@ -249,6 +249,10 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
         """Set causal Scene-Control <-> 3D Blob cooperation strength (0.0 activates bit-exact skip)."""
         self.model.set_scene_blob_coop_scale(scale)
 
+    def set_fast_sdpa(self, enabled: bool) -> None:
+        """Toggle bf16 FlashAttention-2 SDPA across all trunk, FIND, bridge, and scene blocks."""
+        self.model.set_fast_sdpa(enabled)
+
     def encode_scene_bundle(
         self,
         section_embs: torch.Tensor,
@@ -372,8 +376,9 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
         flow_shift: Optional[float] = None,
         cond_bridge_scale: Optional[float] = None,
         scene_fusion_scale: Optional[float] = None,
+        **extra_kwargs,
     ) -> torch.Tensor:
-        """Rectified Flow Midpoint/Euler ODE sampler with optional dual CFG & resolution shift."""
+        """Rectified Flow ODE sampler (Midpoint/Euler/dpm2m/Heun) with cached batched CFG & calibrated negative guidance."""
         h = int(height or self.config.grid_size)
         w = int(width or self.config.grid_size)
         return self.model.cfg_sample(
@@ -404,6 +409,7 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
             flow_shift=flow_shift,
             cond_bridge_scale=cond_bridge_scale,
             scene_fusion_scale=scene_fusion_scale,
+            **extra_kwargs,
         )
 
     @torch.no_grad()

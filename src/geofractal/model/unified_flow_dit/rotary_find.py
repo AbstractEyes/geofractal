@@ -149,6 +149,10 @@ class Axial2DRotaryEmbedding(nn.Module):
             return torch.cat((ang_y, ang_x), dim=-1)[None, None, :, :]
 
     def _cos_sin_2d(self, height: int, width: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+        if torch.compiler.is_compiling():
+            with fp32_guard(device):
+                ang = self.angles_2d(height, width, device)
+                return ang.cos(), ang.sin()
         key = (int(height), int(width), str(device))
         cached = self._cs_cache.get(key)
         if cached is not None and cached[0].device == device:
@@ -159,8 +163,37 @@ class Axial2DRotaryEmbedding(nn.Module):
         self._cs_cache[key] = cs
         return cs
 
-    def forward(self, q: torch.Tensor, k: torch.Tensor, height: int, width: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        c, s = self._cos_sin_2d(height, width, q.device)
+    def cos_sin_2d(
+        self,
+        height: int,
+        width: int,
+        device: torch.device,
+        token_indices: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return `(cos, sin)` tensors ready for `apply_with_cs`, optionally gathered at `token_indices`.
+
+        Supports `token_indices` of shape `[N_keep]` (shared mask across batch) or `[B, N_keep]`
+        (per-sample spatial patch masking for `MicroDiT`/`MaskDiT` training).
+        """
+        c, s = self._cos_sin_2d(height, width, device)
+        if token_indices is None:
+            return c, s
+        idx = token_indices.to(device=device, dtype=torch.long)
+        if idx.ndim == 1:
+            return c[:, :, idx, :], s[:, :, idx, :]
+        if idx.ndim == 2:
+            # c[0, 0]: [H*W, P] -> indexed by [B, N_keep] -> [B, 1, N_keep, P]
+            return c[0, 0][idx][:, None, :, :], s[0, 0][idx][:, None, :, :]
+        raise ValueError(f"token_indices must be 1D or 2D, got shape {tuple(idx.shape)}")
+
+    @staticmethod
+    def apply_with_cs(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        c: torch.Tensor,
+        s: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Apply precomputed `(cos, sin)` 2D axial rotary tables with zero cache lookup overhead."""
         if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
             return _rotate_half_with_cs(q, c, s), _rotate_half_with_cs(k, c, s)
         with fp32_guard(q.device):
@@ -170,6 +203,17 @@ class Axial2DRotaryEmbedding(nn.Module):
             qo = torch.cat((qa * c - qb * s, qa * s + qb * c), dim=-1).to(q.dtype)
             ko = torch.cat((ka * c - kb * s, ka * s + kb * c), dim=-1).to(k.dtype)
         return qo, ko
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        height: int,
+        width: int,
+        token_indices: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        c, s = self.cos_sin_2d(height, width, q.device, token_indices=token_indices)
+        return self.apply_with_cs(q, k, c, s)
 
 
 class PhaseKeyBank(nn.Module):
@@ -199,12 +243,10 @@ class PhaseKeyBank(nn.Module):
         self.register_buffer("phases", phases)
 
     def lookup(self, key_ids: torch.Tensor) -> torch.Tensor:
-        """Return (..., pairs) phase angles for integer key_ids; negative IDs return zero phase."""
+        """Return (..., pairs) phase angles for integer key_ids; negative IDs return zero phase (branchless)."""
         safe = key_ids.clamp(min=0, max=self.num_keys - 1)
         ph = self.phases[safe]
-        if (key_ids < 0).any():
-            ph = torch.where((key_ids >= 0)[..., None], ph, torch.zeros_like(ph))
-        return ph
+        return torch.where((key_ids >= 0)[..., None], ph, torch.zeros_like(ph))
 
 
 class UnitCarrierRotaryFindCrossAttention(nn.Module):
@@ -223,7 +265,8 @@ class UnitCarrierRotaryFindCrossAttention(nn.Module):
              and ~0 with std 1/sqrt(2P) on mismatched phases.
       - Token-level output writes the bound value payload directly into each query token's
         residual stream (zero mean-pool washout).
-      - Built-in causal toggles (`find_enabled`) & inspection (`return_attn`) for grounding checks.
+      - Built-in causal toggles (`find_enabled`), static KV precomputation (`precompute_kv`),
+        and inspection (`return_attn`) for grounding checks.
     """
 
     def __init__(
@@ -272,6 +315,7 @@ class UnitCarrierRotaryFindCrossAttention(nn.Module):
         key_phases: torch.Tensor,
         query_bound_mask: Optional[torch.Tensor] = None,
         key_bound_mask: Optional[torch.Tensor] = None,
+        precomputed_ck: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Compute exact rotated unit-carrier inner product (B, 1, N_q, N_k) in strict fp32.
 
@@ -282,21 +326,97 @@ class UnitCarrierRotaryFindCrossAttention(nn.Module):
         inv_p = 1.0 / float(P)
         with fp32_guard(query_phases.device):
             qp = query_phases.float()
-            kp = key_phases.float()
             cq = torch.cat((qp.cos(), qp.sin()), dim=-1)  # (B, N_q, 2P)
-            ck = torch.cat((kp.cos(), kp.sin()), dim=-1)  # (B, N_k, 2P)
             if query_bound_mask is not None:
                 cq = cq * query_bound_mask.float()[..., None]
-            if key_bound_mask is not None:
-                ck = ck * key_bound_mask.float()[..., None]
+            if precomputed_ck is not None:
+                ck = precomputed_ck
+            else:
+                kp = key_phases.float()
+                ck = torch.cat((kp.cos(), kp.sin()), dim=-1)  # (B, N_k, 2P)
+                if key_bound_mask is not None:
+                    ck = ck * key_bound_mask.float()[..., None]
             # (B, 1, N_q, N_k) in [-1, 1] — strictly fp32 even inside bf16 autocast
             scores = torch.matmul(cq, ck.transpose(-1, -2)) * inv_p
         return scores[:, None, :, :]
 
+    def precompute_kv(
+        self,
+        cond: torch.Tensor,
+        *,
+        query_phases: Optional[torch.Tensor] = None,
+        key_phases: Optional[torch.Tensor] = None,
+        query_bound_mask: Optional[torch.Tensor] = None,
+        key_bound_mask: Optional[torch.Tensor] = None,
+        cond_valid_mask: Optional[torch.Tensor] = None,
+        find_enabled: bool = True,
+        x_dtype: Optional[torch.dtype] = None,
+    ) -> dict:
+        """Precompute step-invariant K, V, masks, and unit-carrier tensors once per ODE sample."""
+        B, Nk, _ = cond.shape
+        H, Hd = self.num_heads, self.head_dim
+        dt = x_dtype if x_dtype is not None else cond.dtype
+        kv_in = self.kv_norm_in(cond)
+        k = self.k_head_norm(self.k_proj(kv_in).view(B, Nk, H, Hd).transpose(1, 2))
+        v = self.v_proj(kv_in).view(B, Nk, H, Hd).transpose(1, 2)
+
+        attn_mask = cond_valid_mask[:, None, None, :].bool() if cond_valid_mask is not None else None
+        has_find = bool(find_enabled and (query_phases is not None) and (key_phases is not None))
+        ck = None
+        cq = None
+        q_car = None
+        k_car = None
+        v_pad = None
+        k_aug = None
+        phase_p = 0
+        if has_find:
+            phase_p = int(query_phases.shape[-1])
+            with fp32_guard(cond.device):
+                qp = query_phases.float()
+                kp = key_phases.float()
+                cq = torch.cat((qp.cos(), qp.sin()), dim=-1)
+                ck = torch.cat((kp.cos(), kp.sin()), dim=-1)
+                if query_bound_mask is not None:
+                    cq = cq * query_bound_mask.float()[..., None]
+                if key_bound_mask is not None:
+                    ck = ck * key_bound_mask.float()[..., None]
+                c_scale = torch.sqrt(self.find_gain.float().clamp(min=0.0) * (math.sqrt(Hd) / float(phase_p)))
+                q_car = (cq[:, None, :, :].expand(-1, H, -1, -1) * c_scale).to(dt)
+                k_car = (ck[:, None, :, :].expand(-1, H, -1, -1) * c_scale).to(dt)
+            k_aug = torch.cat((k.to(dt), k_car), dim=-1)
+            v_pad = F.pad(v.to(dt), (0, 2 * phase_p))
+
+        return {
+            "k": k,
+            "v": v,
+            "kf": k.to(dt),
+            "vf": v.to(dt),
+            "k_aug": k_aug,
+            "v_pad": v_pad,
+            "q_car": q_car,
+            "cq": cq,
+            "ck": ck,
+            "attn_mask": attn_mask,
+            "has_find": has_find,
+            "phase_p": phase_p,
+            "x_dtype": dt,
+        }
+
+    @staticmethod
+    def slice_cached_kv(cached_kv: dict, start: int, end: int) -> dict:
+        """Zero-copy batch slice of a `precompute_kv` dict (for Interval-CFG single-branch steps)."""
+        out = {}
+        for k, v in cached_kv.items():
+            if isinstance(v, torch.Tensor):
+                out[k] = v[start:end]
+            else:
+                out[k] = v
+        return out
+
     def forward(
         self,
         x: torch.Tensor,
-        cond: torch.Tensor,
+        cond: Optional[torch.Tensor],
         query_phases: Optional[torch.Tensor] = None,
         key_phases: Optional[torch.Tensor] = None,
         query_bound_mask: Optional[torch.Tensor] = None,
@@ -304,18 +424,23 @@ class UnitCarrierRotaryFindCrossAttention(nn.Module):
         cond_valid_mask: Optional[torch.Tensor] = None,
         find_enabled: bool = True,
         return_attn: bool = False,
+        cached_kv: Optional[dict] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         B, Nq, D = x.shape
-        Nk = cond.shape[1]
         H, Hd = self.num_heads, self.head_dim
 
-        q = self.q_proj(self.q_norm_in(x)).view(B, Nq, H, Hd).transpose(1, 2)
-        kv_in = self.kv_norm_in(cond)
-        k = self.k_proj(kv_in).view(B, Nk, H, Hd).transpose(1, 2)
-        v = self.v_proj(kv_in).view(B, Nk, H, Hd).transpose(1, 2)
+        q = self.q_head_norm(self.q_proj(self.q_norm_in(x)).view(B, Nq, H, Hd).transpose(1, 2))
 
-        q = self.q_head_norm(q)
-        k = self.k_head_norm(k)
+        if cached_kv is not None:
+            k = cached_kv["k"]
+            v = cached_kv["v"]
+        else:
+            if cond is None:
+                raise ValueError("cond must be provided when cached_kv is None")
+            Nk = cond.shape[1]
+            kv_in = self.kv_norm_in(cond)
+            k = self.k_head_norm(self.k_proj(kv_in).view(B, Nk, H, Hd).transpose(1, 2))
+            v = self.v_proj(kv_in).view(B, Nk, H, Hd).transpose(1, 2)
 
         scale = 1.0 / math.sqrt(Hd)
         use_fused = self.fast_sdpa and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16) and (not return_attn)
@@ -323,30 +448,57 @@ class UnitCarrierRotaryFindCrossAttention(nn.Module):
             # Exact algebraic identity in ONE fused SDPA call (internal fp32 softmax, zero Nq*Nk matrix!):
             #   (1/sqrt(Hd)) * <[alpha*q, s*c(phi_q)], [k, s*c(phi_k)]> = (alpha/sqrt(Hd))<q,k> + (gain/P)<cq,ck>
             dt = x.dtype
-            attn_mask = cond_valid_mask[:, None, None, :].bool() if cond_valid_mask is not None else None
             qf = (q * self.content_scale.to(dt)).to(dt)
-            kf = k.to(dt)
-            vf = v.to(dt)
-            if find_enabled and query_phases is not None and key_phases is not None:
-                P = query_phases.shape[-1]
-                with fp32_guard(x.device):
-                    qp = query_phases.float()
-                    kp = key_phases.float()
-                    cq = torch.cat((qp.cos(), qp.sin()), dim=-1)
-                    ck = torch.cat((kp.cos(), kp.sin()), dim=-1)
-                    if query_bound_mask is not None:
-                        cq = cq * query_bound_mask.float()[..., None]
-                    if key_bound_mask is not None:
-                        ck = ck * key_bound_mask.float()[..., None]
-                    c_scale = torch.sqrt(self.find_gain.float().clamp(min=0.0) * (math.sqrt(Hd) / float(P)))
-                    q_car = (cq[:, None, :, :].expand(-1, H, -1, -1) * c_scale).to(dt)
-                    k_car = (ck[:, None, :, :].expand(-1, H, -1, -1) * c_scale).to(dt)
-                q_aug = torch.cat((qf, q_car), dim=-1)
-                k_aug = torch.cat((kf, k_car), dim=-1)
-                v_pad = F.pad(vf, (0, 2 * P))
-                out = F.scaled_dot_product_attention(q_aug, k_aug, v_pad, attn_mask=attn_mask, scale=scale)[..., :Hd]
+            if cached_kv is not None and cached_kv.get("x_dtype") == dt:
+                attn_mask = cached_kv["attn_mask"]
+                if cached_kv["has_find"]:
+                    q_aug = torch.cat((qf, cached_kv["q_car"]), dim=-1)
+                    out = F.scaled_dot_product_attention(
+                        q_aug, cached_kv["k_aug"], cached_kv["v_pad"], attn_mask=attn_mask, scale=scale
+                    )[..., :Hd]
+                else:
+                    out = F.scaled_dot_product_attention(
+                        qf, cached_kv["kf"], cached_kv["vf"], attn_mask=attn_mask, scale=scale
+                    )
             else:
-                out = F.scaled_dot_product_attention(qf, kf, vf, attn_mask=attn_mask, scale=scale)
+                attn_mask = (
+                    cached_kv["attn_mask"]
+                    if cached_kv is not None
+                    else (cond_valid_mask[:, None, None, :].bool() if cond_valid_mask is not None else None)
+                )
+                kf = k.to(dt)
+                vf = v.to(dt)
+                has_find = (
+                    bool(cached_kv["has_find"])
+                    if cached_kv is not None
+                    else bool(find_enabled and query_phases is not None and key_phases is not None)
+                )
+                if has_find:
+                    if cached_kv is not None and cached_kv["q_car"] is not None:
+                        P = int(cached_kv["phase_p"])
+                        q_aug = torch.cat((qf, cached_kv["q_car"].to(dt)), dim=-1)
+                        k_aug = torch.cat((kf, cached_kv["k_aug"][..., Hd:].to(dt)), dim=-1)
+                        v_pad = F.pad(vf, (0, 2 * P))
+                    else:
+                        P = query_phases.shape[-1]
+                        with fp32_guard(x.device):
+                            qp = query_phases.float()
+                            kp = key_phases.float()
+                            cq = torch.cat((qp.cos(), qp.sin()), dim=-1)
+                            ck = torch.cat((kp.cos(), kp.sin()), dim=-1)
+                            if query_bound_mask is not None:
+                                cq = cq * query_bound_mask.float()[..., None]
+                            if key_bound_mask is not None:
+                                ck = ck * key_bound_mask.float()[..., None]
+                            c_scale = torch.sqrt(self.find_gain.float().clamp(min=0.0) * (math.sqrt(Hd) / float(P)))
+                            q_car = (cq[:, None, :, :].expand(-1, H, -1, -1) * c_scale).to(dt)
+                            k_car = (ck[:, None, :, :].expand(-1, H, -1, -1) * c_scale).to(dt)
+                        q_aug = torch.cat((qf, q_car), dim=-1)
+                        k_aug = torch.cat((kf, k_car), dim=-1)
+                        v_pad = F.pad(vf, (0, 2 * P))
+                    out = F.scaled_dot_product_attention(q_aug, k_aug, v_pad, attn_mask=attn_mask, scale=scale)[..., :Hd]
+                else:
+                    out = F.scaled_dot_product_attention(qf, kf, vf, attn_mask=attn_mask, scale=scale)
             out = self.out_proj(out.transpose(1, 2).reshape(B, Nq, D))
             return out, None
 
@@ -354,12 +506,20 @@ class UnitCarrierRotaryFindCrossAttention(nn.Module):
         with fp32_guard(x.device):
             logits = torch.matmul(q.float(), k.float().transpose(-1, -2)) * scale * self.content_scale.float()
 
-            if find_enabled and query_phases is not None and key_phases is not None:
-                find_scores = self._carrier_scores(query_phases, key_phases, query_bound_mask, key_bound_mask)
-                logits = logits + self.find_gain.float().clamp(min=0.0) * find_scores
-
-            if cond_valid_mask is not None:
-                logits = logits.masked_fill(~cond_valid_mask[:, None, None, :].bool(), -1e9)
+            if cached_kv is not None:
+                if cached_kv["has_find"] and cached_kv["cq"] is not None and cached_kv["ck"] is not None:
+                    inv_p = 1.0 / float(cached_kv["phase_p"])
+                    find_scores = (torch.matmul(cached_kv["cq"], cached_kv["ck"].transpose(-1, -2)) * inv_p)[:, None, :, :]
+                    logits = logits + self.find_gain.float().clamp(min=0.0) * find_scores
+                attn_mask = cached_kv["attn_mask"]
+                if attn_mask is not None:
+                    logits = logits.masked_fill(~attn_mask, -1e9)
+            else:
+                if find_enabled and query_phases is not None and key_phases is not None:
+                    find_scores = self._carrier_scores(query_phases, key_phases, query_bound_mask, key_bound_mask)
+                    logits = logits + self.find_gain.float().clamp(min=0.0) * find_scores
+                if cond_valid_mask is not None:
+                    logits = logits.masked_fill(~cond_valid_mask[:, None, None, :].bool(), -1e9)
 
             attn = logits.softmax(dim=-1)
             out = torch.matmul(attn, v.float()).to(x.dtype)

@@ -899,15 +899,16 @@ class LuciaSceneEncoding:
 
 
 class _BidirectionalSceneBlock(nn.Module):
-    """Pre-RMSNorm bidirectional self-attention block with QK-norm + strict fp32 SDPA."""
+    """Pre-RMSNorm bidirectional self-attention block with QK-norm + strict fp32 or fast bf16 SDPA."""
 
-    def __init__(self, dim: int, num_heads: int = 8, mlp_ratio: float = 2.0):
+    def __init__(self, dim: int, num_heads: int = 8, mlp_ratio: float = 2.0, fast_sdpa: bool = False):
         super().__init__()
         if dim % num_heads != 0:
             raise ValueError(f"dim ({dim}) must be divisible by num_heads ({num_heads})")
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
+        self.fast_sdpa = bool(fast_sdpa)
         inner = max(32, int(round(dim * mlp_ratio)))
 
         self.norm1 = RMSNorm(dim)
@@ -926,15 +927,23 @@ class _BidirectionalSceneBlock(nn.Module):
         qkv = self.qkv(h).view(B, L, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = self.q_norm(qkv[0]), self.k_norm(qkv[1]), qkv[2]
 
-        # Strict fp32 attention logits + safe key mask (guarded against silent bf16 autocast)
         has_any = valid_mask.any(dim=-1, keepdim=True)  # [B, 1]
         safe_mask = torch.where(has_any, valid_mask, torch.ones_like(valid_mask))
-        with fp32_guard(x.device):
-            attn_bias = torch.zeros((B, 1, 1, L), device=x.device, dtype=torch.float32)
-            attn_bias = attn_bias.masked_fill(~safe_mask[:, None, None, :], -1e9)
+        if self.fast_sdpa and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
             attn_out = F.scaled_dot_product_attention(
-                q.float(), k.float(), v.float(), attn_mask=attn_bias, is_causal=False
-            ).to(x.dtype)
+                q.to(x.dtype),
+                k.to(x.dtype),
+                v.to(x.dtype),
+                attn_mask=safe_mask[:, None, None, :].bool(),
+                is_causal=False,
+            )
+        else:
+            with fp32_guard(x.device):
+                attn_bias = torch.zeros((B, 1, 1, L), device=x.device, dtype=torch.float32)
+                attn_bias = attn_bias.masked_fill(~safe_mask[:, None, None, :], -1e9)
+                attn_out = F.scaled_dot_product_attention(
+                    q.float(), k.float(), v.float(), attn_mask=attn_bias, is_causal=False
+                ).to(x.dtype)
         attn_out = self.proj(attn_out.transpose(1, 2).reshape(B, L, D))
         x = x + attn_out * valid_mask[..., None].to(x.dtype)
 
@@ -982,6 +991,11 @@ class LuciaSceneDocumentEncoder(nn.Module):
         nn.init.normal_(self.role_emb.weight, std=0.02)
         nn.init.normal_(self.facet_emb.weight, std=0.02)
         nn.init.normal_(self.prov_emb.weight, std=0.02)
+
+    def set_fast_sdpa(self, enabled: bool) -> None:
+        """Toggle QK-norm-guarded bf16 Flash/cuDNN SDPA across all scene encoder blocks."""
+        for blk in self.blocks:
+            blk.fast_sdpa = bool(enabled)
 
     def forward(
         self,
@@ -1200,6 +1214,23 @@ class LuciaSceneDocumentEncoder(nn.Module):
         )
 
 
+def format_avoid_prompt(prompt: str, avoid_terms: Sequence[str] | str) -> str:
+    """Attach clean in-distribution `avoid:` negative constraints onto a plain prompt string.
+
+    Checkpoint-neutral helper (preserves `len(LUCIA_ROLES) == 24` compatibility with all weights)
+    for testing Layer-1 contrastive negative steering without modifying model state dicts.
+    """
+    base = str(prompt or "").strip()
+    if isinstance(avoid_terms, str):
+        terms = [t.strip() for t in avoid_terms.split(",") if t.strip()]
+    else:
+        terms = [str(t).strip() for t in avoid_terms if str(t).strip()]
+    if not terms:
+        return base
+    avoid_line = "avoid: " + ", ".join(terms)
+    return f"{base}\n{avoid_line}" if base else avoid_line
+
+
 # ------------------------------------------------------------------ Zero-Born Secondary Scene Conditioning Adapter
 class ZeroBornSceneConditioningBlock(nn.Module):
     """Zero-born secondary cross-attention + global scene modulation for `UnifiedFlowDiT`.
@@ -1208,9 +1239,10 @@ class ZeroBornSceneConditioningBlock(nn.Module):
       - Zero-Birth: `out_proj` (weight & bias) and `global_ada` (weight & bias) are strictly
         zero-initialized -> exact `0.0` output delta at birth.
       - Bit-exact `0.0` toggle-off via true code-path skip whenever `scene_cond is None`,
-        `scale == 0.0`, or all scene tokens are masked out.
+        `scale == 0.0`, or all scene tokens are masked out (branchless `row_gate` with zero GPU-CPU sync).
       - Precision: QK-norm + strict fp32 or normalized bf16 SDPA attention logits.
       - Unit output scaling (no hidden gate damping).
+      - Optional `precompute_kv` static cache eliminating per-ODE-step K/V projections.
     """
 
     def __init__(
@@ -1219,6 +1251,7 @@ class ZeroBornSceneConditioningBlock(nn.Module):
         scene_dim: int,
         num_heads: int = 8,
         time_dim: Optional[int] = None,
+        fast_sdpa: bool = True,
     ):
         super().__init__()
         if dim % num_heads != 0:
@@ -1227,6 +1260,7 @@ class ZeroBornSceneConditioningBlock(nn.Module):
         self.scene_dim = scene_dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
+        self.fast_sdpa = bool(fast_sdpa)
 
         self.norm_q = RMSNorm(dim)
         self.norm_kv = RMSNorm(scene_dim)
@@ -1250,6 +1284,53 @@ class ZeroBornSceneConditioningBlock(nn.Module):
     def effective_step_scale(self) -> float:
         return 1.0
 
+    def precompute_kv(
+        self,
+        scene_cond: torch.Tensor,
+        scene_valid_mask: Optional[torch.Tensor] = None,
+        x_dtype: Optional[torch.dtype] = None,
+    ) -> dict:
+        """Precompute step-invariant K, V, safe attention mask, and `row_gate` once per ODE sample."""
+        B, M, _ = scene_cond.shape
+        dt = x_dtype if x_dtype is not None else scene_cond.dtype
+        if scene_valid_mask is not None:
+            row_has = scene_valid_mask.any(dim=-1)
+            safe_mask = torch.where(row_has[:, None], scene_valid_mask, torch.ones_like(scene_valid_mask))
+            row_gate = row_has.to(dt)[:, None, None]
+            bool_mask = safe_mask[:, None, None, :].bool()
+            with fp32_guard(scene_cond.device):
+                attn_bias = torch.zeros((B, 1, 1, M), device=scene_cond.device, dtype=torch.float32)
+                attn_bias = attn_bias.masked_fill(~bool_mask, -1e9)
+        else:
+            row_gate = None
+            bool_mask = None
+            attn_bias = None
+
+        kv_in = self.norm_kv(scene_cond)
+        k = self.k_norm(self.k_proj(kv_in).view(B, M, self.num_heads, self.head_dim).transpose(1, 2))
+        v = self.v_proj(kv_in).view(B, M, self.num_heads, self.head_dim).transpose(1, 2)
+        return {
+            "k": k,
+            "v": v,
+            "kf": k.to(dt),
+            "vf": v.to(dt),
+            "row_gate": row_gate,
+            "bool_mask": bool_mask,
+            "attn_bias": attn_bias,
+            "x_dtype": dt,
+        }
+
+    @staticmethod
+    def slice_cached_kv(cached_kv: dict, start: int, end: int) -> dict:
+        """Zero-copy batch slice of a `precompute_kv` dict."""
+        out = {}
+        for k, v in cached_kv.items():
+            if isinstance(v, torch.Tensor):
+                out[k] = v[start:end]
+            else:
+                out[k] = v
+        return out
+
     def forward(
         self,
         x: torch.Tensor,
@@ -1258,43 +1339,66 @@ class ZeroBornSceneConditioningBlock(nn.Module):
         scene_global: Optional[torch.Tensor] = None,
         t_emb: Optional[torch.Tensor] = None,
         scale: float = 1.0,
+        cached_kv: Optional[dict] = None,
     ) -> torch.Tensor:
         # True code-path skip: exact 0.0 delta when disabled or absent
-        if scene_cond is None or float(scale) == 0.0:
+        if (scene_cond is None and cached_kv is None) or float(scale) == 0.0:
             return x
 
         B, N, D = x.shape
-        M = scene_cond.shape[1]
-        if scene_valid_mask is not None:
-            row_has = scene_valid_mask.any(dim=-1)  # [B]
-            if (not torch.compiler.is_compiling()) and (not bool(row_has.any())):
-                return x
-            safe_mask = torch.where(row_has[:, None], scene_valid_mask, torch.ones_like(scene_valid_mask))
-            row_gate = row_has.to(x.dtype)[:, None, None]
-        else:
-            safe_mask = None
-            row_gate = None
+        hx = self.norm_q(x)
+        q = self.q_norm(self.q_proj(hx).view(B, N, self.num_heads, self.head_dim).transpose(1, 2))
 
-        q = self.q_norm(self.q_proj(self.norm_q(x)).view(B, N, self.num_heads, self.head_dim).transpose(1, 2))
-        kv_in = self.norm_kv(scene_cond)
-        k = self.k_norm(self.k_proj(kv_in).view(B, M, self.num_heads, self.head_dim).transpose(1, 2))
-        v = self.v_proj(kv_in).view(B, M, self.num_heads, self.head_dim).transpose(1, 2)
-
-        if x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
-            # RMSNorm QK-norm guards logits; Flash/cuDNN SDPA accumulates softmax in fp32 internally
-            bool_mask = safe_mask[:, None, None, :].bool() if safe_mask is not None else None
-            attn_out = F.scaled_dot_product_attention(
-                q.to(x.dtype), k.to(x.dtype), v.to(x.dtype), attn_mask=bool_mask, is_causal=False
-            )
-        else:
-            with fp32_guard(x.device):
-                attn_bias = None
-                if safe_mask is not None:
-                    attn_bias = torch.zeros((B, 1, 1, M), device=x.device, dtype=torch.float32)
-                    attn_bias = attn_bias.masked_fill(~safe_mask[:, None, None, :], -1e9)
+        use_fast = self.fast_sdpa and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16)
+        if cached_kv is not None:
+            row_gate = cached_kv["row_gate"]
+            if row_gate is not None and row_gate.dtype != x.dtype:
+                row_gate = row_gate.to(x.dtype)
+            if use_fast:
+                kf = cached_kv["kf"] if cached_kv["x_dtype"] == x.dtype else cached_kv["k"].to(x.dtype)
+                vf = cached_kv["vf"] if cached_kv["x_dtype"] == x.dtype else cached_kv["v"].to(x.dtype)
                 attn_out = F.scaled_dot_product_attention(
-                    q.float(), k.float(), v.float(), attn_mask=attn_bias, is_causal=False
-                ).to(x.dtype)
+                    q.to(x.dtype), kf, vf, attn_mask=cached_kv["bool_mask"], is_causal=False
+                )
+            else:
+                with fp32_guard(x.device):
+                    attn_out = F.scaled_dot_product_attention(
+                        q.float(),
+                        cached_kv["k"].float(),
+                        cached_kv["v"].float(),
+                        attn_mask=cached_kv["attn_bias"],
+                        is_causal=False,
+                    ).to(x.dtype)
+        else:
+            M = scene_cond.shape[1]
+            if scene_valid_mask is not None:
+                row_has = scene_valid_mask.any(dim=-1)  # [B] — branchless, zero GPU->CPU sync!
+                safe_mask = torch.where(row_has[:, None], scene_valid_mask, torch.ones_like(scene_valid_mask))
+                row_gate = row_has.to(x.dtype)[:, None, None]
+            else:
+                safe_mask = None
+                row_gate = None
+
+            kv_in = self.norm_kv(scene_cond)
+            k = self.k_norm(self.k_proj(kv_in).view(B, M, self.num_heads, self.head_dim).transpose(1, 2))
+            v = self.v_proj(kv_in).view(B, M, self.num_heads, self.head_dim).transpose(1, 2)
+
+            if use_fast:
+                # RMSNorm QK-norm guards logits; Flash/cuDNN SDPA accumulates softmax in fp32 internally
+                bool_mask = safe_mask[:, None, None, :].bool() if safe_mask is not None else None
+                attn_out = F.scaled_dot_product_attention(
+                    q.to(x.dtype), k.to(x.dtype), v.to(x.dtype), attn_mask=bool_mask, is_causal=False
+                )
+            else:
+                with fp32_guard(x.device):
+                    attn_bias = None
+                    if safe_mask is not None:
+                        attn_bias = torch.zeros((B, 1, 1, M), device=x.device, dtype=torch.float32)
+                        attn_bias = attn_bias.masked_fill(~safe_mask[:, None, None, :], -1e9)
+                    attn_out = F.scaled_dot_product_attention(
+                        q.float(), k.float(), v.float(), attn_mask=attn_bias, is_causal=False
+                    ).to(x.dtype)
+
         delta = self.out_proj(attn_out.transpose(1, 2).reshape(B, N, D))
 
         if scene_global is not None:
@@ -1303,7 +1407,7 @@ class ZeroBornSceneConditioningBlock(nn.Module):
             else:
                 g_in = scene_global.to(x.dtype)
             g_shift, g_scale = self.global_ada(g_in).chunk(2, dim=-1)
-            delta = delta + self.norm_q(x) * g_scale[:, None, :] + g_shift[:, None, :]
+            delta = delta + hx * g_scale[:, None, :] + g_shift[:, None, :]
 
         if row_gate is not None:
             delta = delta * row_gate

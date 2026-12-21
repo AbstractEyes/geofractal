@@ -242,21 +242,20 @@ class CoreImprint3DEncoder(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Pool spatial 3D features into `max_clusters` depth-ordered object slot tokens `[B, K, D]` + valid mask.
 
-        Ready for Phase-2 cluster-to-scene cross-talk with `LuciaSceneDocumentEncoder`.
+        Fully branchless and vectorized (zero GPU->CPU syncs, `torch.compile`-clean).
         """
         B, N, D = feat_tok.shape
-        cm = token_cluster_map.reshape(B, N)
-        slots = torch.zeros((B, int(max_clusters), D), device=feat_tok.device, dtype=feat_tok.dtype)
-        valid = torch.zeros((B, int(max_clusters)), device=feat_tok.device, dtype=torch.bool)
-        for k in range(1, int(max_clusters) + 1):
-            m = (cm == k)
-            cnt = m.sum(dim=1)  # [B]
-            has = cnt > 0
-            if bool(has.any()):
-                w = m.to(feat_tok.dtype).unsqueeze(-1)
-                pooled = (feat_tok * w).sum(dim=1) / cnt.clamp_min(1).to(feat_tok.dtype).unsqueeze(-1)
-                slots[:, k - 1] = torch.where(has[:, None], pooled, slots[:, k - 1])
-                valid[:, k - 1] = has
+        K = int(max_clusters)
+        cm = token_cluster_map.to(device=feat_tok.device, dtype=torch.long).reshape(B, N)
+        in_range = (cm >= 1) & (cm <= K)
+        idx = (cm - 1).clamp(0, max(0, K - 1))
+        one_hot = F.one_hot(idx, num_classes=K).to(dtype=torch.float32) * in_range.to(dtype=torch.float32).unsqueeze(-1)
+        counts = one_hot.sum(dim=1)  # [B, K]
+        valid = counts > 0.5
+        denom = counts.clamp_min(1.0).unsqueeze(-1)
+        feat_sum = torch.einsum("bnk,bnd->bkd", one_hot, feat_tok.float())
+        slots = (feat_sum / denom).to(dtype=feat_tok.dtype)
+        slots = slots * valid.unsqueeze(-1).to(dtype=feat_tok.dtype)
         return slots, valid
 
 
