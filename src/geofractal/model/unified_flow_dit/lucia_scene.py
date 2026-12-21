@@ -1293,7 +1293,7 @@ class ZeroBornSceneConditioningBlock(nn.Module):
         """Precompute step-invariant K, V, safe attention mask, and `row_gate` once per ODE sample."""
         B, M, _ = scene_cond.shape
         dt = x_dtype if x_dtype is not None else scene_cond.dtype
-        if scene_valid_mask is not None:
+        if scene_valid_mask is not None and (torch.compiler.is_compiling() or not bool(scene_valid_mask.all())):
             row_has = scene_valid_mask.any(dim=-1)
             safe_mask = torch.where(row_has[:, None], scene_valid_mask, torch.ones_like(scene_valid_mask))
             row_gate = row_has.to(dt)[:, None, None]

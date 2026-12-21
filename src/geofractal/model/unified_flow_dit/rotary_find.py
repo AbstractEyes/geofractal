@@ -360,7 +360,10 @@ class UnitCarrierRotaryFindCrossAttention(nn.Module):
         k = self.k_head_norm(self.k_proj(kv_in).view(B, Nk, H, Hd).transpose(1, 2))
         v = self.v_proj(kv_in).view(B, Nk, H, Hd).transpose(1, 2)
 
-        attn_mask = cond_valid_mask[:, None, None, :].bool() if cond_valid_mask is not None else None
+        if cond_valid_mask is not None and (not torch.compiler.is_compiling()) and bool(cond_valid_mask.all()):
+            attn_mask = None
+        else:
+            attn_mask = cond_valid_mask[:, None, None, :].bool() if cond_valid_mask is not None else None
         has_find = bool(find_enabled and (query_phases is not None) and (key_phases is not None))
         ck = None
         cq = None

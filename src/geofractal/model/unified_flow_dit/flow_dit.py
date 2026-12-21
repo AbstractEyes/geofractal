@@ -1315,6 +1315,8 @@ class UnifiedFlowDiT(nn.Module):
             rope_cs=rope_cs,
             find_kv_cache=find_kv_cache,
             scene_kv_cache=scene_kv_cache,
+            scene_active_end=br.get("scene_active_end"),
+            i3d_active_end=br.get("i3d_active_end"),
         )
 
     @torch.no_grad()
@@ -1424,86 +1426,106 @@ class UnifiedFlowDiT(nn.Module):
         else:
             packed_qp = packed_kp = packed_qbm = packed_kbm = None
 
-        # 3. Pack SceneDoc (inactive branches get all-False scene_valid_mask -> branchless row_gate == 0.0!)
+        # 3. Pack SceneDoc — fast prefix slice when ONLY branch 0 (`pos`) uses SceneDoc (zero wasted uncond/neg FLOPs!)
         any_scene = any(br["use_scene"] for br in branches)
+        scene_active_end: Optional[int] = None
         if any_scene:
-            ref_sc = next(br["scene_cond"] for br in branches if br["use_scene"])
-            sc_scale = next(br["eff_scene_scale"] for br in branches if br["use_scene"])
-            max_ms = max(int(br["scene_cond"].shape[1]) for br in branches if br["use_scene"])
-            sc_dt = ref_sc.dtype
-            sc_dim = int(ref_sc.shape[-1])
-            any_sglob = any(br["use_scene"] and br["scene_global"] is not None for br in branches)
-            sc_list, sm_list, sg_list = [], [], []
-            for br in branches:
-                if br["use_scene"]:
-                    sc_b = br["scene_cond"].to(sc_dt)
-                    ms = int(sc_b.shape[1])
-                    sc_list.append(F.pad(sc_b, (0, 0, 0, max_ms - ms)) if ms < max_ms else sc_b)
-                    sm_base = (
-                        torch.ones((B, ms), device=device, dtype=torch.bool)
-                        if br["scene_valid_mask"] is None
-                        else br["scene_valid_mask"].to(device=device, dtype=torch.bool)
-                    )
-                    sm_list.append(F.pad(sm_base, (0, max_ms - ms), value=False) if ms < max_ms else sm_base)
-                    if any_sglob:
-                        sg_b = br["scene_global"]
-                        sg_list.append(
-                            torch.zeros((B, sc_dim), device=device, dtype=sc_dt)
-                            if sg_b is None
-                            else sg_b.to(device=device, dtype=sc_dt)
+            if branches[0]["use_scene"] and all(not br["use_scene"] for br in branches[1:]):
+                br0 = branches[0]
+                packed_sc = br0["scene_cond"]
+                packed_sm = br0["scene_valid_mask"]
+                packed_sg = br0["scene_global"]
+                sc_scale = float(br0["eff_scene_scale"])
+                scene_active_end = B
+            else:
+                ref_sc = next(br["scene_cond"] for br in branches if br["use_scene"])
+                sc_scale = next(br["eff_scene_scale"] for br in branches if br["use_scene"])
+                max_ms = max(int(br["scene_cond"].shape[1]) for br in branches if br["use_scene"])
+                sc_dt = ref_sc.dtype
+                sc_dim = int(ref_sc.shape[-1])
+                any_sglob = any(br["use_scene"] and br["scene_global"] is not None for br in branches)
+                sc_list, sm_list, sg_list = [], [], []
+                for br in branches:
+                    if br["use_scene"]:
+                        sc_b = br["scene_cond"].to(sc_dt)
+                        ms = int(sc_b.shape[1])
+                        sc_list.append(F.pad(sc_b, (0, 0, 0, max_ms - ms)) if ms < max_ms else sc_b)
+                        sm_base = (
+                            torch.ones((B, ms), device=device, dtype=torch.bool)
+                            if br["scene_valid_mask"] is None
+                            else br["scene_valid_mask"].to(device=device, dtype=torch.bool)
                         )
-                else:
-                    sc_list.append(torch.zeros((B, max_ms, sc_dim), device=device, dtype=sc_dt))
-                    sm_list.append(torch.zeros((B, max_ms), device=device, dtype=torch.bool))
-                    if any_sglob:
-                        sg_list.append(torch.zeros((B, sc_dim), device=device, dtype=sc_dt))
-            packed_sc: Optional[torch.Tensor] = torch.cat(sc_list, dim=0)
-            packed_sm: Optional[torch.Tensor] = torch.cat(sm_list, dim=0)
-            packed_sg: Optional[torch.Tensor] = torch.cat(sg_list, dim=0) if any_sglob else None
+                        sm_list.append(F.pad(sm_base, (0, max_ms - ms), value=False) if ms < max_ms else sm_base)
+                        if any_sglob:
+                            sg_b = br["scene_global"]
+                            sg_list.append(
+                                torch.zeros((B, sc_dim), device=device, dtype=sc_dt)
+                                if sg_b is None
+                                else sg_b.to(device=device, dtype=sc_dt)
+                            )
+                    else:
+                        sc_list.append(torch.zeros((B, max_ms, sc_dim), device=device, dtype=sc_dt))
+                        sm_list.append(torch.zeros((B, max_ms), device=device, dtype=torch.bool))
+                        if any_sglob:
+                            sg_list.append(torch.zeros((B, sc_dim), device=device, dtype=sc_dt))
+                packed_sc = torch.cat(sc_list, dim=0)
+                packed_sm = torch.cat(sm_list, dim=0)
+                packed_sg = torch.cat(sg_list, dim=0) if any_sglob else None
         else:
             packed_sc = packed_sm = packed_sg = None
             sc_scale = 0.0
 
-        # 4. Pack CoreImprint3D (inactive branches get imprint3d_active_mask == 0.0 -> sigma_gate == 0.0!)
+        # 4. Pack CoreImprint3D — fast prefix slice when ONLY branch 0 (`pos`) uses 3D Imprint
         any_i3d = any(br["use_i3d"] for br in branches)
+        i3d_active_end: Optional[int] = None
         if any_i3d:
-            ref_br = next(br for br in branches if br["use_i3d"])
-            f3_ref = ref_br["feat_3d"]
-            f3_dt = f3_ref.dtype
-            f3_dim = int(f3_ref.shape[-1])
-            i3d_scale = float(ref_br["eff_i3d_scale"])
-            want_taper = bool(ref_br["want_i3d_taper"])
-            has_lemb = ref_br["looseness_emb"] is not None
-            f3_list, lemb_list, loose_list, am_list = [], [], [], []
-            for br in branches:
-                if br["use_i3d"]:
-                    f3_list.append(br["feat_3d"].to(f3_dt))
-                    if has_lemb:
-                        lemb_list.append(br["looseness_emb"])
-                    el = br["eff_loose"]
-                    if isinstance(el, torch.Tensor):
-                        lt = el.to(device=device, dtype=torch.float32).reshape(-1)
-                        if lt.numel() == 1:
-                            lt = lt.expand(B)
+            if branches[0]["use_i3d"] and all(not br["use_i3d"] for br in branches[1:]):
+                br0 = branches[0]
+                packed_f3 = br0["feat_3d"]
+                packed_lemb = br0["looseness_emb"]
+                packed_loose = br0["eff_loose"]
+                packed_am = br0["imprint3d_active_mask"]
+                i3d_scale = float(br0["eff_i3d_scale"])
+                want_taper = bool(br0["want_i3d_taper"])
+                i3d_active_end = B
+            else:
+                ref_br = next(br for br in branches if br["use_i3d"])
+                f3_ref = ref_br["feat_3d"]
+                f3_dt = f3_ref.dtype
+                f3_dim = int(f3_ref.shape[-1])
+                i3d_scale = float(ref_br["eff_i3d_scale"])
+                want_taper = bool(ref_br["want_i3d_taper"])
+                has_lemb = ref_br["looseness_emb"] is not None
+                f3_list, lemb_list, loose_list, am_list = [], [], [], []
+                for br in branches:
+                    if br["use_i3d"]:
+                        f3_list.append(br["feat_3d"].to(f3_dt))
+                        if has_lemb:
+                            lemb_list.append(br["looseness_emb"])
+                        el = br["eff_loose"]
+                        if isinstance(el, torch.Tensor):
+                            lt = el.to(device=device, dtype=torch.float32).reshape(-1)
+                            if lt.numel() == 1:
+                                lt = lt.expand(B)
+                        else:
+                            lt = torch.full((B,), float(el), device=device, dtype=torch.float32)
+                        loose_list.append(lt)
+                        am_b = (
+                            torch.ones((B,), device=device, dtype=torch.float32)
+                            if br["imprint3d_active_mask"] is None
+                            else br["imprint3d_active_mask"].to(device=device, dtype=torch.float32).reshape(B)
+                        )
+                        am_list.append(am_b)
                     else:
-                        lt = torch.full((B,), float(el), device=device, dtype=torch.float32)
-                    loose_list.append(lt)
-                    am_b = (
-                        torch.ones((B,), device=device, dtype=torch.float32)
-                        if br["imprint3d_active_mask"] is None
-                        else br["imprint3d_active_mask"].to(device=device, dtype=torch.float32).reshape(B)
-                    )
-                    am_list.append(am_b)
-                else:
-                    f3_list.append(torch.zeros((B, N_sp, f3_dim), device=device, dtype=f3_dt))
-                    if has_lemb:
-                        lemb_list.append(torch.zeros_like(ref_br["looseness_emb"]))
-                    loose_list.append(torch.zeros((B,), device=device, dtype=torch.float32))
-                    am_list.append(torch.zeros((B,), device=device, dtype=torch.float32))
-            packed_f3: Optional[torch.Tensor] = torch.cat(f3_list, dim=0)
-            packed_lemb: Optional[torch.Tensor] = torch.cat(lemb_list, dim=0) if has_lemb else None
-            packed_loose: Any = torch.cat(loose_list, dim=0)
-            packed_am: Optional[torch.Tensor] = torch.cat(am_list, dim=0)
+                        f3_list.append(torch.zeros((B, N_sp, f3_dim), device=device, dtype=f3_dt))
+                        if has_lemb:
+                            lemb_list.append(torch.zeros_like(ref_br["looseness_emb"]))
+                        loose_list.append(torch.zeros((B,), device=device, dtype=torch.float32))
+                        am_list.append(torch.zeros((B,), device=device, dtype=torch.float32))
+                packed_f3 = torch.cat(f3_list, dim=0)
+                packed_lemb = torch.cat(lemb_list, dim=0) if has_lemb else None
+                packed_loose = torch.cat(loose_list, dim=0)
+                packed_am = torch.cat(am_list, dim=0)
         else:
             packed_f3 = packed_lemb = packed_am = None
             packed_loose = 0.0
@@ -1543,7 +1565,9 @@ class UnifiedFlowDiT(nn.Module):
             "scene_global": packed_sg,
             "eff_scene_scale": sc_scale,
             "use_scene": any_scene,
+            "scene_active_end": scene_active_end,
             "use_i3d": any_i3d,
+            "i3d_active_end": i3d_active_end,
             "feat_3d": packed_f3,
             "looseness_emb": packed_lemb,
             "eff_loose": packed_loose,
@@ -1572,17 +1596,21 @@ class UnifiedFlowDiT(nn.Module):
 
         cond_t_i3d: Optional[torch.Tensor] = None
         sigma_gate_i3d: Optional[torch.Tensor] = None
+        i3d_end = cache.i3d_active_end
+        sc_end = cache.scene_active_end
         if cache.use_i3d:
-            B = x_t.shape[0]
+            B_i3d = int(i3d_end) if (i3d_end is not None and i3d_end < x_t.shape[0]) else x_t.shape[0]
+            t_i3d = t[:B_i3d]
+            t_emb_i3d = t_emb[:B_i3d]
             cond_t_i3d = (
-                t_emb.to(cache.looseness_emb.dtype) + cache.looseness_emb
+                t_emb_i3d.to(cache.looseness_emb.dtype) + cache.looseness_emb
                 if cache.looseness_emb is not None
-                else t_emb
+                else t_emb_i3d
             )
             cfg3d = self.imprint3d_config
             if cache.want_i3d_taper and cfg3d is not None:
                 sigma_gate_i3d = looseness_sigma_gate(
-                    t,
+                    t_i3d,
                     cache.eff_loose,
                     lo_base=cfg3d.taper_lo_base,
                     lo_slope=cfg3d.taper_lo_slope,
@@ -1591,18 +1619,29 @@ class UnifiedFlowDiT(nn.Module):
                     amp_min=float(getattr(cfg3d, "taper_amp_min", 0.70)),
                 )
             if cache.imprint3d_active_mask is not None:
-                am = cache.imprint3d_active_mask.to(device=x_t.device, dtype=torch.float32).reshape(B, 1, 1)
+                am = cache.imprint3d_active_mask.to(device=x_t.device, dtype=torch.float32).reshape(B_i3d, 1, 1)
                 sigma_gate_i3d = am if sigma_gate_i3d is None else (sigma_gate_i3d * am)
 
             if "early" in self.imprint3d_injectors:
-                h = self.imprint3d_injectors["early"](
-                    h,
-                    cache.feat_3d,
-                    cond_time_emb=cond_t_i3d,
-                    sigma_gate=sigma_gate_i3d,
-                    scale=cache.eff_i3d_scale,
-                    return_delta=False,
-                )
+                if B_i3d < h.shape[0]:
+                    h_e = self.imprint3d_injectors["early"](
+                        h[:B_i3d],
+                        cache.feat_3d,
+                        cond_time_emb=cond_t_i3d,
+                        sigma_gate=sigma_gate_i3d,
+                        scale=cache.eff_i3d_scale,
+                        return_delta=False,
+                    )
+                    h = torch.cat((h_e, h[B_i3d:]), dim=0)
+                else:
+                    h = self.imprint3d_injectors["early"](
+                        h,
+                        cache.feat_3d,
+                        cond_time_emb=cond_t_i3d,
+                        sigma_gate=sigma_gate_i3d,
+                        scale=cache.eff_i3d_scale,
+                        return_delta=False,
+                    )
 
         h_mid_for_3d: Optional[torch.Tensor] = None
         for idx, blk in enumerate(self.blocks):
@@ -1625,28 +1664,51 @@ class UnifiedFlowDiT(nn.Module):
                 cached_find_kv=cache.find_kv_cache.get(idx),
             )
             if cache.use_scene and sidx in self.scene_conditioners:
-                h = self.scene_conditioners[sidx](
-                    h,
-                    scene_cond=cache.scene_cond,
-                    scene_valid_mask=cache.scene_valid_mask,
-                    scene_global=cache.scene_global,
-                    t_emb=t_emb,
-                    scale=cache.eff_scene_scale,
-                    cached_kv=cache.scene_kv_cache.get(sidx),
-                )
+                if sc_end is not None and sc_end < h.shape[0]:
+                    h_sc = self.scene_conditioners[sidx](
+                        h[:sc_end],
+                        scene_cond=cache.scene_cond,
+                        scene_valid_mask=cache.scene_valid_mask,
+                        scene_global=cache.scene_global,
+                        t_emb=t_emb[:sc_end],
+                        scale=cache.eff_scene_scale,
+                        cached_kv=cache.scene_kv_cache.get(sidx),
+                    )
+                    h = torch.cat((h_sc, h[sc_end:]), dim=0)
+                else:
+                    h = self.scene_conditioners[sidx](
+                        h,
+                        scene_cond=cache.scene_cond,
+                        scene_valid_mask=cache.scene_valid_mask,
+                        scene_global=cache.scene_global,
+                        t_emb=t_emb,
+                        scale=cache.eff_scene_scale,
+                        cached_kv=cache.scene_kv_cache.get(sidx),
+                    )
 
             if idx == self.imprint3d_mid_layer_idx and return_imprint3d_pred and self.imprint3d_subpredictor is not None:
                 h_mid_for_3d = h
 
             if cache.use_i3d and sidx in self.imprint3d_injectors:
-                h = self.imprint3d_injectors[sidx](
-                    h,
-                    cache.feat_3d,
-                    cond_time_emb=cond_t_i3d,
-                    sigma_gate=sigma_gate_i3d,
-                    scale=cache.eff_i3d_scale,
-                    return_delta=False,
-                )
+                if i3d_end is not None and i3d_end < h.shape[0]:
+                    h_i = self.imprint3d_injectors[sidx](
+                        h[:i3d_end],
+                        cache.feat_3d,
+                        cond_time_emb=cond_t_i3d,
+                        sigma_gate=sigma_gate_i3d,
+                        scale=cache.eff_i3d_scale,
+                        return_delta=False,
+                    )
+                    h = torch.cat((h_i, h[i3d_end:]), dim=0)
+                else:
+                    h = self.imprint3d_injectors[sidx](
+                        h,
+                        cache.feat_3d,
+                        cond_time_emb=cond_t_i3d,
+                        sigma_gate=sigma_gate_i3d,
+                        scale=cache.eff_i3d_scale,
+                        return_delta=False,
+                    )
 
             for sname in cache.active_specialists:
                 scale = self.specialist_scales.get(sname, 1.0)
@@ -2488,8 +2550,13 @@ class UnifiedFlowDiT(nn.Module):
         pos_cache: Optional[StaticConditioningCache] = None
         serial_caches: Optional[List[StaticConditioningCache]] = None
         if use_static_cache:
+            cache_x_dt = (
+                torch.get_autocast_dtype("cuda")
+                if (dev.type == "cuda" and torch.is_autocast_enabled("cuda"))
+                else x_dt
+            )
             branch_dicts = [
-                self._prepare_branch_conditioning(B, height, width, dev, x_dt, **bkw) for bkw in branch_kws
+                self._prepare_branch_conditioning(B, height, width, dev, cache_x_dt, **bkw) for bkw in branch_kws
             ]
             if batch_cfg and num_branches > 1:
                 packed_cache = self._pack_branch_dicts(branch_dicts)
@@ -2680,19 +2747,40 @@ class StaticConditioningCache:
     rope_cs: Tuple[torch.Tensor, torch.Tensor]
     find_kv_cache: Dict[int, dict]
     scene_kv_cache: Dict[str, dict]
+    scene_active_end: Optional[int] = None
+    i3d_active_end: Optional[int] = None
 
     def slice_batch(self, start: int, end: int) -> "StaticConditioningCache":
         """Zero-copy batch slice `[start:end]` for single-branch steps outside `cfg_interval`."""
-        def _sl(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
-            return None if t is None else t[start:end]
+        def _sl(t: Optional[torch.Tensor], s: int = start, e: int = end) -> Optional[torch.Tensor]:
+            return None if t is None else t[s:e]
+
+        new_b = int(end - start)
+        if self.scene_active_end is not None:
+            sc_e = min(end, self.scene_active_end)
+            sc_ok = sc_e > start
+            new_sc_end = (sc_e - start) if (sc_ok and (sc_e - start) < new_b) else None
+        else:
+            sc_e = end
+            sc_ok = True
+            new_sc_end = None
+
+        if self.i3d_active_end is not None:
+            i3_e = min(end, self.i3d_active_end)
+            i3_ok = i3_e > start
+            new_i3_end = (i3_e - start) if (i3_ok and (i3_e - start) < new_b) else None
+        else:
+            i3_e = end
+            i3_ok = True
+            new_i3_end = None
 
         eff_loose_sl = (
-            self.eff_loose[start:end]
-            if (isinstance(self.eff_loose, torch.Tensor) and self.eff_loose.ndim > 0 and self.eff_loose.shape[0] >= end)
+            self.eff_loose[start:i3_e]
+            if (i3_ok and isinstance(self.eff_loose, torch.Tensor) and self.eff_loose.ndim > 0 and self.eff_loose.shape[0] >= i3_e)
             else self.eff_loose
         )
         return StaticConditioningCache(
-            batch_size=int(end - start),
+            batch_size=new_b,
             height=self.height,
             width=self.width,
             x_dtype=self.x_dtype,
@@ -2703,18 +2791,18 @@ class StaticConditioningCache:
             query_bound_mask=_sl(self.query_bound_mask),
             key_bound_mask=_sl(self.key_bound_mask),
             find_enabled=self.find_enabled,
-            scene_cond=_sl(self.scene_cond),
-            scene_valid_mask=_sl(self.scene_valid_mask),
-            scene_global=_sl(self.scene_global),
+            scene_cond=(_sl(self.scene_cond, start, sc_e) if sc_ok else None),
+            scene_valid_mask=(_sl(self.scene_valid_mask, start, sc_e) if sc_ok else None),
+            scene_global=(_sl(self.scene_global, start, sc_e) if sc_ok else None),
             eff_scene_scale=self.eff_scene_scale,
-            use_scene=self.use_scene,
-            use_i3d=self.use_i3d,
-            feat_3d=_sl(self.feat_3d),
-            looseness_emb=_sl(self.looseness_emb),
+            use_scene=bool(self.use_scene and sc_ok),
+            use_i3d=bool(self.use_i3d and i3_ok),
+            feat_3d=(_sl(self.feat_3d, start, i3_e) if i3_ok else None),
+            looseness_emb=(_sl(self.looseness_emb, start, i3_e) if i3_ok else None),
             eff_loose=eff_loose_sl,
             eff_i3d_scale=self.eff_i3d_scale,
             want_i3d_taper=self.want_i3d_taper,
-            imprint3d_active_mask=_sl(self.imprint3d_active_mask),
+            imprint3d_active_mask=(_sl(self.imprint3d_active_mask, start, i3_e) if i3_ok else None),
             mask_expert_gates={k: _sl(v) for k, v in self.mask_expert_gates.items()},
             active_specialists=self.active_specialists,
             active_sliders=self.active_sliders,
@@ -2724,10 +2812,16 @@ class StaticConditioningCache:
                 idx: UnitCarrierRotaryFindCrossAttention.slice_cached_kv(kv, start, end)
                 for idx, kv in self.find_kv_cache.items()
             },
-            scene_kv_cache={
-                sidx: ZeroBornSceneConditioningBlock.slice_cached_kv(kv, start, end)
-                for sidx, kv in self.scene_kv_cache.items()
-            },
+            scene_kv_cache=(
+                {
+                    sidx: ZeroBornSceneConditioningBlock.slice_cached_kv(kv, start, sc_e)
+                    for sidx, kv in self.scene_kv_cache.items()
+                }
+                if sc_ok
+                else {}
+            ),
+            scene_active_end=new_sc_end,
+            i3d_active_end=new_i3_end,
         )
 
 
