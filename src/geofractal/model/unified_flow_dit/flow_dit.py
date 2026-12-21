@@ -2432,17 +2432,18 @@ class UnifiedFlowDiT(nn.Module):
         neg_scale: Optional[float] = None,
         guidance_mode: str = "standard",
         apg_eta: float = 0.0,
-        apg_norm_cap: float = 15.0,
+        apg_neg_eta: Optional[float] = None,
+        apg_norm_cap: float = 2.5,
         apg_momentum: float = 0.0,
         cfg_zero_star: bool = False,
-        cfg_zero_init_t: float = 0.95,
+        cfg_zero_init_t: float = 1.0,
         cfg_interval: Optional[Tuple[float, float]] = None,
         # Fast Inference Engine toggles (bit-exact with legacy serial uncached mode!)
         batch_cfg: bool = True,
         use_static_cache: bool = True,
     ) -> torch.Tensor:
         """Rectified Flow ODE sampler supporting Euler, Midpoint, 1-NFE `dpm2m`, Heun, batched CFG,
-        static KV/bridge caching, CoreImprint3D, and calibrated decoupled negative guidance (`APG` + `CFG-Zero*` + `Interval-CFG`).
+        static KV/bridge caching, CoreImprint3D, and calibrated decoupled negative guidance (`x0`-space RMS-`APG` + `CFG-Zero*` + `Interval-CFG`).
         """
         x = noise.float().clone()
         B = x.shape[0]
@@ -2620,10 +2621,13 @@ class UnifiedFlowDiT(nn.Module):
                     v_pos,
                     v_uncond=v_unc,
                     v_neg=v_neg,
+                    x_t=x_in,
+                    t=t_scalar,
                     cfg_scale=float(cfg_scale),
                     neg_scale=float(eff_neg_scale),
                     guidance_mode=str(guidance_mode),
                     apg_eta=float(apg_eta),
+                    apg_neg_eta=apg_neg_eta,
                     apg_norm_cap=float(apg_norm_cap),
                     apg_momentum=float(apg_momentum),
                     cfg_zero_star=bool(cfg_zero_star),
@@ -2639,11 +2643,17 @@ class UnifiedFlowDiT(nn.Module):
         method_l = str(method).lower().strip()
         prev_v: Optional[torch.Tensor] = None
         prev_dt: Optional[float] = None
+        prev_in_win: Optional[bool] = None
 
         for k in range(steps):
             t0 = float(ts[k])
             t1 = float(ts[k + 1])
             dt = t1 - t0  # negative
+            in_win = _in_guidance_window(t0)
+            if prev_in_win is not None and in_win != prev_in_win:
+                # Avoid differentiating across a CFG on/off discontinuity in multistep dpm2m
+                prev_v = None
+                prev_dt = None
             v0 = _vel(x, t0)
             if method_l == "midpoint":
                 with fp32_guard(dev):
@@ -2674,6 +2684,7 @@ class UnifiedFlowDiT(nn.Module):
             else:
                 with fp32_guard(dev):
                     x = x + dt * v0
+            prev_in_win = in_win
         return x.to(x_dt)
 
     @torch.no_grad()
@@ -2830,16 +2841,17 @@ def _apg_project_delta(
     ref: torch.Tensor,
     *,
     eta: float = 0.0,
-    norm_cap: float = 15.0,
+    norm_cap: float = 2.5,
 ) -> torch.Tensor:
-    """Adaptive Projected Guidance (APG): norm-cap + decompose `delta` relative to `ref` (`v_pos`).
+    """Adaptive Projected Guidance (APG): resolution-invariant RMS cap + decompose `delta` relative to `ref`.
 
-    Preserves orthogonal semantic steering (`d_ortho`) while damping the parallel component (`eta * d_parallel`)
-    that otherwise causes contrast/chroma oversaturation at high CFG or negative-prompt weights.
+    `ref` should be the predicted clean sample `x0_pos = x_t - t * v_pos` (falling back to `v_pos` when `x_t` is
+    not supplied). `norm_cap` caps per-element RMS (`sqrt(mean(delta^2)) <= norm_cap`; `<= 0` disables), keeping
+    effective guidance strength invariant across latent resolutions (256px -> 768px -> 1024px) and channel counts.
     """
     if float(norm_cap) > 0.0:
-        d_norm = delta.flatten(1).norm(dim=1).clamp_min(1e-8)
-        scale = torch.clamp(float(norm_cap) / d_norm, max=1.0).view(-1, *([1] * (delta.ndim - 1)))
+        d_rms = delta.flatten(1).pow(2).mean(dim=1).sqrt().clamp_min(1e-8)
+        scale = torch.clamp(float(norm_cap) / d_rms, max=1.0).view(-1, *([1] * (delta.ndim - 1)))
         delta = delta * scale
     ref_norm = ref.flatten(1).norm(dim=1).clamp_min(1e-8).view(-1, *([1] * (ref.ndim - 1)))
     ref_unit = ref / ref_norm
@@ -2855,26 +2867,42 @@ def apply_calibrated_guidance(
     *,
     v_uncond: Optional[torch.Tensor] = None,
     v_neg: Optional[torch.Tensor] = None,
+    x_t: Optional[torch.Tensor] = None,
+    t: Optional[float | torch.Tensor] = None,
     cfg_scale: float = 1.0,
     neg_scale: float = 0.0,
     guidance_mode: str = "standard",
     apg_eta: float = 0.0,
-    apg_norm_cap: float = 15.0,
+    apg_neg_eta: Optional[float] = None,
+    apg_norm_cap: float = 2.5,
     apg_momentum: float = 0.0,
     cfg_zero_star: bool = False,
     momentum_state: Optional[Dict[str, Optional[torch.Tensor]]] = None,
 ) -> torch.Tensor:
-    """Combine `v_pos`, `v_uncond`, and optional `v_neg` via Standard CFG or Decoupled `APG + CFG-Zero*`.
+    """Combine `v_pos`, `v_uncond`, and optional `v_neg` via Standard CFG or Decoupled `x0`-space RMS-`APG + CFG-Zero*`.
 
     Invariants:
       - `guidance_mode="standard", cfg_zero_star=False, v_neg=None` reproduces exact `v_u + cfg * (v_pos - v_u)`.
       - Decoupled 3-branch (`v_uncond` and `v_neg` both provided): positive adherence (`cfg_scale`) and
-        negative repulsion (`neg_scale`) scale independently; when `v_neg == v_uncond`, negative term is `0.0`.
-      - In `"apg"` mode, negative repulsion is strictly orthogonal (`eta=0.0`) to `v_pos` to prevent chroma burn.
+        negative repulsion (`neg_scale`) scale independently; when `v_neg == v_uncond`, negative term is exact `0.0`
+        (both with and without `cfg_zero_star=True`).
+      - In `"apg"` mode with `x_t` and `t` supplied, projections are computed relative to the predicted clean sample
+        `x0_pos = x_t - t * v_pos` (exact Rectified Flow `x0`-space APG, avoiding noisy `v_pos` projection at high `t`),
+        with resolution-invariant RMS capping (`apg_norm_cap`).
     """
     vp = v_pos.float()
     mode = str(guidance_mode).lower().strip()
     dims = tuple(range(1, vp.ndim))
+    eff_neg_eta = float(apg_eta) if apg_neg_eta is None else float(apg_neg_eta)
+
+    if x_t is not None and t is not None:
+        if isinstance(t, torch.Tensor):
+            t_v = t.float().view(-1, *([1] * (vp.ndim - 1)))
+        else:
+            t_v = float(t)
+        apg_ref = x_t.float() - t_v * vp
+    else:
+        apg_ref = vp
 
     # Case 1: Classic 2-branch negative replacement (`v_uncond` absent, `v_neg` provided)
     if v_uncond is None:
@@ -2890,39 +2918,47 @@ def apply_calibrated_guidance(
                 prev = momentum_state.get("pos")
                 delta = delta if prev is None else (delta + float(apg_momentum) * prev)
                 momentum_state["pos"] = delta
-            delta = _apg_project_delta(delta, vp, eta=float(apg_eta), norm_cap=float(apg_norm_cap))
+            delta = _apg_project_delta(delta, apg_ref, eta=float(apg_eta), norm_cap=float(apg_norm_cap))
             return vp + (float(cfg_scale) - 1.0) * delta
         return vn + float(cfg_scale) * delta
 
     vu = v_uncond.float()
     if cfg_zero_star:
-        s_star = ((vp * vu).sum(dim=dims, keepdim=True) / (vu * vu).sum(dim=dims, keepdim=True).clamp_min(1e-8)).clamp(0.5, 1.5)
-        vu_cal = s_star * vu
+        vu_norm2 = (vu * vu).sum(dim=dims, keepdim=True).clamp_min(1e-8)
+        s_star_pos = ((vp * vu).sum(dim=dims, keepdim=True) / vu_norm2).clamp(0.5, 1.5)
+        vu_pos = s_star_pos * vu
     else:
-        vu_cal = vu
+        vu_norm2 = None
+        vu_pos = vu
 
     w_pos = float(cfg_scale) - 1.0
-    d_pos = vp - vu_cal
+    d_pos = vp - vu_pos
     if mode == "apg":
         if momentum_state is not None and float(apg_momentum) != 0.0:
             prev_p = momentum_state.get("pos")
             d_pos = d_pos if prev_p is None else (d_pos + float(apg_momentum) * prev_p)
             momentum_state["pos"] = d_pos
-        d_pos_eff = _apg_project_delta(d_pos, vp, eta=float(apg_eta), norm_cap=float(apg_norm_cap))
+        d_pos_eff = _apg_project_delta(d_pos, apg_ref, eta=float(apg_eta), norm_cap=float(apg_norm_cap))
         out = vp + w_pos * d_pos_eff
     else:
         # Exact bit-compatible expression with legacy `v_u + cfg * (v_pos - v_u)` when `v_neg is None`
-        out = vu_cal + float(cfg_scale) * d_pos
+        out = vu_pos + float(cfg_scale) * d_pos
 
     if v_neg is not None and float(neg_scale) != 0.0:
-        d_neg = v_neg.float() - vu_cal
+        vn = v_neg.float()
+        if cfg_zero_star:
+            assert vu_norm2 is not None
+            s_star_neg = ((vn * vu).sum(dim=dims, keepdim=True) / vu_norm2).clamp(0.5, 1.5)
+            vu_neg = s_star_neg * vu
+        else:
+            vu_neg = vu
+        d_neg = vn - vu_neg
         if mode == "apg":
             if momentum_state is not None and float(apg_momentum) != 0.0:
                 prev_n = momentum_state.get("neg")
                 d_neg = d_neg if prev_n is None else (d_neg + float(apg_momentum) * prev_n)
                 momentum_state["neg"] = d_neg
-            # Strictly orthogonal (eta=0.0) so negative repulsion steers semantics without brightness/chroma burn
-            d_neg_eff = _apg_project_delta(d_neg, vp, eta=0.0, norm_cap=float(apg_norm_cap))
+            d_neg_eff = _apg_project_delta(d_neg, apg_ref, eta=eff_neg_eta, norm_cap=float(apg_norm_cap))
             out = out - float(neg_scale) * d_neg_eff
         else:
             out = out - float(neg_scale) * d_neg

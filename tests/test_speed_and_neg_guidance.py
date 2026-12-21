@@ -243,8 +243,9 @@ def test_static_conditioning_cache_and_batched_cfg_bit_exact_parity() -> None:
         neg_valid_mask=neg_mask,
         neg_scale=1.8,
         guidance_mode="apg",
-        apg_eta=0.1,
-        apg_norm_cap=12.0,
+        apg_eta=0.25,
+        apg_neg_eta=0.0,
+        apg_norm_cap=0.8,
         cfg_zero_star=True,
         cfg_interval=(0.15, 0.88),
     )
@@ -331,37 +332,109 @@ def test_calibrated_negative_guidance_invariants() -> None:
     vp = torch.randn(2, 16, 16)
     vu = torch.randn(2, 16, 16)
     vn = torch.randn(2, 16, 16)
+    xt = torch.randn(2, 16, 16)
+    t_val = 0.85
 
     # 1. Exact standard CFG identity
     g_std = apply_calibrated_guidance(vp, v_uncond=vu, cfg_scale=4.5, guidance_mode="standard")
     assert float((g_std - (vu + 4.5 * (vp - vu))).abs().max().item()) == 0.0
 
-    # 2. Decoupled negative with v_neg == v_uncond gives exact 0.0 negative contribution
-    g_no_neg = apply_calibrated_guidance(vp, v_uncond=vu, v_neg=None, cfg_scale=4.0, guidance_mode="apg")
-    g_empty_neg = apply_calibrated_guidance(vp, v_uncond=vu, v_neg=vu, cfg_scale=4.0, neg_scale=3.0, guidance_mode="apg")
-    assert float((g_no_neg - g_empty_neg).abs().max().item()) < 1e-6
+    # 2. Decoupled negative with v_neg == v_uncond gives exact 0.0 negative contribution (BOTH with & without cfg_zero_star!)
+    for zstar in (False, True):
+        for gmode in ("standard", "apg"):
+            g_no_neg = apply_calibrated_guidance(
+                vp, v_uncond=vu, v_neg=None, x_t=xt, t=t_val,
+                cfg_scale=4.0, guidance_mode=gmode, cfg_zero_star=zstar,
+            )
+            g_empty_neg = apply_calibrated_guidance(
+                vp, v_uncond=vu, v_neg=vu, x_t=xt, t=t_val,
+                cfg_scale=4.0, neg_scale=3.0, guidance_mode=gmode, cfg_zero_star=zstar,
+            )
+            assert float((g_no_neg - g_empty_neg).abs().max().item()) < 1e-6
 
-    # 3. APG (eta=0.0) delta is strictly orthogonal to v_pos and norm-capped even at huge w_neg=7.5!
+    # 3. x0-space APG (eta=0.0): projected delta is strictly orthogonal to x0_pos = x_t - t*v_pos (NOT noisy v_pos!)
+    x0_pos = xt - t_val * vp
     g_apg_pos_only = apply_calibrated_guidance(
-        vp, v_uncond=vu, cfg_scale=5.0, guidance_mode="apg", apg_eta=0.0, apg_norm_cap=3.0
+        vp, v_uncond=vu, x_t=xt, t=t_val, cfg_scale=5.0, guidance_mode="apg", apg_eta=0.0, apg_norm_cap=0.75
     )
     delta_pos = (g_apg_pos_only - vp) / 4.0
-    dot_pos = (delta_pos * vp).sum(dim=(1, 2)).abs().max().item()
-    assert float(dot_pos) < 1e-4
-    assert float(delta_pos.flatten(1).norm(dim=1).max().item()) <= 3.0 + 1e-5
+    dot_x0 = (delta_pos * x0_pos).sum(dim=(1, 2)).abs().max().item()
+    assert float(dot_x0) < 1e-4
+    # Per-element RMS is cleanly capped at 0.75 (NOT raw L2 norm!)
+    rms_pos = delta_pos.flatten(1).pow(2).mean(dim=1).sqrt().max().item()
+    assert float(rms_pos) <= 0.75 + 1e-5
 
+    # Exact algebraic equivalence to converting v -> x0 -> APG -> v!
+    x0_unc = xt - t_val * vu
+    dx0 = x0_pos - x0_unc
+    dx0_rms = dx0.flatten(1).pow(2).mean(dim=1).sqrt()
+    # Since dx0 = -t*dv, capping rms(dv) at 0.75 equals capping rms(dx0) at 0.75 * t
+    dx0_cap = dx0 * torch.clamp((0.75 * t_val) / dx0_rms, max=1.0).view(-1, 1, 1)
+    r_unit = x0_pos / x0_pos.flatten(1).norm(dim=1).view(-1, 1, 1)
+    dx0_orth = dx0_cap - (dx0_cap * r_unit).sum(dim=(1, 2), keepdim=True) * r_unit
+    x0_guided_ref = x0_pos + 4.0 * dx0_orth
+    v_guided_ref = (xt - x0_guided_ref) / t_val
+    assert float((g_apg_pos_only - v_guided_ref).abs().max().item()) < 1e-5
+
+    # Negative branch with apg_neg_eta=0.0 is also strictly orthogonal to x0_pos and RMS-capped
     g_apg_with_neg = apply_calibrated_guidance(
-        vp, v_uncond=vu, v_neg=vn, cfg_scale=5.0, neg_scale=7.5, guidance_mode="apg", apg_eta=0.0, apg_norm_cap=3.0
+        vp, v_uncond=vu, v_neg=vn, x_t=xt, t=t_val,
+        cfg_scale=5.0, neg_scale=7.5, guidance_mode="apg", apg_eta=0.35, apg_neg_eta=0.0, apg_norm_cap=0.75,
     )
-    neg_shift = g_apg_pos_only - g_apg_with_neg  # == 7.5 * d_neg_eff
-    dot_neg = (neg_shift * vp).sum(dim=(1, 2)).abs().max().item()
-    assert float(dot_neg) < 1e-3  # strictly orthogonal to v_pos!
-    assert float((neg_shift / 7.5).flatten(1).norm(dim=1).max().item()) <= 3.0 + 1e-5
+    g_apg_pos_eta = apply_calibrated_guidance(
+        vp, v_uncond=vu, v_neg=None, x_t=xt, t=t_val,
+        cfg_scale=5.0, guidance_mode="apg", apg_eta=0.35, apg_norm_cap=0.75,
+    )
+    neg_shift = g_apg_pos_eta - g_apg_with_neg  # == 7.5 * d_neg_eff
+    dot_neg = (neg_shift * x0_pos).sum(dim=(1, 2)).abs().max().item()
+    assert float(dot_neg) < 1e-3
+    assert float((neg_shift / 7.5).flatten(1).pow(2).mean(dim=1).sqrt().max().item()) <= 0.75 + 1e-5
 
-    # 4. CFG-Zero* optimal scalar matches closed-form clamp([0.5, 1.5])
+    # 4. Resolution-invariance regression guard (256px vs 768px latent element counts!):
+    #    Normal unit-scale delta (rms ~ 0.6) MUST NOT be crushed at 256px (32,768 el) OR 768px (294,912 el)!
+    for n_tok in (256, 2304):  # 256px (16x16x128) and 768px (48x48x128)
+        vp_hi = torch.randn(1, n_tok, 128)
+        vu_hi = vp_hi - 0.6 * torch.randn(1, n_tok, 128)
+        xt_hi = torch.randn(1, n_tok, 128)
+        g_hi_eta1 = apply_calibrated_guidance(
+            vp_hi, v_uncond=vu_hi, x_t=xt_hi, t=0.8,
+            cfg_scale=4.8, guidance_mode="apg", apg_eta=1.0, apg_norm_cap=2.5,
+        )
+        g_hi_std = apply_calibrated_guidance(vp_hi, v_uncond=vu_hi, cfg_scale=4.8, guidance_mode="standard")
+        # With eta=1.0 and rms (~0.6) < cap (2.5), APG must match standard CFG exactly (ZERO crushing!)
+        assert float((g_hi_eta1 - g_hi_std).abs().max().item()) < 1e-4
+
+        # Extreme spike (rms ~ 8.0) MUST be cleanly clamped to rms=2.5 at BOTH resolutions
+        vu_spike = vp_hi - 8.0 * torch.randn(1, n_tok, 128)
+        g_spike = apply_calibrated_guidance(
+            vp_hi, v_uncond=vu_spike, x_t=xt_hi, t=0.8,
+            cfg_scale=2.0, guidance_mode="apg", apg_eta=1.0, apg_norm_cap=2.5,
+        )
+        spike_rms = float((g_spike - vp_hi).flatten(1).pow(2).mean(dim=1).sqrt().item())
+        assert abs(spike_rms - 2.5) < 1e-4
+
+    # 5. CFG-Zero* optimal scalar matches closed-form clamp([0.5, 1.5])
     s_star = ((vp * vu).sum(dim=(1, 2), keepdim=True) / (vu * vu).sum(dim=(1, 2), keepdim=True)).clamp(0.5, 1.5)
     g_zstar = apply_calibrated_guidance(vp, v_uncond=vu, cfg_scale=3.0, guidance_mode="standard", cfg_zero_star=True)
     assert float((g_zstar - (s_star * vu + 3.0 * (vp - s_star * vu))).abs().max().item()) < 1e-6
+
+    # 6. Verify cfg_zero_star=True does NOT skip t=1.0 by default (cfg_zero_init_t=1.0)
+    dit = _full_organ_dit(seed=17)
+    bs_seen = []
+    orig_fc = dit.forward_cached
+    def _spy(x_in, tb, cache, **kw):
+        bs_seen.append((int(x_in.shape[0]), float(tb[0].item())))
+        return orig_fc(x_in, tb, cache, **kw)
+    dit.forward_cached = _spy  # type: ignore[method-assign]
+    try:
+        dit.cfg_sample(
+            torch.randn(1, 4, 16), 2, 2, steps=4, method="dpm2m", cfg_scale=4.0,
+            cond=torch.randn(1, 5, 32), uncond=torch.randn(1, 3, 32),
+            cfg_zero_star=True, batch_cfg=True, use_static_cache=True,
+        )
+    finally:
+        dit.forward_cached = orig_fc  # type: ignore[method-assign]
+    assert bs_seen[0][1] == pytest.approx(1.0) and bs_seen[0][0] == 2  # batched CFG active at t=1.0!
 
 
 def test_spatial_patch_masking_and_selective_checkpointing() -> None:
