@@ -138,6 +138,21 @@ class Axial2DRotaryEmbedding(nn.Module):
         self.register_buffer("freqs", freqs, persistent=True)
         self._cs_cache: dict = {}
 
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ) -> None:
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        self._cs_cache.clear()
+
     def angles_2d(self, height: int, width: int, device: torch.device) -> torch.Tensor:
         """Compute (1, 1, H*W, head_dim // 2) commuting axial phase tensor in strict fp32."""
         with fp32_guard(device):
@@ -245,7 +260,8 @@ class PhaseKeyBank(nn.Module):
     def lookup(self, key_ids: torch.Tensor) -> torch.Tensor:
         """Return (..., pairs) phase angles for integer key_ids; negative IDs return zero phase (branchless)."""
         safe = key_ids.clamp(min=0, max=self.num_keys - 1)
-        ph = self.phases[safe]
+        phases = self.phases if self.phases.device == safe.device else self.phases.to(device=safe.device)
+        ph = phases[safe]
         return torch.where((key_ids >= 0)[..., None], ph, torch.zeros_like(ph))
 
 

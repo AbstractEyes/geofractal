@@ -278,10 +278,39 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
         n = num_keys or (self.config.grid_size * self.config.grid_size + 32)
         return PhaseKeyBank(num_keys=n, pairs=self.config.phase_pairs, mode=mode, seed=seed)
 
-    def unpatchify_latents(self, tokens: torch.Tensor, denormalize: bool = True) -> torch.Tensor:
+    def unpatchify_latents(
+        self,
+        tokens: torch.Tensor,
+        denormalize: bool = True,
+        height: Optional[int] = None,
+        width: Optional[int] = None,
+    ) -> torch.Tensor:
         """Convert (B, H*W, C*p*p) patch tokens back to (B, C, H*p, W*p) VAE latents (32ch or 128ch bn stats)."""
-        B = tokens.shape[0]
-        H = W = int(self.config.grid_size)
+        B, N = int(tokens.shape[0]), int(tokens.shape[1])
+        if height is not None and width is not None:
+            H, W = int(height), int(width)
+        elif height is not None:
+            H = int(height)
+            if N % H != 0:
+                raise ValueError(f"Token count {N} is not divisible by height={H}")
+            W = N // H
+        elif width is not None:
+            W = int(width)
+            if N % W != 0:
+                raise ValueError(f"Token count {N} is not divisible by width={W}")
+            H = N // W
+        elif N == int(self.config.grid_size) * int(self.config.grid_size):
+            H = W = int(self.config.grid_size)
+        else:
+            side = int(round(N ** 0.5))
+            if side * side == N:
+                H = W = side
+            else:
+                raise ValueError(
+                    f"Non-square token count N={N} requires explicit height and width arguments to unpatchify_latents()"
+                )
+        if H * W != N:
+            raise ValueError(f"height*width ({H}*{W}={H * W}) != tokens.shape[1] ({N})")
         C = int(self.config.latent_channels)
         p = int(self.config.latent_patch_size)
         tok = tokens.float()
@@ -319,6 +348,7 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
         scene_scale: Optional[float] = None,
         cond_bridge_scale: Optional[float] = None,
         scene_fusion_scale: Optional[float] = None,
+        **extra_kwargs,
     ) -> UnifiedFlowDiTOutput:
         h = int(height or self.config.grid_size)
         w = int(width or self.config.grid_size)
@@ -343,6 +373,7 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
             scene_scale=scene_scale,
             cond_bridge_scale=cond_bridge_scale,
             scene_fusion_scale=scene_fusion_scale,
+            **extra_kwargs,
         )
         return UnifiedFlowDiTOutput(velocity=vel, find_attns=attns if return_find_attns else None)
 

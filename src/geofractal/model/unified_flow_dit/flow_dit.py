@@ -2229,6 +2229,7 @@ class UnifiedFlowDiT(nn.Module):
         scene_global: Optional[torch.Tensor] = None,
         scene_scale: Optional[float] = None,
         cond_bridge_scale: Optional[float] = None,
+        scene_fusion_scale: Optional[float] = None,
         token_indices: Optional[torch.Tensor] = None,
     ) -> Tuple[
         torch.Tensor,
@@ -2253,6 +2254,7 @@ class UnifiedFlowDiT(nn.Module):
             scene_global=scene_global,
             scene_scale=scene_scale,
             cond_bridge_scale=cond_bridge_scale,
+            scene_fusion_scale=scene_fusion_scale,
             imprint3d_undertone=imprint3d_undertone,
             imprint3d_looseness=imprint3d_looseness,
             imprint3d_scale=imprint3d_scale,
@@ -3022,6 +3024,7 @@ class PostHocEMA:
     def __init__(self, model: nn.Module, gammas: Sequence[float] = (4.0, 8.0, 16.0)):
         self.gammas = tuple(float(g) for g in gammas)
         self.step = 0
+        self._param_keys = {_clean_compiled_key(k) for k, _ in model.named_parameters()}
         self.shadows: Dict[float, Dict[str, torch.Tensor]] = {
             g: {
                 _clean_compiled_key(k): v.detach().clone().float()
@@ -3035,35 +3038,45 @@ class PostHocEMA:
     def update(self, model: nn.Module) -> None:
         self.step += 1
         sd = {_clean_compiled_key(k): v for k, v in model.state_dict().items()}
-        use_foreach = hasattr(torch, "_foreach_mul_") and hasattr(torch, "_foreach_add_")
+        use_foreach_lerp = hasattr(torch, "_foreach_lerp_") and hasattr(torch, "_foreach_copy_")
         for g in self.gammas:
             beta = 0.0 if self.step <= 1 else (1.0 - 1.0 / float(self.step)) ** (g + 1.0)
             one_minus = 1.0 - beta
             shadow = self.shadows[g]
-            if use_foreach:
-                # Group by device so each CUDA device executes ONE fused multi-tensor kernel instead of ~800 launches
-                by_dev: Dict[torch.device, Tuple[List[torch.Tensor], List[torch.Tensor]]] = {}
+            if use_foreach_lerp:
+                # Group by device so each CUDA device executes ONE fused multi-tensor kernel instead of ~800 launches.
+                # Parameters use lerp_ (`sh + (1-beta)*(src - sh)`) for bit-exact 0.0 drift on frozen params;
+                # non-parameter floating buffers (e.g. axial_rope.freqs) are copied verbatim and NEVER EMA-blended.
+                param_by_dev: Dict[torch.device, Tuple[List[torch.Tensor], List[torch.Tensor]]] = {}
+                copy_by_dev: Dict[torch.device, Tuple[List[torch.Tensor], List[torch.Tensor]]] = {}
                 for k, sh in shadow.items():
                     v = sd.get(k)
                     if v is None:
                         continue
                     vd = v.detach()
                     src = vd if (vd.dtype == sh.dtype and vd.device == sh.device) else vd.to(device=sh.device, dtype=sh.dtype)
-                    bucket = by_dev.get(sh.device)
+                    target_map = copy_by_dev if (self.step <= 1 or k not in self._param_keys) else param_by_dev
+                    bucket = target_map.get(sh.device)
                     if bucket is None:
-                        by_dev[sh.device] = ([sh], [src])
+                        target_map[sh.device] = ([sh], [src])
                     else:
                         bucket[0].append(sh)
                         bucket[1].append(src)
-                for sh_list, src_list in by_dev.values():
+                for sh_list, src_list in copy_by_dev.values():
                     if sh_list:
-                        torch._foreach_mul_(sh_list, beta)
-                        torch._foreach_add_(sh_list, src_list, alpha=one_minus)
+                        torch._foreach_copy_(sh_list, src_list)
+                for sh_list, src_list in param_by_dev.values():
+                    if sh_list:
+                        torch._foreach_lerp_(sh_list, src_list, one_minus)
             else:
                 for k, sh in shadow.items():
                     v = sd.get(k)
                     if v is not None:
-                        sh.mul_(beta).add_(v.detach().to(device=sh.device, dtype=sh.dtype), alpha=one_minus)
+                        src = v.detach().to(device=sh.device, dtype=sh.dtype)
+                        if self.step <= 1 or k not in self._param_keys:
+                            sh.copy_(src)
+                        else:
+                            sh.lerp_(src, one_minus)
 
     @contextmanager
     def apply_shadow(self, model: nn.Module, gamma: float = 8.0):
