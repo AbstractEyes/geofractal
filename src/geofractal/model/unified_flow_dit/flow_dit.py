@@ -2967,6 +2967,122 @@ def apply_calibrated_guidance(
     return out
 
 
+def apply_reasoning_strength_guidance(
+    v_pos: torch.Tensor,
+    *,
+    v_uncond: Optional[torch.Tensor] = None,
+    v_text_only: Optional[torch.Tensor] = None,
+    v_neg: Optional[torch.Tensor] = None,
+    v_low_depth: Optional[torch.Tensor] = None,
+    x_t: Optional[torch.Tensor] = None,
+    t: Optional[float | torch.Tensor] = None,
+    text_scale: float = 1.0,
+    reason_scale: float = 1.0,
+    neg_scale: float = 0.0,
+    depth_contrast_scale: float = 0.0,
+    guidance_mode: str = "standard",
+    apg_eta: float = 0.35,
+    apg_neg_eta: Optional[float] = None,
+    apg_norm_cap: float = 2.5,
+    cfg_zero_star: bool = False,
+) -> torch.Tensor:
+    """Combine unconditional, plain-text, reasoning-depth (`quick/medium/deep`), negative, and optional cross-depth branches.
+
+    Two key modes:
+      1. **Unified (`v_text_only is None`)**: uses `apply_calibrated_guidance(v_pos, v_uncond, v_neg, cfg_scale=text_scale, ...)`,
+         optionally adding cross-depth contrast `+ depth_contrast_scale * (v_pos - v_low_depth)`.
+      2. **Decoupled Text + Reasoning (`v_text_only` and `v_uncond` both supplied)**:
+           `v_out = v_u + text_scale * (v_text - v_u) + reason_scale * (v_pos - v_text) - neg_scale * (v_neg - v_u)`
+         satisfying exact continuous boundary invariants (zero jump at 1.0):
+           - `(text_scale=0, reason_scale=0, neg_scale=0)` -> exact `v_uncond`
+           - `(text_scale=1, reason_scale=0, neg_scale=0)` -> exact `v_text_only`
+           - `(text_scale=1, reason_scale=1, neg_scale=0)` -> exact `v_pos`
+           - `(text_scale=0, reason_scale=1, neg_scale=0)` -> exact `v_uncond + (v_pos - v_text_only)`
+         In `"apg"` mode, applies resolution-invariant `x0`-space RMS-APG projection cleanly to excess
+         guidance (`max(scale - 1, 0)` on positive/reasoning terms so `[0, 1]` interpolation stays exact,
+         and full projection on negative / cross-depth contrast terms).
+    """
+    vp = v_pos.float()
+    mode = str(guidance_mode).lower().strip()
+    eff_neg_eta = float(apg_eta) if apg_neg_eta is None else float(apg_neg_eta)
+
+    if x_t is not None and t is not None:
+        if isinstance(t, torch.Tensor):
+            t_v = t.float().view(-1, *([1] * (vp.ndim - 1)))
+        else:
+            t_v = float(t)
+        apg_ref = x_t.float() - t_v * vp
+    else:
+        apg_ref = vp
+
+    if v_text_only is None or v_uncond is None:
+        out = apply_calibrated_guidance(
+            vp,
+            v_uncond=v_uncond,
+            v_neg=v_neg,
+            x_t=x_t,
+            t=t,
+            cfg_scale=float(text_scale),
+            neg_scale=float(neg_scale),
+            guidance_mode=mode,
+            apg_eta=float(apg_eta),
+            apg_neg_eta=eff_neg_eta,
+            apg_norm_cap=float(apg_norm_cap),
+            cfg_zero_star=bool(cfg_zero_star),
+        )
+    else:
+        vu = v_uncond.float()
+        vt = v_text_only.float()
+        wt = float(text_scale)
+        wr = float(reason_scale)
+        dims = tuple(range(1, vp.ndim))
+
+        if cfg_zero_star:
+            vu_norm2 = (vu * vu).sum(dim=dims, keepdim=True).clamp_min(1e-8)
+            s_t = ((vt * vu).sum(dim=dims, keepdim=True) / vu_norm2).clamp(0.5, 1.5)
+            vu_t = s_t * vu
+        else:
+            vu_norm2 = None
+            vu_t = vu
+
+        d_text = vt - vu_t
+        d_reason = vp - vt
+
+        if mode == "apg":
+            # Exact linear interpolation inside [0, 1], RMS-APG projected boost above 1.0 (continuous at 1.0!)
+            wt_base = min(wt, 1.0)
+            wt_boost = max(wt - 1.0, 0.0)
+            wr_base = min(wr, 1.0)
+            wr_boost = max(wr - 1.0, 0.0)
+            out = vu_t + wt_base * d_text + wr_base * d_reason
+            if wt_boost > 0.0:
+                out = out + wt_boost * _apg_project_delta(d_text, apg_ref, eta=float(apg_eta), norm_cap=float(apg_norm_cap))
+            if wr_boost > 0.0:
+                out = out + wr_boost * _apg_project_delta(d_reason, apg_ref, eta=float(apg_eta), norm_cap=float(apg_norm_cap))
+        else:
+            out = vu_t + wt * d_text + wr * d_reason
+
+        if v_neg is not None and float(neg_scale) != 0.0:
+            vn = v_neg.float()
+            if cfg_zero_star:
+                assert vu_norm2 is not None
+                s_n = ((vn * vu).sum(dim=dims, keepdim=True) / vu_norm2).clamp(0.5, 1.5)
+                vu_n = s_n * vu
+            else:
+                vu_n = vu
+            d_neg = vn - vu_n
+            if mode == "apg":
+                d_neg = _apg_project_delta(d_neg, apg_ref, eta=eff_neg_eta, norm_cap=float(apg_norm_cap))
+            out = out - float(neg_scale) * d_neg
+
+    if v_low_depth is not None and float(depth_contrast_scale) != 0.0:
+        d_depth = vp - v_low_depth.float()
+        if mode == "apg":
+            d_depth = _apg_project_delta(d_depth, apg_ref, eta=float(apg_eta), norm_cap=float(apg_norm_cap))
+        out = out + float(depth_contrast_scale) * d_depth
+    return out
+
+
 def configure_fp8_interior_blocks(
     model: UnifiedFlowDiT,
     *,

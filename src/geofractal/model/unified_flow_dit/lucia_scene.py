@@ -112,6 +112,24 @@ PROVENANCE_TO_ID: Dict[str, int] = {
     "unknown": 3,
 }
 
+# 4-State Reasoning Strength Toggle (off/uncond, quick/low, medium/mid, deep/high)
+REASONING_LEVELS: Tuple[str, ...] = ("off", "quick", "medium", "deep")
+REASONING_DEPTH_TO_LEVEL: Dict[str, int] = {
+    "off": 0,
+    "none": 0,
+    "uncond": 0,
+    "quick": 1,
+    "simple": 1,
+    "low": 1,
+    "medium": 2,
+    "mid": 2,
+    "closer": 2,
+    "deep": 3,
+    "high": 3,
+    "long": 3,
+}
+REASONING_LEVEL_TO_STRENGTH: Tuple[float, ...] = (0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0)
+
 LUCIA_ADAPTER_SPECS: Dict[str, Dict[str, Any]] = {
     "lucia_08b_v12": {
         "base_model": "Qwen/Qwen3.5-0.8B",
@@ -884,6 +902,8 @@ class LuciaSceneDocumentEncoderConfig:
     num_facets: int = len(LUCIA_FACETS)     # 5 Pentachoron facets (ENTITY/LAYOUT/OPTICS/AFFECT/VERIFY)
     num_provenances: int = len(PROVENANCE_TO_ID)  # 4 (thought/record/chain/unknown)
     use_facet_tokens: bool = True  # Prepend 5 learned Pentachoron facet summary query tokens
+    use_reasoning_level: bool = False  # Optional zero-born 4-level (off/quick/medium/deep) reasoning toggle
+    num_reasoning_levels: int = len(REASONING_LEVELS)  # 4 (0=off, 1=quick, 2=medium, 3=deep)
 
 
 @dataclass
@@ -896,6 +916,7 @@ class LuciaSceneEncoding:
     facet_mask: torch.Tensor       # (B, 5) bool — which facets were active in this document
     scene_global: torch.Tensor     # (B, scene_dim) — pooled global scene summary (0 if empty)
     section_facet_ids: Optional[torch.Tensor] = None  # (B, S) long — facet ID per section token
+    reasoning_strength: Optional[torch.Tensor] = None  # (B,) float in [0, 1] when level/strength active
 
 
 class _BidirectionalSceneBlock(nn.Module):
@@ -965,6 +986,10 @@ class LuciaSceneDocumentEncoder(nn.Module):
          optional facet-only output masking (`facet_only_mask`, e.g. 30% training dropout to
          concentrate semantics into the 5 Pentachoron vertices), and both 5-token and full
          section-level cross-scene facet composition (`compose_facets`).
+      4. Optional zero-born Reasoning Strength Toggle (`use_reasoning_level=True` or
+         `enable_reasoning_strength()`): discrete `{0:off, 1:quick, 2:medium, 3:deep}` anchor
+         embeddings + per-level Pentachoron facet gates with continuous `reasoning_strength in [0, 1]`
+         interpolation and bit-exact `0.0` birth & toggle-off parity.
     """
 
     def __init__(self, config: LuciaSceneDocumentEncoderConfig):
@@ -992,6 +1017,88 @@ class LuciaSceneDocumentEncoder(nn.Module):
         nn.init.normal_(self.facet_emb.weight, std=0.02)
         nn.init.normal_(self.prov_emb.weight, std=0.02)
 
+        # Optional zero-born 4-level reasoning strength embeddings (created only when enabled
+        # so pre-existing checkpoints retain exact state_dict compatibility).
+        self.level_emb: Optional[nn.Embedding] = None
+        self.level_facet_gate: Optional[nn.Parameter] = None
+        if bool(getattr(config, "use_reasoning_level", False)):
+            self.enable_reasoning_strength()
+
+    def enable_reasoning_strength(self) -> "LuciaSceneDocumentEncoder":
+        """Attach zero-born 4-level (`off/quick/medium/deep`) reasoning strength parameters.
+
+        At birth, `level_emb == 0` and `level_facet_gate == 0` (`1 + 0.5*tanh(0) == 1.0`),
+        preserving bit-exact `0.0` output parity on pre-existing checkpoints.
+        """
+        if self.level_emb is not None and self.level_facet_gate is not None:
+            self.config.use_reasoning_level = True
+            return self
+        dev = self.in_proj.weight.device
+        dt = self.in_proj.weight.dtype
+        n_lvl = int(getattr(self.config, "num_reasoning_levels", len(REASONING_LEVELS)))
+        self.level_emb = nn.Embedding(n_lvl, self.config.scene_dim, device=dev, dtype=dt)
+        nn.init.zeros_(self.level_emb.weight)
+        self.level_facet_gate = nn.Parameter(
+            torch.zeros((n_lvl, self.config.num_facets), device=dev, dtype=torch.float32)
+        )
+        self.config.use_reasoning_level = True
+        return self
+
+    def _resolve_reasoning_conditioning(
+        self,
+        B: int,
+        dev: torch.device,
+        dtype: torch.dtype,
+        reasoning_level: Optional[torch.Tensor | int | str],
+        reasoning_strength: Optional[torch.Tensor | float],
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Resolve discrete `reasoning_level` or continuous `reasoning_strength` -> `(active_mask, strength_f, lvl_emb, lvl_fgate)`."""
+        if reasoning_level is None and reasoning_strength is None:
+            return None, None, None, None
+
+        n_lvl = int(getattr(self.config, "num_reasoning_levels", len(REASONING_LEVELS)))
+        max_idx = max(1, n_lvl - 1)
+
+        if reasoning_strength is not None:
+            if isinstance(reasoning_strength, torch.Tensor):
+                s = reasoning_strength.to(device=dev, dtype=torch.float32).reshape(-1)
+                if s.numel() == 1 and B > 1:
+                    s = s.expand(B)
+            else:
+                s = torch.full((B,), float(reasoning_strength), device=dev, dtype=torch.float32)
+            s = s.clamp(0.0, 1.0)
+            pos = s * float(max_idx)
+        else:
+            if isinstance(reasoning_level, str):
+                lid = REASONING_DEPTH_TO_LEVEL.get(reasoning_level.strip().lower(), 2)
+                pos = torch.full((B,), float(lid), device=dev, dtype=torch.float32)
+            elif isinstance(reasoning_level, int):
+                pos = torch.full((B,), float(max(0, min(max_idx, reasoning_level))), device=dev, dtype=torch.float32)
+            else:
+                pos = reasoning_level.to(device=dev, dtype=torch.float32).reshape(-1).clamp(0.0, float(max_idx))
+                if pos.numel() == 1 and B > 1:
+                    pos = pos.expand(B)
+            s = pos / float(max_idx)
+
+        active_mask = s > 0.0  # [B] bool (exact toggle-off at level=0 / strength=0.0)
+        if self.level_emb is None or self.level_facet_gate is None:
+            return active_mask, s, None, None
+
+        lo = pos.floor().long().clamp(0, max_idx)
+        hi = pos.ceil().long().clamp(0, max_idx)
+        frac = (pos - lo.float()).clamp(0.0, 1.0)  # [B]
+
+        e_lo = self.level_emb(lo).float()
+        e_hi = self.level_emb(hi).float()
+        lvl_emb = ((1.0 - frac[:, None]) * e_lo + frac[:, None] * e_hi).to(dtype)
+
+        g_lo = self.level_facet_gate[lo].float()
+        g_hi = self.level_facet_gate[hi].float()
+        g_interp = (1.0 - frac[:, None]) * g_lo + frac[:, None] * g_hi
+        # Exact 1.0 at birth (tanh(0) == 0), bounded in (0.5, 1.5)
+        lvl_fgate = 1.0 + 0.5 * torch.tanh(g_interp)
+        return active_mask, s, lvl_emb, lvl_fgate
+
     def set_fast_sdpa(self, enabled: bool) -> None:
         """Toggle QK-norm-guarded bf16 Flash/cuDNN SDPA across all scene encoder blocks."""
         for blk in self.blocks:
@@ -1006,21 +1113,24 @@ class LuciaSceneDocumentEncoder(nn.Module):
         valid_mask: torch.Tensor,
         facet_scales: Optional[torch.Tensor] = None,
         facet_only_mask: Optional[torch.Tensor] = None,
+        reasoning_level: Optional[torch.Tensor | int | str] = None,
+        reasoning_strength: Optional[torch.Tensor | float] = None,
     ) -> LuciaSceneEncoding:
         """Encode a batch of Lucia structured scene documents into secondary conditioning tensors.
 
         Args:
-            section_embs:    (B, S, input_dim) span-pooled Lucia hidden states per section.
-            role_ids:        (B, S) long in [0, 23].
-            facet_ids:       (B, S) long in [0, 4].
-            prov_ids:        (B, S) long in [0, 3] (`3` = `unknown`, always strictly abstained).
-            valid_mask:      (B, S) bool mask of present sections.
-            facet_scales:    optional (5,) or (B, 5) float multipliers to dial or mute any of the
-                             5 Pentachoron facets (`ENTITY`, `LAYOUT`, `OPTICS`, `AFFECT`, `VERIFY`).
-            facet_only_mask: optional (B,) bool mask. Where True, the returned `scene_tokens` /
-                             `scene_mask` expose ONLY the 5 Pentachoron facet summary tokens
-                             (masking out the section tail) so downstream cross-attention learns
-                             sharp standalone 5-facet control alongside full section detail.
+            section_embs:       (B, S, input_dim) span-pooled Lucia hidden states per section.
+            role_ids:           (B, S) long in [0, 23].
+            facet_ids:          (B, S) long in [0, 4].
+            prov_ids:           (B, S) long in [0, 3] (`3` = `unknown`, always strictly abstained).
+            valid_mask:         (B, S) bool mask of present sections.
+            facet_scales:       optional (5,) or (B, 5) float multipliers to dial or mute any of the
+                                5 Pentachoron facets (`ENTITY`, `LAYOUT`, `OPTICS`, `AFFECT`, `VERIFY`).
+            facet_only_mask:    optional (B,) bool mask. Where True, expose ONLY the 5 Pentachoron
+                                facet summary tokens (masking out the section tail).
+            reasoning_level:    optional discrete depth `{0:off, 1:quick, 2:medium, 3:deep}` (int, str, or [B] long).
+            reasoning_strength: optional continuous strength dial in `[0.0, 1.0]` (float or [B] float);
+                                takes precedence over `reasoning_level` when both are supplied.
         """
         B, S, _ = section_embs.shape
         dev = section_embs.device
@@ -1028,15 +1138,27 @@ class LuciaSceneDocumentEncoder(nn.Module):
         F_n = self.config.num_facets
         clamped_fids = facet_ids.clamp(0, F_n - 1)
 
+        lvl_active, lvl_strength, lvl_emb, lvl_fgate = self._resolve_reasoning_conditioning(
+            B, dev, dtype, reasoning_level=reasoning_level, reasoning_strength=reasoning_strength
+        )
+
         # Strict epistemic abstention: provenance == unknown (3) is ALWAYS masked off!
         eff_valid = valid_mask.bool() & (prov_ids != PROVENANCE_TO_ID["unknown"])
+        if lvl_active is not None:
+            eff_valid = eff_valid & lvl_active[:, None]
 
         # Per-facet scaling / muting (if a facet scale is 0.0, mute its sections & facet token cleanly)
         if facet_scales is not None:
             fs = facet_scales.to(device=dev, dtype=torch.float32)
             if fs.ndim == 1:
                 fs = fs[None, :].expand(B, -1)
+            if lvl_fgate is not None:
+                fs = fs * lvl_fgate
             sec_fscale = torch.gather(fs, dim=1, index=clamped_fids)  # [B, S]
+            eff_valid = eff_valid & (sec_fscale.abs() > 0.0)
+        elif lvl_fgate is not None:
+            fs = lvl_fgate
+            sec_fscale = torch.gather(fs, dim=1, index=clamped_fids)
             eff_valid = eff_valid & (sec_fscale.abs() > 0.0)
         else:
             fs = torch.ones((B, F_n), device=dev, dtype=torch.float32)
@@ -1066,6 +1188,8 @@ class LuciaSceneDocumentEncoder(nn.Module):
 
         if self.config.use_facet_tokens:
             fq = self.facet_query_emb[None, :, :].expand(B, -1, -1).to(dtype)
+            if lvl_emb is not None:
+                fq = fq + lvl_emb[:, None, :]
             fq = fq * (fs.to(dtype) * facet_mask.to(dtype))[..., None]
             seq = torch.cat((fq, x_sec), dim=1)
             seq_mask = torch.cat((facet_mask, eff_valid), dim=1)
@@ -1099,10 +1223,13 @@ class LuciaSceneDocumentEncoder(nn.Module):
             out_tokens = seq
             out_mask = seq_mask
 
-        # Global scene summary = mean over active facet tokens (exact 0 when empty)
+        # Global scene summary = mean over active facet tokens + optional zero-born level_emb (exact 0 when empty)
         fm_f = facet_mask.float()[..., None]
         denom_g = fm_f.sum(dim=1).clamp_min(1.0)
-        scene_global = ((facet_tokens.float() * fm_f).sum(dim=1) / denom_g) * any_valid.float()
+        scene_global = (facet_tokens.float() * fm_f).sum(dim=1) / denom_g
+        if lvl_emb is not None:
+            scene_global = scene_global + lvl_emb.float()
+        scene_global = scene_global * any_valid.float()
 
         return LuciaSceneEncoding(
             scene_tokens=out_tokens,
@@ -1111,6 +1238,7 @@ class LuciaSceneDocumentEncoder(nn.Module):
             facet_mask=facet_active & facet_mask,
             scene_global=scene_global.to(seq.dtype),
             section_facet_ids=clamped_fids,
+            reasoning_strength=lvl_strength,
         )
 
     @staticmethod
