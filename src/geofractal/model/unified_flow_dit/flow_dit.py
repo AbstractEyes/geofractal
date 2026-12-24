@@ -2972,6 +2972,7 @@ def apply_reasoning_strength_guidance(
     *,
     v_uncond: Optional[torch.Tensor] = None,
     v_text_only: Optional[torch.Tensor] = None,
+    v_scene_only: Optional[torch.Tensor] = None,
     v_neg: Optional[torch.Tensor] = None,
     v_low_depth: Optional[torch.Tensor] = None,
     x_t: Optional[torch.Tensor] = None,
@@ -2986,21 +2987,18 @@ def apply_reasoning_strength_guidance(
     apg_norm_cap: float = 2.5,
     cfg_zero_star: bool = False,
 ) -> torch.Tensor:
-    """Combine unconditional, plain-text, reasoning-depth (`quick/medium/deep`), negative, and optional cross-depth branches.
+    """Combine unconditional, plain-text, scene-only, reasoning-depth (`quick/medium/deep`), negative, and cross-depth branches.
 
-    Two key modes:
-      1. **Unified (`v_text_only is None`)**: uses `apply_calibrated_guidance(v_pos, v_uncond, v_neg, cfg_scale=text_scale, ...)`,
-         optionally adding cross-depth contrast `+ depth_contrast_scale * (v_pos - v_low_depth)`.
-      2. **Decoupled Text + Reasoning (`v_text_only` and `v_uncond` both supplied)**:
-           `v_out = v_u + text_scale * (v_text - v_u) + reason_scale * (v_pos - v_text) - neg_scale * (v_neg - v_u)`
-         satisfying exact continuous boundary invariants (zero jump at 1.0):
-           - `(text_scale=0, reason_scale=0, neg_scale=0)` -> exact `v_uncond`
-           - `(text_scale=1, reason_scale=0, neg_scale=0)` -> exact `v_text_only`
-           - `(text_scale=1, reason_scale=1, neg_scale=0)` -> exact `v_pos`
-           - `(text_scale=0, reason_scale=1, neg_scale=0)` -> exact `v_uncond + (v_pos - v_text_only)`
-         In `"apg"` mode, applies resolution-invariant `x0`-space RMS-APG projection cleanly to excess
-         guidance (`max(scale - 1, 0)` on positive/reasoning terms so `[0, 1]` interpolation stays exact,
-         and full projection on negative / cross-depth contrast terms).
+    Three cleanly separated formulations (all finite under zero-norm deltas & continuous across 1.0):
+      1. **Unified (`v_text_only is None`)**: delegates to `apply_calibrated_guidance(v_pos, v_uncond, v_neg, ...)`.
+      2. **Sequential 3-Branch (`v_text_only` + `v_uncond`, `v_scene_only is None`)**:
+           `v_out = U + a*(T - U) + b*(TD - T) - w_neg*(N - U)`
+         Hits exact `U` at `(0,0)`, `T` at `(1,0)`, `TD` at `(1,1)` (note `(0,1)` is `U + (TD - T)`).
+      3. **4-Corner Bilinear (`v_text_only` + `v_scene_only` + `v_uncond` all supplied)**:
+           `v_out = U + a*(T - U) + b*(D - U) + a*b*(TD - T - D + U) - w_neg*(N - U)`
+         Hits ALL FOUR exact corners: `(0,0) -> U`, `(1,0) -> T`, `(0,1) -> D`, `(1,1) -> TD`!
+      Optional cross-depth contrast adds `+ depth_contrast_scale * (v_pos - v_low_depth)` (exact `0.0` when `v_pos == v_low_depth`,
+      and reverses sign cleanly when branches are swapped).
     """
     vp = v_pos.float()
     mode = str(guidance_mode).lower().strip()
@@ -3046,21 +3044,39 @@ def apply_reasoning_strength_guidance(
             vu_t = vu
 
         d_text = vt - vu_t
-        d_reason = vp - vt
-
-        if mode == "apg":
-            # Exact linear interpolation inside [0, 1], RMS-APG projected boost above 1.0 (continuous at 1.0!)
-            wt_base = min(wt, 1.0)
-            wt_boost = max(wt - 1.0, 0.0)
-            wr_base = min(wr, 1.0)
-            wr_boost = max(wr - 1.0, 0.0)
-            out = vu_t + wt_base * d_text + wr_base * d_reason
-            if wt_boost > 0.0:
-                out = out + wt_boost * _apg_project_delta(d_text, apg_ref, eta=float(apg_eta), norm_cap=float(apg_norm_cap))
-            if wr_boost > 0.0:
-                out = out + wr_boost * _apg_project_delta(d_reason, apg_ref, eta=float(apg_eta), norm_cap=float(apg_norm_cap))
+        if v_scene_only is not None:
+            vd = v_scene_only.float()
+            d_scene = vd - vu_t
+            d_inter = vp - vt - vd + vu_t  # exact bilinear interaction term (TD - T - D + U)
+            if mode == "apg":
+                wt_b, wt_x = min(wt, 1.0), max(wt - 1.0, 0.0)
+                wr_b, wr_x = min(wr, 1.0), max(wr - 1.0, 0.0)
+                inter_b = wt_b * wr_b
+                inter_x = (wt * wr) - inter_b
+                out = vu_t + wt_b * d_text + wr_b * d_scene + inter_b * d_inter
+                if wt_x > 0.0:
+                    out = out + wt_x * _apg_project_delta(d_text, apg_ref, eta=float(apg_eta), norm_cap=float(apg_norm_cap))
+                if wr_x > 0.0:
+                    out = out + wr_x * _apg_project_delta(d_scene, apg_ref, eta=float(apg_eta), norm_cap=float(apg_norm_cap))
+                if inter_x != 0.0:
+                    out = out + inter_x * _apg_project_delta(d_inter, apg_ref, eta=float(apg_eta), norm_cap=float(apg_norm_cap))
+            else:
+                out = vu_t + wt * d_text + wr * d_scene + (wt * wr) * d_inter
         else:
-            out = vu_t + wt * d_text + wr * d_reason
+            d_reason = vp - vt
+            if mode == "apg":
+                # Exact linear interpolation inside [0, 1], RMS-APG projected boost above 1.0 (continuous at 1.0!)
+                wt_base = min(wt, 1.0)
+                wt_boost = max(wt - 1.0, 0.0)
+                wr_base = min(wr, 1.0)
+                wr_boost = max(wr - 1.0, 0.0)
+                out = vu_t + wt_base * d_text + wr_base * d_reason
+                if wt_boost > 0.0:
+                    out = out + wt_boost * _apg_project_delta(d_text, apg_ref, eta=float(apg_eta), norm_cap=float(apg_norm_cap))
+                if wr_boost > 0.0:
+                    out = out + wr_boost * _apg_project_delta(d_reason, apg_ref, eta=float(apg_eta), norm_cap=float(apg_norm_cap))
+            else:
+                out = vu_t + wt * d_text + wr * d_reason
 
         if v_neg is not None and float(neg_scale) != 0.0:
             vn = v_neg.float()

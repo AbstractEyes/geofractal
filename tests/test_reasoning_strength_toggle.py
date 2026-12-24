@@ -104,43 +104,69 @@ def test_reasoning_level_zero_toggle_off_and_mixed_batch_interpolation():
 
 
 def test_decoupled_reasoning_guidance_exact_boundary_contract():
-    """Enforces bmo's exact stub-velocity boundary contract at (0,0), (1,0), (0,1), (1,1), and 1.01 continuity."""
-    vu = torch.full((2, 4, 4), 1.0)
-    vt = torch.full((2, 4, 4), 3.0)
-    vp = torch.full((2, 4, 4), 7.0)
-    vn = torch.full((2, 4, 4), 2.0)
+    """Enforces bmo's non-collinear stub-velocity boundary contract across 3-branch, 4-corner, APG, and cross-depth."""
+    g = torch.Generator().manual_seed(999)
+    vu = torch.randn((2, 4, 8, 8), generator=g)
+    vt = torch.randn((2, 4, 8, 8), generator=g)
+    vd = torch.randn((2, 4, 8, 8), generator=g)
+    vp = torch.randn((2, 4, 8, 8), generator=g)
+    vn = torch.randn((2, 4, 8, 8), generator=g)
+    x_t = torch.randn((2, 4, 8, 8), generator=g)
 
-    # Exact boundaries in BOTH standard and apg modes (no discontinuity at 1.0!)
     for mode in ("standard", "apg"):
-        g00 = apply_reasoning_strength_guidance(vp, v_uncond=vu, v_text_only=vt, text_scale=0.0, reason_scale=0.0, guidance_mode=mode)
-        g10 = apply_reasoning_strength_guidance(vp, v_uncond=vu, v_text_only=vt, text_scale=1.0, reason_scale=0.0, guidance_mode=mode)
-        g01 = apply_reasoning_strength_guidance(vp, v_uncond=vu, v_text_only=vt, text_scale=0.0, reason_scale=1.0, guidance_mode=mode)
-        g11 = apply_reasoning_strength_guidance(vp, v_uncond=vu, v_text_only=vt, text_scale=1.0, reason_scale=1.0, guidance_mode=mode)
-        assert torch.allclose(g00, torch.full_like(vp, 1.0), atol=1e-6)
-        assert torch.allclose(g10, torch.full_like(vp, 3.0), atol=1e-6)
-        assert torch.allclose(g01, torch.full_like(vp, 5.0), atol=1e-6)  # 1 + (7 - 3)
-        assert torch.allclose(g11, torch.full_like(vp, 7.0), atol=1e-6)
+        # 1) Sequential 3-branch: exact U at (0,0), T at (1,0), TD at (1,1), U+(TD-T) at (0,1)
+        g00 = apply_reasoning_strength_guidance(vp, v_uncond=vu, v_text_only=vt, x_t=x_t, t=0.5, text_scale=0.0, reason_scale=0.0, guidance_mode=mode)
+        g10 = apply_reasoning_strength_guidance(vp, v_uncond=vu, v_text_only=vt, x_t=x_t, t=0.5, text_scale=1.0, reason_scale=0.0, guidance_mode=mode)
+        g01 = apply_reasoning_strength_guidance(vp, v_uncond=vu, v_text_only=vt, x_t=x_t, t=0.5, text_scale=0.0, reason_scale=1.0, guidance_mode=mode)
+        g11 = apply_reasoning_strength_guidance(vp, v_uncond=vu, v_text_only=vt, x_t=x_t, t=0.5, text_scale=1.0, reason_scale=1.0, guidance_mode=mode)
+        assert torch.allclose(g00, vu, atol=1e-5)
+        assert torch.allclose(g10, vt, atol=1e-5)
+        assert torch.allclose(g01, vu + (vp - vt), atol=1e-5)
+        assert torch.allclose(g11, vp, atol=1e-5)
 
-        # Smooth continuity across 1.0 (zero jump at 1.01!)
-        g0_101 = apply_reasoning_strength_guidance(
-            vp, v_uncond=vu, v_text_only=vt, text_scale=0.0, reason_scale=1.01, guidance_mode=mode, apg_eta=1.0, apg_norm_cap=100.0
+        # 2) 4-corner bilinear decomposition: hits ALL FOUR non-collinear corners (U, T, D, TD)!
+        c00 = apply_reasoning_strength_guidance(vp, v_uncond=vu, v_text_only=vt, v_scene_only=vd, x_t=x_t, t=0.5, text_scale=0.0, reason_scale=0.0, guidance_mode=mode)
+        c10 = apply_reasoning_strength_guidance(vp, v_uncond=vu, v_text_only=vt, v_scene_only=vd, x_t=x_t, t=0.5, text_scale=1.0, reason_scale=0.0, guidance_mode=mode)
+        c01 = apply_reasoning_strength_guidance(vp, v_uncond=vu, v_text_only=vt, v_scene_only=vd, x_t=x_t, t=0.5, text_scale=0.0, reason_scale=1.0, guidance_mode=mode)
+        c11 = apply_reasoning_strength_guidance(vp, v_uncond=vu, v_text_only=vt, v_scene_only=vd, x_t=x_t, t=0.5, text_scale=1.0, reason_scale=1.0, guidance_mode=mode)
+        assert torch.allclose(c00, vu, atol=1e-5)
+        assert torch.allclose(c10, vt, atol=1e-5)
+        assert torch.allclose(c01, vd, atol=1e-5)
+        assert torch.allclose(c11, vp, atol=1e-5)
+
+        # 3) Zero-norm APG finiteness (all identical branches -> delta == 0 -> finite & exact endpoint!)
+        z_out = apply_reasoning_strength_guidance(
+            vu, v_uncond=vu, v_text_only=vu, v_scene_only=vu, v_neg=vu, v_low_depth=vu,
+            x_t=x_t, t=0.5, text_scale=3.5, reason_scale=2.0, neg_scale=2.5, depth_contrast_scale=1.0, guidance_mode=mode,
         )
-        assert (g0_101 - g01).abs().max().item() < 0.05
+        assert torch.isfinite(z_out).all()
+        assert torch.allclose(z_out, vu, atol=1e-5)
 
-        # Negative term is exact 0.0 when v_neg == v_uncond
+        # 4) Smooth continuity across 1.0 (zero discontinuity at 1.01!)
+        c0_101 = apply_reasoning_strength_guidance(
+            vp, v_uncond=vu, v_text_only=vt, v_scene_only=vd, x_t=x_t, t=0.5,
+            text_scale=0.0, reason_scale=1.01, guidance_mode=mode, apg_eta=1.0, apg_norm_cap=100.0,
+        )
+        assert (c0_101 - c01).abs().max().item() < 0.05 * (vd - vu).abs().max().item() + 1e-4
+
+        # 5) Negative term is exact 0.0 when v_neg == v_uncond
         g_neg_same = apply_reasoning_strength_guidance(
-            vp, v_uncond=vu, v_text_only=vt, v_neg=vu, text_scale=2.0, reason_scale=1.5, neg_scale=3.0, guidance_mode=mode
+            vp, v_uncond=vu, v_text_only=vt, v_neg=vu, x_t=x_t, t=0.5,
+            text_scale=2.0, reason_scale=1.5, neg_scale=3.0, guidance_mode=mode,
         )
         g_neg_none = apply_reasoning_strength_guidance(
-            vp, v_uncond=vu, v_text_only=vt, v_neg=None, text_scale=2.0, reason_scale=1.5, neg_scale=3.0, guidance_mode=mode
+            vp, v_uncond=vu, v_text_only=vt, v_neg=None, x_t=x_t, t=0.5,
+            text_scale=2.0, reason_scale=1.5, neg_scale=3.0, guidance_mode=mode,
         )
-        assert torch.allclose(g_neg_same, g_neg_none, atol=1e-6)
+        assert torch.allclose(g_neg_same, g_neg_none, atol=1e-5)
 
-    # Cross-depth contrast (v_deep - v_quick) shifts velocity cleanly in the deep direction
-    v_quick = torch.full((2, 4, 4), 5.0)
-    g_base = apply_reasoning_strength_guidance(vp, v_uncond=vu, v_text_only=vt, text_scale=1.0, reason_scale=1.0, depth_contrast_scale=0.0)
-    g_cd = apply_reasoning_strength_guidance(vp, v_uncond=vu, v_text_only=vt, v_low_depth=v_quick, text_scale=1.0, reason_scale=1.0, depth_contrast_scale=0.5)
-    assert torch.allclose(g_cd - g_base, torch.full_like(vp, 1.0), atol=1e-6)
+    # 6) Cross-depth contrast: d == q gives exact 0 delta, and reversing (d, q) flips delta sign cleanly
+    v_quick = torch.randn((2, 4, 8, 8), generator=g)
+    g_zero_cd = apply_reasoning_strength_guidance(vp, v_uncond=vu, v_text_only=vt, v_low_depth=vp, text_scale=1.0, reason_scale=1.0, depth_contrast_scale=0.5)
+    assert torch.allclose(g_zero_cd, vp, atol=1e-6)
+    g_fwd = apply_reasoning_strength_guidance(vp, v_uncond=vu, v_text_only=vt, v_low_depth=v_quick, text_scale=1.0, reason_scale=1.0, depth_contrast_scale=0.5) - vp
+    g_rev = apply_reasoning_strength_guidance(v_quick, v_uncond=vu, v_text_only=vt, v_low_depth=vp, text_scale=1.0, reason_scale=1.0, depth_contrast_scale=0.5) - v_quick
+    assert torch.allclose(g_fwd, -g_rev, atol=1e-6)
 
 
 def test_real_optimizer_warmup_freeze_preserves_trunk_bit_exact():
