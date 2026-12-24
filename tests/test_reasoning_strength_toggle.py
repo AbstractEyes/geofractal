@@ -211,3 +211,33 @@ def test_real_optimizer_warmup_freeze_preserves_trunk_bit_exact():
     (out2.scene_global - 1.0).pow(2).mean().backward()
     opt.step()
     assert any((p - s).abs().max().item() > 0.0 for p, s in zip(trunk_params, trunk_snap)), "Trunk failed to update after unfreeze!"
+
+
+def test_build_core_imprint3d_param_groups_routes_level_toggle_to_scene_adam_zero_wd():
+    """Zero-born level_emb and level_facet_gate MUST route to scene_adam (muon=False, wd=0.0), never Muon."""
+    from geofractal.model.unified_flow_dit.imprint_3d import build_core_imprint3d_param_groups
+
+    class _StubModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.scene_encoder = LuciaSceneDocumentEncoder(
+                LuciaSceneDocumentEncoderConfig(
+                    input_dim=32, scene_dim=64, num_heads=4, num_layers=1, use_reasoning_level=True
+                )
+            )
+
+    m = _StubModel()
+    groups, info = build_core_imprint3d_param_groups(
+        m, trunk_lr=1e-4, imprint3d_lr=1e-4, scene_lr=1e-4, coop_lr=1e-4, weight_decay=0.01
+    )
+    scene_adam_names = set(info["manifest"]["scene_adam"])
+    scene_muon_names = set(info["manifest"]["scene_muon"])
+    assert "scene_encoder.level_emb.weight" in scene_adam_names
+    assert "scene_encoder.level_facet_gate" in scene_adam_names
+    assert "scene_encoder.level_emb.weight" not in scene_muon_names
+    assert "scene_encoder.level_facet_gate" not in scene_muon_names
+    for g in groups:
+        if g["name"] == "scene_adam":
+            assert g["muon"] is False
+            assert g["weight_decay"] == 0.0
+

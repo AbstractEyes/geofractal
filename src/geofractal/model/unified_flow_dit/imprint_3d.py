@@ -427,6 +427,8 @@ def is_imprint3d_readout_or_scalar(name: str, param: torch.Tensor) -> bool:
             "facet_emb",
             "prov_emb",
             "facet_query_emb",
+            "level_emb",
+            "level_facet_gate",
             "norm",
             "bias",
             "dw_conv",
