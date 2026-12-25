@@ -830,6 +830,8 @@ class UnifiedFlowDiT(nn.Module):
         valid_mask: torch.Tensor,
         facet_scales: Optional[torch.Tensor] = None,
         facet_only_mask: Optional[torch.Tensor] = None,
+        reasoning_level: Optional[torch.Tensor | int] = None,
+        reasoning_strength: Optional[torch.Tensor | float] = None,
     ) -> LuciaSceneEncoding:
         """Run the attached `LuciaSceneDocumentEncoder` over a structured section tensor bundle."""
         if self.scene_encoder is None:
@@ -842,6 +844,8 @@ class UnifiedFlowDiT(nn.Module):
             valid_mask=valid_mask,
             facet_scales=facet_scales,
             facet_only_mask=facet_only_mask,
+            reasoning_level=reasoning_level,
+            reasoning_strength=reasoning_strength,
         )
 
     def freeze_trunk(self) -> None:

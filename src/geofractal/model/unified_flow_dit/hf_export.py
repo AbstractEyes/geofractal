@@ -262,6 +262,8 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
         valid_mask: torch.Tensor,
         facet_scales: Optional[torch.Tensor] = None,
         facet_only_mask: Optional[torch.Tensor] = None,
+        reasoning_level: Optional[torch.Tensor | int] = None,
+        reasoning_strength: Optional[torch.Tensor | float] = None,
     ) -> LuciaSceneEncoding:
         """Encode parsed Lucia document section embeddings via the bundled bidirectional scene encoder."""
         return self.model.encode_scene_bundle(
@@ -272,6 +274,8 @@ class UnifiedFlowDiTForConditionalFlow(PreTrainedModel):
             valid_mask=valid_mask,
             facet_scales=facet_scales,
             facet_only_mask=facet_only_mask,
+            reasoning_level=reasoning_level,
+            reasoning_strength=reasoning_strength,
         )
 
     def make_phase_bank(self, num_keys: Optional[int] = None, mode: str = "random", seed: int = 20261211) -> PhaseKeyBank:
@@ -1118,6 +1122,7 @@ def _inspect_attached_modules(
     scene_enc_cfg: Optional[Dict[str, Any]] = None
     if model.scene_encoder is not None:
         ec = model.scene_encoder.config
+        use_rl = bool(getattr(ec, "use_reasoning_level", False) or (getattr(model.scene_encoder, "level_emb", None) is not None))
         scene_enc_cfg = {
             "input_dim": int(ec.input_dim),
             "scene_dim": int(ec.scene_dim),
@@ -1129,6 +1134,9 @@ def _inspect_attached_modules(
             "num_provenances": int(ec.num_provenances),
             "use_facet_tokens": bool(ec.use_facet_tokens),
         }
+        if use_rl:
+            scene_enc_cfg["use_reasoning_level"] = True
+            scene_enc_cfg["num_reasoning_levels"] = int(getattr(ec, "num_reasoning_levels", 4))
     cond_bridge_cfg: Optional[Dict[str, Any]] = None
     if getattr(model, "cond_bridge", None) is not None:
         cb = model.cond_bridge
