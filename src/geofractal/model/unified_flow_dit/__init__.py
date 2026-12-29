@@ -63,6 +63,23 @@ from .lucia_scene import (
     render_lucia_document,
     render_with_section_spans,
 )
+from .causal_relational_expansion import (
+    DEFAULT_CAUSAL_DOMAINS,
+    DEFAULT_DOMAIN_NOISE_WINDOWS,
+    AlephCausalGateHead,
+    CausalRelationalExpansionConfig,
+    CausalRelationalExpansionLayer,
+    CausalRelationalMultirotaryExpansion,
+    CausalRoutingState,
+    Oracle3DRelationalProcrustesLoss,
+    build_crme_multirotary,
+    build_crme_normuon_optimizer,
+    compute_crme_trunk_fingerprint,
+    load_causal_expansion_bundle,
+    partition_crme_param_groups,
+    save_causal_expansion_bundle,
+    smooth_noise_window,
+)
 from .mask_experts import (
     DEFAULT_MASK_DOMAINS,
     AddressServedMaskExpertBlock,

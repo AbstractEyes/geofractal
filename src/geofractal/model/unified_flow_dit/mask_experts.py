@@ -911,7 +911,7 @@ def compute_trunk_fingerprint(dit: nn.Module) -> str:
     h = hashlib.blake2b(digest_size=16)
     items = []
     for name, p in dit.named_parameters():
-        if name.startswith("mask_experts."):
+        if name.startswith("mask_experts.") or name.startswith("causal_expansions."):
             continue
         items.append((name, p))
     items.sort(key=lambda kv: kv[0])

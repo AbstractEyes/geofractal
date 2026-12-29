@@ -49,6 +49,10 @@ from .lucia_scene import (
     LuciaSceneEncoding,
     ZeroBornSceneConditioningBlock,
 )
+from .causal_relational_expansion import (
+    CausalRelationalExpansionConfig,
+    CausalRelationalMultirotaryExpansion,
+)
 from .mask_experts import (
     AddressServedMaskExpertBlock,
     MaskExpertConfig,
@@ -567,6 +571,11 @@ class UnifiedFlowDiT(nn.Module):
         self.mask_expert_scales: Dict[str, float] = {}
         self.mask_expert_configs: Dict[str, MaskExpertConfig] = {}
         self.mask_address_bank = SimplexMaskAddressBank(phase_pairs=self.config.phase_pairs)
+        # Snappable Causal Relational Multirotary SVD Expansions (CRME-v1 — zero-born, 0.0 skip)
+        self.causal_expansions = nn.ModuleDict()
+        self.causal_expansion_scales: Dict[str, float] = {}
+        self._capture_post_blocks_h: bool = False
+        self._last_post_blocks_h: Optional[torch.Tensor] = None
         # Secondary structured scene conditioning (Lucia Scene Document stream — zero-born, 0.0 skip)
         self.scene_conditioners = nn.ModuleDict()
         self.scene_scale: float = 1.0
@@ -603,6 +612,8 @@ class UnifiedFlowDiT(nn.Module):
         for mod_map in self.mask_experts.values():
             for blk in mod_map.values():
                 blk.fast_sdpa = flag
+        for cexp in self.causal_expansions.values():
+            cexp.set_fast_sdpa(flag)
         if self.cond_bridge is not None:
             self.cond_bridge.set_fast_sdpa(flag)
         if self.scene_encoder is not None:
@@ -614,6 +625,44 @@ class UnifiedFlowDiT(nn.Module):
         """Configure full (`every=1`) or selective (`every=2,3,...`) block activation checkpointing."""
         self.gradient_checkpointing = bool(enabled)
         self.gradient_checkpointing_every = max(1, int(every))
+
+    def attach_causal_relational_expansion(
+        self,
+        config: CausalRelationalExpansionConfig,
+        *,
+        scale: float = 1.0,
+    ) -> CausalRelationalMultirotaryExpansion:
+        """Snap a zero-born `CRME-v1` Causal Relational Multirotary SVD Expansion onto `UnifiedFlowDiT`."""
+        name = str(config.name)
+        if name in self.causal_expansions:
+            raise ValueError(f"Causal expansion {name!r} already attached")
+        if config.dim != self.config.hidden_dim:
+            raise ValueError(f"CRME dim ({config.dim}) != trunk hidden_dim ({self.config.hidden_dim})")
+        for idx in config.layer_indices:
+            if not (0 <= idx < self.config.num_layers):
+                raise ValueError(f"CRME layer index {idx} out of range [0, {self.config.num_layers})")
+        if not (0 <= config.gate_layer_idx < self.config.num_layers):
+            raise ValueError(f"CRME gate_layer_idx {config.gate_layer_idx} out of range [0, {self.config.num_layers})")
+        exp = CausalRelationalMultirotaryExpansion(config)
+        exp.to(device=self.patch_in.weight.device, dtype=self.patch_in.weight.dtype)
+        # Keep gate_head, scalar gates, and rotary buffers in fp32 for exact fp64 Aleph / rotary math
+        exp.gate_head.float()
+        exp.rotary.float()
+        self.causal_expansions[name] = exp
+        self.causal_expansion_scales[name] = float(scale)
+        return exp
+
+    def detach_causal_relational_expansion(self, name: str) -> CausalRelationalMultirotaryExpansion:
+        if name not in self.causal_expansions:
+            raise KeyError(f"Unknown causal expansion: {name!r}")
+        removed = self.causal_expansions.pop(name)
+        self.causal_expansion_scales.pop(name, None)
+        return removed
+
+    def set_causal_expansion_scale(self, name: str, scale: float) -> None:
+        if name not in self.causal_expansions:
+            raise KeyError(f"Unknown causal expansion: {name!r}")
+        self.causal_expansion_scales[name] = float(scale)
 
     def attach_mask_expert(
         self,
@@ -1648,6 +1697,22 @@ class UnifiedFlowDiT(nn.Module):
                     )
 
         h_mid_for_3d: Optional[torch.Tensor] = None
+        crme_routings: Dict[str, Any] = {}
+        crme_scene_c = (
+            cache.scene_cond[:sc_end]
+            if (cache.use_scene and cache.scene_cond is not None and sc_end is not None and sc_end < h.shape[0])
+            else (cache.scene_cond if cache.use_scene else None)
+        )
+        crme_scene_m = (
+            cache.scene_valid_mask[:sc_end]
+            if (
+                cache.use_scene
+                and cache.scene_valid_mask is not None
+                and sc_end is not None
+                and sc_end < h.shape[0]
+            )
+            else (cache.scene_valid_mask if cache.use_scene else None)
+        )
         for idx, blk in enumerate(self.blocks):
             sidx = str(idx)
             h, _ = blk(
@@ -1743,6 +1808,36 @@ class UnifiedFlowDiT(nn.Module):
                         write_mask=cache.mask_expert_gates.get(ename),
                         scale=escale,
                     )
+            if self.causal_expansions:
+                for cname, cexp in self.causal_expansions.items():
+                    cscale = self.causal_expansion_scales.get(cname, 1.0)
+                    if (not cexp.enabled) or cscale == 0.0:
+                        continue
+                    if idx == cexp.config.gate_layer_idx:
+                        crme_routings[cname] = cexp.compute_routing(
+                            h,
+                            t,
+                            t_emb,
+                            cache.height,
+                            cache.width,
+                            cond=cache.cond,
+                            cond_valid_mask=cache.cond_valid_mask,
+                        )
+                    if sidx in cexp.layers and cname in crme_routings:
+                        h = cexp.forward_layer(
+                            sidx,
+                            h,
+                            routing=crme_routings[cname],
+                            t_emb=t_emb,
+                            cond=cache.cond,
+                            cond_valid_mask=cache.cond_valid_mask,
+                            scene_cond=crme_scene_c,
+                            scene_valid_mask=crme_scene_m,
+                            scale=cscale,
+                        )
+
+        if self._capture_post_blocks_h:
+            self._last_post_blocks_h = h
 
         with fp32_guard(h.device):
             w_dt = self.final_ada.weight.dtype
@@ -1965,6 +2060,7 @@ class UnifiedFlowDiT(nn.Module):
 
         find_attns: Dict[int, torch.Tensor] = {}
         h_mid_for_3d: Optional[torch.Tensor] = None
+        crme_routings: Dict[str, Any] = {}
         for idx, blk in enumerate(self.blocks):
             sidx = str(idx)
             sc_mod = self.scene_conditioners[sidx] if (use_scene and sidx in self.scene_conditioners) else None
@@ -2116,6 +2212,37 @@ class UnifiedFlowDiT(nn.Module):
                         write_mask=mask_expert_gates.get(ename),
                         scale=escale,
                     )
+            if self.causal_expansions and is_full_grid:
+                for cname, cexp in self.causal_expansions.items():
+                    cscale = self.causal_expansion_scales.get(cname, 1.0)
+                    if (not cexp.enabled) or cscale == 0.0:
+                        continue
+                    if idx == cexp.config.gate_layer_idx:
+                        crme_routings[cname] = cexp.compute_routing(
+                            h,
+                            t,
+                            t_emb,
+                            height,
+                            width,
+                            cond=cond,
+                            cond_valid_mask=cond_valid_mask,
+                            domain_masks=domain_masks,
+                        )
+                    if sidx in cexp.layers and cname in crme_routings:
+                        h = cexp.forward_layer(
+                            sidx,
+                            h,
+                            routing=crme_routings[cname],
+                            t_emb=t_emb,
+                            cond=cond,
+                            cond_valid_mask=cond_valid_mask,
+                            scene_cond=(scene_cond if use_scene else None),
+                            scene_valid_mask=(scene_valid_mask if use_scene else None),
+                            scale=cscale,
+                        )
+
+        if self._capture_post_blocks_h:
+            self._last_post_blocks_h = h
 
         # Keep final velocity readout strictly in fp32 when master weights are fp32 (prevents VAE channel quantization),
         # while still supporting pure-bf16/fp16 inference casts without dtype mismatch.
