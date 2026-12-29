@@ -1,0 +1,1627 @@
+"""
+geofractal.router.components.svd_attention_bench
+================================================
+
+Full experimental battery, known-good system shoehorns, `.safetensors` weight saver,
+and fault-isolated Colab GPU-preserving task queue for `SVDAttentionComponent`.
+
+Batteries:
+  B1 — Subcomponent Matrix, Safety Gates & Sequence-Length Scaling:
+       * Exact fp32 degenerate singular-value stability gate (s_i == s_j)
+       * Exact causal gradient leak gate (max |d out_t / d x_{>t}| == 0.0)
+       * Compatibility matrix across GeoFractal RoPE variants, BaseEmbedding variants,
+         Transformer variants (PreNorm/PostNorm/Parallel/Sandwich), and nn.TransformerEncoder
+       * Sequence-length F+B latency & VRAM sweep (S = 64..4096) across all 7 modes
+
+  B2 — Vision Transformer Shoehorn (Real CIFAR-10, 7 Modes + Failing Control):
+       * Shoehorns SVDAttentionComponent into Patch-4 ViT via `shoehorn_svd_attention`
+       * Compares softmax_qknorm, chordal_qknorm, spectral_basis, polar_spectral,
+         procrustes_cross, hybrid_svd_softmax, and random_basis_null (failing control)
+       * Exports real `.safetensors` checkpoints + config.json + full telemetry
+
+  B3 — RoPE x SVD Attention Interaction Crucible:
+       * Tests RoPE, ScaledRoPE (NTK), BeatrixRoPE, CantorRoPE, SinusoidalRoPE, NoPE
+         paired with SVD attention modes on:
+           (a) Long-range Associative Key-Value Recall (S = 256 / 1024)
+           (b) Real CIFAR-10 GeoFractal Transformer + DualContentPositionEmbedding
+
+  B4 — Known-Good System Shoehorns (4 Real Architectures):
+       * 4a: Strictly Causal Byte-Level Language Model (WikiText-103)
+       * 4b: Multi-Tower GeoFractal Collective + WalkerFusion('shiva') (CIFAR-10)
+       * 4c: Diffusion UNet2D Middle-Attention & Compact DiT Denoiser (CIFAR-10, sigma=0.50)
+       * 4d: Cross-Attention Frame Alignment (rotated dual-stream Procrustes Cross-Attention)
+
+Hardware Support:
+  Auto-detects A100-80GB, A100-40GB, RTX PRO 6000 Blackwell (G4), H100, L4, T4, and CPU,
+  with strict VRAM cleanup between every arm/task so a live Colab GPU stays healthy.
+
+Copyright 2026 AbstractPhil / Abstract Powered Research
+Licensed under the Apache License, Version 2.0
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import importlib
+import json
+import math
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import time
+import traceback
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import Tensor
+
+from geofractal.router.components.embedding_component import (
+    DualContentPositionEmbedding,
+    LookupEmbedding,
+    QuadRotaryEmbedding,
+    SinusoidalEmbedding,
+    TriFrequencyEmbedding,
+)
+from geofractal.router.components.rope_component import (
+    BeatrixRoPE,
+    CantorRoPE,
+    DualRoPE,
+    PartialRoPE,
+    RoPE,
+    ScaledRoPE,
+    SinusoidalRoPE,
+    YaRNRoPE,
+)
+from geofractal.router.components.svd_attention_component import (
+    SVDAttentionComponent,
+    SVDAttentionConfig,
+    SVDAttentionMode,
+    _HAS_TRITON_SVD,
+    create_svd_attention,
+    shoehorn_svd_attention,
+)
+from geofractal.router.components.transformer_component import (
+    ActivationType,
+    Transformer,
+    TransformerConfig,
+    TransformerVariant,
+)
+from geofractal.router.components.walker_component import WalkerFusion
+
+DEFAULT_SVD_ATTN_HF_REPO = "AbstractPhil/geofractal-svd-attention"
+
+try:
+    from geolip_svd_triton import NorMuonNS8
+    _HAS_NORMUON = True
+except Exception:
+    NorMuonNS8 = None
+    _HAS_NORMUON = False
+
+try:
+    from safetensors.torch import save_file as _save_safetensors
+    _HAS_SAFETENSORS = True
+except Exception:
+    _save_safetensors = None
+    _HAS_SAFETENSORS = False
+
+
+# =============================================================================
+# HARDWARE, CLEANUP, METRICS, AND HF WEIGHT UPLOAD UTILITIES
+# =============================================================================
+
+
+def detect_gpu_tier() -> Tuple[str, str, float]:
+    """Return `(gpu_tier_slug, device_name, total_vram_gb)`."""
+    if not torch.cuda.is_available():
+        return "cpu", "CPU", 0.0
+    name = torch.cuda.get_device_name(0)
+    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)
+    nl = name.lower()
+    if "a100" in nl:
+        tier = "a100_80g" if vram_gb >= 60.0 else "a100_40g"
+    elif "h100" in nl or "h200" in nl:
+        tier = "h100"
+    elif "rtx pro 6000" in nl or "blackwell" in nl or "b200" in nl or "b100" in nl or "5090" in nl:
+        tier = "g4_blackwell"
+    elif "l4" in nl:
+        tier = "l4"
+    elif "t4" in nl:
+        tier = "t4"
+    elif "4090" in nl:
+        tier = "rtx4090"
+    else:
+        tier = "cuda_other"
+    return tier, name, round(vram_gb, 2)
+
+
+def cleanup_gpu() -> Dict[str, float]:
+    """Aggressive VRAM hygiene between benchmark arms/tasks."""
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        return {
+            "allocated_mb": round(torch.cuda.memory_allocated() / (1024.0 ** 2), 3),
+            "reserved_mb": round(torch.cuda.memory_reserved() / (1024.0 ** 2), 3),
+        }
+    return {"allocated_mb": 0.0, "reserved_mb": 0.0}
+
+
+def seed_all(seed: int) -> None:
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+@torch.no_grad()
+def compute_erank(X: Tensor) -> float:
+    """Roy-Vetterli effective rank exp(H(p)) of a 2D representation matrix (N, D)."""
+    Xf = X.detach().float()
+    if Xf.ndim > 2:
+        Xf = Xf.reshape(-1, Xf.shape[-1])
+    if Xf.shape[0] > 2048:
+        Xf = Xf[:2048]
+    Xc = Xf - Xf.mean(dim=0, keepdim=True)
+    s = torch.linalg.svdvals(Xc)
+    p = s / s.sum().clamp(min=1e-12)
+    p = p.clamp(min=1e-12)
+    return float(torch.exp(-(p * p.log()).sum()).item())
+
+
+@torch.no_grad()
+def compute_mean_self_cos(X: Tensor, max_rows: int = 512) -> float:
+    """Mean off-diagonal cosine similarity (isotropy gauge; ~0 is isotropic)."""
+    Xf = X.detach().float()
+    if Xf.ndim > 2:
+        Xf = Xf.reshape(-1, Xf.shape[-1])
+    Xf = F.normalize(Xf[:max_rows], dim=-1, eps=1e-6)
+    sim = Xf @ Xf.T
+    n = sim.shape[0]
+    if n <= 1:
+        return 0.0
+    return float(((sim.sum() - sim.diag().sum()) / (n * (n - 1))).item())
+
+
+def _make_optimizer(model: nn.Module, opt_kind: str = "normuon", lr: float = 3e-3, adamw_lr: float = 1e-3, wd: float = 0.05):
+    if opt_kind == "normuon" and _HAS_NORMUON:
+        return NorMuonNS8.from_model(
+            model,
+            lr=lr,
+            adamw_lr=adamw_lr,
+            matrix_wd=wd,
+            exclude_residual_readout=True,
+            normuon_beta2=0.95,
+            samuon=False,
+        )
+    return torch.optim.AdamW(model.parameters(), lr=adamw_lr, weight_decay=wd)
+
+
+def _time_fn_ms(fn: Callable[[], Any], device: torch.device, warmup: int = 3, iters: int = 10) -> Tuple[float, float]:
+    """Return `(median_ms, peak_vram_gb)` for `fn()`."""
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    for _ in range(warmup):
+        fn()
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    times = []
+    for _ in range(iters):
+        t0 = time.perf_counter()
+        fn()
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        times.append((time.perf_counter() - t0) * 1000.0)
+    peak_gb = (
+        torch.cuda.max_memory_allocated(device) / (1024.0 ** 3) if device.type == "cuda" else 0.0
+    )
+    return round(float(statistics.median(times)), 4), round(float(peak_gb), 4)
+
+
+def save_checkpoint_safetensors(
+    model: nn.Module,
+    out_dir: str,
+    meta: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Save clean `.safetensors` weights (or `.pt` fallback if safetensors missing) + `config.json`."""
+    os.makedirs(out_dir, exist_ok=True)
+    cfg_path = os.path.join(out_dir, "config.json")
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+
+    state = {k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()}
+    if _HAS_SAFETENSORS:
+        w_path = os.path.join(out_dir, "model.safetensors")
+        # Handle tied weights cleanly by cloning shared storage tensors
+        seen_ptrs = set()
+        safe_state = {}
+        for k, v in state.items():
+            ptr = v.data_ptr()
+            if ptr in seen_ptrs:
+                v = v.clone()
+            else:
+                seen_ptrs.add(ptr)
+            safe_state[k] = v
+        _save_safetensors(safe_state, w_path)
+        return {"weights_path": w_path, "config_path": cfg_path, "format": "safetensors"}
+    w_path = os.path.join(out_dir, "model.pt")
+    torch.save(state, w_path)
+    return {"weights_path": w_path, "config_path": cfg_path, "format": "pt"}
+
+
+class SVDAttentionHFSync:
+    """Uploads JSON telemetry and trained `.safetensors` checkpoints to Hugging Face."""
+
+    def __init__(
+        self,
+        repo_id: str = DEFAULT_SVD_ATTN_HF_REPO,
+        token: Optional[str] = None,
+        gpu_tier: Optional[str] = None,
+        enabled: bool = True,
+    ):
+        self.repo_id = repo_id
+        self.token = token or os.environ.get("HF_WRITE_TOKEN") or os.environ.get("HF_TOKEN")
+        self.gpu_tier = gpu_tier or detect_gpu_tier()[0]
+        self.enabled = bool(enabled and self.token)
+        self._api = None
+        if self.enabled:
+            try:
+                from huggingface_hub import HfApi
+                self._api = HfApi(token=self.token)
+                self._api.create_repo(repo_id=self.repo_id, repo_type="model", private=True, exist_ok=True)
+            except Exception as e:
+                print(f"[HF-SYNC] Disabled (init warning: {e})")
+                self.enabled = False
+
+    def upload_task_json(self, local_path: str, task_id: str) -> Optional[str]:
+        if not self.enabled or self._api is None:
+            return None
+        repo_path = f"{self.gpu_tier}/latest/tasks/{task_id}.json"
+        self._api.upload_file(
+            path_or_fileobj=local_path,
+            path_in_repo=repo_path,
+            repo_id=self.repo_id,
+            repo_type="model",
+            commit_message=f"[{self.gpu_tier}] task result: {task_id}",
+        )
+        return repo_path
+
+    def has_remote_task(self, task_id: str) -> bool:
+        """Check whether `<gpu_tier>/latest/tasks/<task_id>.json` already exists on HF."""
+        if not self.enabled or self._api is None:
+            return False
+        repo_path = f"{self.gpu_tier}/latest/tasks/{task_id}.json"
+        try:
+            return bool(self._api.file_exists(repo_id=self.repo_id, filename=repo_path, repo_type="model"))
+        except Exception:
+            return False
+
+    def upload_checkpoint_dir(self, local_dir: str, task_id: str, arm_name: str) -> Optional[str]:
+        if not self.enabled or self._api is None:
+            return None
+        repo_dir = f"{self.gpu_tier}/checkpoints/{task_id}/{arm_name}"
+        self._api.upload_folder(
+            folder_path=local_dir,
+            path_in_repo=repo_dir,
+            repo_id=self.repo_id,
+            repo_type="model",
+            commit_message=f"[{self.gpu_tier}] checkpoint: {task_id}/{arm_name}",
+        )
+        return repo_dir
+
+
+# =============================================================================
+# DATA LOADERS (REAL CIFAR-10 / WIKITEXT-103 WITH DETERMINISTIC SMOKE FALLBACK)
+# =============================================================================
+
+
+def _load_cifar10_tensors(
+    device: torch.device,
+    *,
+    smoke: bool = False,
+    data_root: str = "/tmp/geofractal_cifar10",
+    seed: int = 42,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor, str]:
+    """Return `(x_train, y_train, x_val, y_val, dataset_tag)` normalized to `[-1, 1]`."""
+    if smoke:
+        gen = torch.Generator().manual_seed(seed)
+        x_tr = torch.randn((256, 3, 32, 32), generator=gen) * 0.5
+        y_tr = torch.randint(0, 10, (256,), generator=gen)
+        x_va = torch.randn((128, 3, 32, 32), generator=gen) * 0.5
+        y_va = torch.randint(0, 10, (128,), generator=gen)
+        # Inject learnable class-correlated color patch so smoke verifies actual loss drop
+        for c in range(10):
+            patch = torch.randn((3, 4, 4), generator=gen) * 0.8
+            x_tr[y_tr == c, :, :4, :4] += patch
+            x_va[y_va == c, :, :4, :4] += patch
+        return x_tr.to(device), y_tr.to(device), x_va.to(device), y_va.to(device), "synthetic_smoke"
+
+    try:
+        import torchvision
+        tr = torchvision.datasets.CIFAR10(root=data_root, train=True, download=True)
+        va = torchvision.datasets.CIFAR10(root=data_root, train=False, download=True)
+        x_tr = torch.tensor(tr.data, dtype=torch.float32).permute(0, 3, 1, 2) / 127.5 - 1.0
+        y_tr = torch.tensor(tr.targets, dtype=torch.long)
+        x_va = torch.tensor(va.data, dtype=torch.float32).permute(0, 3, 1, 2) / 127.5 - 1.0
+        y_va = torch.tensor(va.targets, dtype=torch.long)
+        return x_tr.to(device), y_tr.to(device), x_va.to(device), y_va.to(device), "cifar10"
+    except Exception:
+        # Fallback via HuggingFace `datasets` if torchvision absent
+        from datasets import load_dataset
+        import numpy as np
+        ds = load_dataset("uoft-cs/cifar10")
+        x_tr = torch.from_numpy(np.stack([np.asarray(im, dtype=np.float32) for im in ds["train"]["img"]])).permute(0, 3, 1, 2) / 127.5 - 1.0
+        y_tr = torch.tensor(ds["train"]["label"], dtype=torch.long)
+        x_va = torch.from_numpy(np.stack([np.asarray(im, dtype=np.float32) for im in ds["test"]["img"]])).permute(0, 3, 1, 2) / 127.5 - 1.0
+        y_va = torch.tensor(ds["test"]["label"], dtype=torch.long)
+        return x_tr.to(device), y_tr.to(device), x_va.to(device), y_va.to(device), "cifar10_hf"
+
+
+def _load_wikitext_bytes(
+    *,
+    smoke: bool = False,
+    max_train_bytes: int = 8_000_000,
+    max_val_bytes: int = 250_000,
+) -> Tuple[Tensor, Tensor, str]:
+    """Return `(train_bytes_uint8, val_bytes_uint8, dataset_tag)` for causal ByteLM shoehorn."""
+    if smoke:
+        # Structured byte pattern (copy/repeating grammar) so smoke verifies real bpb descent
+        pattern = (b"The geometric singular value spectrum aligns rotated frames cleanly. " * 2000)[:131072]
+        tr = torch.tensor(list(pattern[:98304]), dtype=torch.uint8)
+        va = torch.tensor(list(pattern[98304:]), dtype=torch.uint8)
+        return tr, va, "synthetic_byte_smoke"
+
+    try:
+        from datasets import load_dataset
+        ds = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1")
+        tr_buf = bytearray()
+        for row in ds["train"]:
+            t = row["text"]
+            if t:
+                tr_buf.extend(t.encode("utf-8"))
+                if len(tr_buf) >= max_train_bytes:
+                    break
+        va_buf = bytearray()
+        for row in ds["validation"]:
+            t = row["text"]
+            if t:
+                va_buf.extend(t.encode("utf-8"))
+                if len(va_buf) >= max_val_bytes:
+                    break
+        return (
+            torch.tensor(list(tr_buf[:max_train_bytes]), dtype=torch.uint8),
+            torch.tensor(list(va_buf[:max_val_bytes]), dtype=torch.uint8),
+            "wikitext103_bytes",
+        )
+    except Exception:
+        # Secondary WikiText-2 fallback
+        from datasets import load_dataset
+        ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1")
+        tr_b = "\n".join(ds["train"]["text"]).encode("utf-8")[:max_train_bytes]
+        va_b = "\n".join(ds["validation"]["text"]).encode("utf-8")[:max_val_bytes]
+        return (
+            torch.tensor(list(tr_b), dtype=torch.uint8),
+            torch.tensor(list(va_b), dtype=torch.uint8),
+            "wikitext2_bytes",
+        )
+
+
+# =============================================================================
+# KNOWN-GOOD ARCHITECTURES FOR SHOEHORNING
+# =============================================================================
+
+
+class _PatchViT(nn.Module):
+    """Known-good Patch-4 Vision Transformer using `geofractal.Transformer` (ready for shoehorning)."""
+
+    def __init__(
+        self,
+        img_size: int = 32,
+        patch_size: int = 4,
+        dim: int = 256,
+        depth: int = 6,
+        num_heads: int = 8,
+        num_classes: int = 10,
+        rope_kind: str = "rope",
+        variant: str = "prenorm",
+        activation: str = "swiglu",
+    ):
+        super().__init__()
+        self.num_patches = (img_size // patch_size) ** 2
+        self.head_dim = dim // num_heads
+        self.patch_embed = nn.Conv2d(3, dim, kernel_size=patch_size, stride=patch_size)
+        self.pos_embed = nn.Parameter(torch.randn(1, self.num_patches, dim) * 0.02)
+        cfg = TransformerConfig(
+            dim=dim,
+            num_heads=num_heads,
+            depth=depth,
+            ffn_mult=3.0 if activation == "swiglu" else 4.0,
+            variant=TransformerVariant(variant),
+            activation=ActivationType(activation),
+            dropout=0.0,
+            attention_dropout=0.0,
+            ffn_dropout=0.0,
+        )
+        self.encoder = Transformer("vit_tf", cfg)
+        self.rope = _build_rope_variant(rope_kind, head_dim=self.head_dim, seq_len=self.num_patches)
+        self.head = nn.Linear(dim, num_classes)
+
+    def forward_features(self, x: Tensor) -> Tensor:
+        tok = self.patch_embed(x).flatten(2).transpose(1, 2) + self.pos_embed
+        h, _ = self.encoder(tok, rope=self.rope)
+        return h
+
+    def forward(self, x: Tensor, return_feat: bool = False):
+        h = self.forward_features(x)
+        # Token-RMS / attention-free summary: use mean of normalized tokens for linear classification probe
+        feat = h.mean(dim=1)
+        logits = self.head(feat)
+        if return_feat:
+            return logits, feat
+        return logits
+
+
+class _CausalByteLM(nn.Module):
+    """Known-good Causal Byte-Level Transformer LM built on `geofractal.Transformer`."""
+
+    def __init__(
+        self,
+        vocab_size: int = 256,
+        dim: int = 256,
+        depth: int = 6,
+        num_heads: int = 8,
+        seq_len: int = 256,
+        rope_kind: str = "rope",
+    ):
+        super().__init__()
+        self.seq_len = seq_len
+        self.head_dim = dim // num_heads
+        self.tok_emb = nn.Embedding(vocab_size, dim)
+        cfg = TransformerConfig(
+            dim=dim,
+            num_heads=num_heads,
+            depth=depth,
+            ffn_mult=3.0,
+            variant=TransformerVariant.PRENORM,
+            activation=ActivationType.SWIGLU,
+            dropout=0.0,
+            attention_dropout=0.0,
+            ffn_dropout=0.0,
+        )
+        self.encoder = Transformer("bytelm_tf", cfg)
+        self.rope = _build_rope_variant(rope_kind, head_dim=self.head_dim, seq_len=seq_len)
+        self.lm_head = nn.Linear(dim, vocab_size, bias=False)
+
+    def forward(self, ids: Tensor, return_feat: bool = False):
+        B, S = ids.shape
+        x = self.tok_emb(ids)
+        causal_mask = torch.tril(torch.ones((S, S), device=ids.device, dtype=torch.bool))
+        h, _ = self.encoder(x, mask=causal_mask, rope=self.rope)
+        logits = self.lm_head(h)
+        if return_feat:
+            return logits, h
+        return logits
+
+
+class _MultiTowerWalkerCollective(nn.Module):
+    """3-tower GeoFractal collective (RoPE + ScaledRoPE + SinusoidalRoPE) fused by WalkerFusion('shiva')."""
+
+    def __init__(self, dim: int = 192, depth: int = 3, num_heads: int = 6, num_classes: int = 10):
+        super().__init__()
+        self.num_patches = 64
+        self.head_dim = dim // num_heads
+        self.patch_embed = nn.Conv2d(3, dim, kernel_size=4, stride=4)
+        self.tower_ropes = nn.ModuleList([
+            _build_rope_variant("rope", self.head_dim, self.num_patches),
+            _build_rope_variant("scaled_ntk", self.head_dim, self.num_patches),
+            _build_rope_variant("sinusoidal", self.head_dim, self.num_patches),
+        ])
+        cfg = TransformerConfig(
+            dim=dim,
+            num_heads=num_heads,
+            depth=depth,
+            ffn_mult=3.0,
+            variant=TransformerVariant.PRENORM,
+            activation=ActivationType.SWIGLU,
+            dropout=0.0,
+        )
+        self.towers = nn.ModuleList([Transformer(f"tower_{i}", cfg) for i in range(3)])
+        self.walker = WalkerFusion("collective_walker", in_features=dim, preset="shiva", num_steps=4)
+        self.head = nn.Linear(dim, num_classes)
+
+    def forward(self, x: Tensor, return_feat: bool = False):
+        tok = self.patch_embed(x).flatten(2).transpose(1, 2)
+        opinions = []
+        for tower, rope in zip(self.towers, self.tower_ropes):
+            h, _ = tower(tok, rope=rope)
+            opinions.append(h.mean(dim=1))
+        fused = self.walker(*opinions)
+        logits = self.head(fused)
+        if return_feat:
+            return logits, fused
+        return logits
+
+
+class _CompactDiffusionUNet2D(nn.Module):
+    """Known-good 2D Diffusion UNet denoiser with a middle `geofractal.Transformer` self-attention stage."""
+
+    def __init__(self, base_ch: int = 64, attn_dim: int = 256, num_heads: int = 8, attn_depth: int = 2):
+        super().__init__()
+        self.enc1 = nn.Sequential(
+            nn.Conv2d(3, base_ch, 3, padding=1),
+            nn.GroupNorm(8, base_ch),
+            nn.SiLU(),
+            nn.Conv2d(base_ch, base_ch, 3, padding=1),
+            nn.GroupNorm(8, base_ch),
+            nn.SiLU(),
+        )
+        self.down1 = nn.Conv2d(base_ch, base_ch * 2, 3, stride=2, padding=1)  # 16x16
+        self.enc2 = nn.Sequential(
+            nn.GroupNorm(8, base_ch * 2),
+            nn.SiLU(),
+            nn.Conv2d(base_ch * 2, base_ch * 2, 3, padding=1),
+            nn.GroupNorm(8, base_ch * 2),
+            nn.SiLU(),
+        )
+        self.down2 = nn.Conv2d(base_ch * 2, attn_dim, 3, stride=2, padding=1)  # 8x8 -> 64 tokens
+        cfg = TransformerConfig(
+            dim=attn_dim,
+            num_heads=num_heads,
+            depth=attn_depth,
+            ffn_mult=3.0,
+            variant=TransformerVariant.PRENORM,
+            activation=ActivationType.SWIGLU,
+            dropout=0.0,
+        )
+        self.mid_attn = Transformer("unet_mid_tf", cfg)
+        self.mid_rope = _build_rope_variant("scaled_ntk", attn_dim // num_heads, 64)
+        self.up2 = nn.ConvTranspose2d(attn_dim, base_ch * 2, 2, stride=2)
+        self.dec2 = nn.Sequential(
+            nn.Conv2d(base_ch * 4, base_ch * 2, 3, padding=1),
+            nn.GroupNorm(8, base_ch * 2),
+            nn.SiLU(),
+        )
+        self.up1 = nn.ConvTranspose2d(base_ch * 2, base_ch, 2, stride=2)
+        self.dec1 = nn.Sequential(
+            nn.Conv2d(base_ch * 2, base_ch, 3, padding=1),
+            nn.GroupNorm(8, base_ch),
+            nn.SiLU(),
+            nn.Conv2d(base_ch, 3, 3, padding=1),
+        )
+
+    def forward(self, x: Tensor, return_mid: bool = False):
+        h1 = self.enc1(x)
+        h2 = self.enc2(self.down1(h1))
+        mid = self.down2(h2)  # (B, D, 8, 8)
+        B, D, H, W = mid.shape
+        tok = mid.flatten(2).transpose(1, 2)  # (B, 64, D)
+        tok_out, _ = self.mid_attn(tok, rope=self.mid_rope)
+        mid_out = tok_out.transpose(1, 2).reshape(B, D, H, W)
+        u2 = self.dec2(torch.cat((self.up2(mid_out), h2), dim=1))
+        out = self.dec1(torch.cat((self.up1(u2), h1), dim=1))
+        if return_mid:
+            return out, tok_out.mean(dim=1)
+        return out
+
+
+def _build_rope_variant(kind: str, head_dim: int, seq_len: int) -> Optional[nn.Module]:
+    """Construct GeoFractal RoPE variants cleanly (fixing Beatrix/Cantor max_seq_len=seq_len)."""
+    k = kind.lower()
+    if k in ("none", "nope"):
+        return None
+    if k == "rope":
+        return RoPE("rope", head_dim=head_dim, max_seq_len=max(seq_len, 256))
+    if k == "scaled_ntk":
+        return ScaledRoPE("scaled_ntk", head_dim=head_dim, scale_factor=4.0, scaling_type="ntk", max_seq_len=max(seq_len, 256))
+    if k == "yarn":
+        return YaRNRoPE("yarn", head_dim=head_dim, scale_factor=2.0, max_seq_len=max(seq_len, 256))
+    if k == "partial":
+        rdim = max(2, (head_dim // 2) // 2 * 2)
+        return PartialRoPE("partial", head_dim=head_dim, rotary_dim=rdim, max_seq_len=max(seq_len, 256))
+    if k == "dual":
+        return DualRoPE("dual", head_dim=head_dim)
+    if k == "beatrix":
+        # Audited fix: set max_seq_len == seq_len so Beatrix staircase spans [0, 1] cleanly
+        return BeatrixRoPE("beatrix", head_dim=head_dim, levels=5, max_seq_len=seq_len)
+    if k == "cantor":
+        return CantorRoPE("cantor", head_dim=head_dim, levels=5, max_seq_len=seq_len)
+    if k == "sinusoidal":
+        return SinusoidalRoPE("sinusoidal", head_dim=head_dim, max_seq_len=max(seq_len, 256))
+    raise ValueError(f"Unknown rope kind: {kind!r}")
+
+
+# =============================================================================
+# BATTERY 1: SAFETY GATES, SUBCOMPONENT MATRIX & SEQUENCE SCALING
+# =============================================================================
+
+
+def run_b1_subcomponents_speed_and_gates(
+    *,
+    smoke: bool = False,
+    use_triton: bool = True,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Run B1: degenerate crash gate, causal leak gate, RoPE/Embedding/Shoehorn matrix, & S-scaling."""
+    seed_all(seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tier, dev_name, vram_gb = detect_gpu_tier()
+
+    # 1. Exact degenerate fp32 crash gate (s_i == s_j)
+    deg_results: Dict[str, Any] = {}
+    B, S, D, H = 4, 64, 64, 4
+    # Exact rank-repeated input: square orthogonal (B, 64, 64) -> ALL 64 singular values == 2.0
+    u_orth, _ = torch.linalg.qr(torch.randn(B, S, D, device=device, dtype=torch.float32))
+    x_deg = (u_orth * 2.0).detach().requires_grad_(True)
+    # Raw PyTorch fp32 SVD control (expected NaN on tied s_i == s_j!)
+    A_tie = (torch.eye(16, device=device, dtype=torch.float32)[None, :, :].repeat(4, 1, 1) * 2.0).requires_grad_(True)
+    U_t, S_t, Vh_t = torch.linalg.svd(A_tie, full_matrices=False)
+    loss_raw = (U_t * torch.randn_like(U_t)).sum() + (Vh_t * torch.randn_like(Vh_t)).sum()
+    loss_raw.backward()
+    deg_results["raw_torch_svd_fp32_finite"] = bool(torch.isfinite(A_tie.grad).all().item())
+
+    for mode in (
+        SVDAttentionMode.SPECTRAL_BASIS,
+        SVDAttentionMode.POLAR_SPECTRAL,
+        SVDAttentionMode.PROCRUSTES_CROSS,
+        SVDAttentionMode.HYBRID_SVD_SOFTMAX,
+    ):
+        mod = create_svd_attention(
+            f"deg_{mode.value}", dim=D, num_heads=H, mode=mode, svd_rank=16, block_size=16, use_triton=use_triton
+        ).to(device)
+        xd = x_deg.detach().clone().requires_grad_(True)
+        out, _ = mod(xd)
+        loss = (out * torch.randn_like(out)).sum()
+        loss.backward()
+        ok = bool(
+            torch.isfinite(out).all().item()
+            and torch.isfinite(xd.grad).all().item()
+            and all(torch.isfinite(p.grad).all().item() for p in mod.parameters() if p.grad is not None)
+        )
+        deg_results[f"{mode.value}_fp32_finite"] = ok
+
+    # 2. Strict causal gradient leak gate: max |d(out[:, :t+1]) / d(x[:, t+1:])| must be == 0.0
+    causal_results: Dict[str, Any] = {}
+    Sc = 80  # spans > 1 chunk (chunk_size=32) to test chunked prefix SVD too!
+    t_cut = 40
+    for mode in (
+        SVDAttentionMode.SOFTMAX_QKNORM,
+        SVDAttentionMode.POLAR_SPECTRAL,
+        SVDAttentionMode.SPECTRAL_BASIS,
+        SVDAttentionMode.PROCRUSTES_CROSS,
+        SVDAttentionMode.HYBRID_SVD_SOFTMAX,
+    ):
+        mod = create_svd_attention(
+            f"causal_{mode.value}",
+            dim=64,
+            num_heads=4,
+            mode=mode,
+            svd_rank=16,
+            block_size=16,
+            causal=True,
+            causal_chunk_size=32,
+            use_triton=use_triton,
+        ).to(device)
+        mod.eval()
+        xc = torch.randn((2, Sc, 64), device=device, dtype=torch.float32, requires_grad=True)
+        out, _ = mod(xc)
+        out[:, : t_cut + 1, :].sum().backward()
+        future_grad_max = float(xc.grad[:, t_cut + 1 :, :].abs().max().item())
+        causal_results[mode.value] = {"max_future_grad": future_grad_max, "strictly_causal": future_grad_max == 0.0}
+
+    # 3. GeoFractal Subcomponent Compatibility Matrix (RoPE x Embedding x Transformer variants x nn.MHA)
+    rope_kinds = ["none", "rope", "scaled_ntk", "yarn", "partial", "dual", "beatrix", "cantor", "sinusoidal"]
+    rope_rows = []
+    S_sub = 32
+    for rk in rope_kinds:
+        rope = _build_rope_variant(rk, head_dim=16, seq_len=S_sub)
+        if rope is not None:
+            rope = rope.to(device)
+        for mode in (SVDAttentionMode.SPECTRAL_BASIS, SVDAttentionMode.POLAR_SPECTRAL, SVDAttentionMode.PROCRUSTES_CROSS):
+            attn = create_svd_attention(
+                f"r_{rk}_{mode.value}", dim=64, num_heads=4, mode=mode, svd_rank=16, block_size=16, use_triton=use_triton
+            ).to(device)
+            xs = torch.randn((2, S_sub, 64), device=device, requires_grad=True)
+            out, info = attn(xs, rope=rope, return_info=True)
+            out.pow(2).mean().backward()
+            ok = bool(torch.isfinite(out).all() and torch.isfinite(xs.grad).all())
+            rope_rows.append({
+                "rope": rk,
+                "mode": mode.value,
+                "passed": ok,
+                "out_std": round(float(out.detach().std().item()), 4),
+                "grad_norm": round(float(xs.grad.norm().item()), 4),
+            })
+
+    # Embedding + GeoFractal Transformer variants + PyTorch nn.TransformerEncoder shoehorn matrix
+    embed_rows = []
+    emb_builders = {
+        "LookupEmbedding": lambda: LookupEmbedding("lkp", num_embeddings=128, embed_dim=64),
+        "SinusoidalEmbedding": lambda: SinusoidalEmbedding("sin", embed_dim=64),
+        "DualContentPositionEmbedding": lambda: DualContentPositionEmbedding("dual_cp", num_embeddings=128, embed_dim=64),
+        "TriFrequencyEmbedding": lambda: TriFrequencyEmbedding("tri_f", embed_dim=64),
+        "QuadRotaryEmbedding": lambda: QuadRotaryEmbedding("quad_r", embed_dim=64),
+    }
+    pos_idx = torch.arange(32, device=device)
+    for ename, builder in emb_builders.items():
+        emb = builder().to(device)
+        tf = Transformer(
+            f"tf_{ename}",
+            TransformerConfig(dim=64, num_heads=4, depth=2, variant=TransformerVariant.PRENORM, activation=ActivationType.SWIGLU, dropout=0.0),
+        ).to(device)
+        replaced = shoehorn_svd_attention(tf, mode=SVDAttentionMode.POLAR_SPECTRAL, svd_rank=16, block_size=16, use_triton=use_triton)
+        ids = torch.randint(0, 128, (2, 32), device=device)
+        if ename == "LookupEmbedding":
+            h_in = emb(ids)
+        elif ename == "DualContentPositionEmbedding":
+            h_in = emb.embed_combined(ids, mode="augment")
+        elif ename == "SinusoidalEmbedding":
+            h_in = emb(pos_idx).unsqueeze(0).expand(2, -1, -1) + torch.randn((2, 32, 64), device=device) * 0.05
+        elif ename == "TriFrequencyEmbedding":
+            t0, t1, t2 = emb(pos_idx)
+            h_in = (t0 + t1 + t2).unsqueeze(0).expand(2, -1, -1) + torch.randn((2, 32, 64), device=device) * 0.05
+        else:
+            q_out = emb(32)
+            h_in = sum(q_out).unsqueeze(0).expand(2, -1, -1) + torch.randn((2, 32, 64), device=device) * 0.05
+        out, _ = tf(h_in)
+        out.pow(2).mean().backward()
+        embed_rows.append({
+            "embedding": ename,
+            "replaced_layers": len(replaced),
+            "passed": bool(len(replaced) == 2 and torch.isfinite(out).all().item()),
+        })
+
+    # All 4 Transformer variants + PyTorch nn.TransformerEncoder shoehorn check
+    shoehorn_rows = []
+    for var in ("prenorm", "postnorm", "parallel", "sandwich"):
+        tf = Transformer(
+            f"tf_{var}",
+            TransformerConfig(dim=64, num_heads=4, depth=2, variant=TransformerVariant(var), dropout=0.0),
+        ).to(device)
+        rep = shoehorn_svd_attention(tf, mode=SVDAttentionMode.SPECTRAL_BASIS, svd_rank=16, block_size=16, use_triton=use_triton)
+        xv = torch.randn((2, 32, 64), device=device, requires_grad=True)
+        out, _ = tf(xv)
+        out.pow(2).mean().backward()
+        shoehorn_rows.append({"target": f"geofractal.Transformer[{var}]", "replaced": len(rep), "passed": bool(len(rep) == 2 and torch.isfinite(out).all())})
+
+    pt_enc = nn.TransformerEncoder(nn.TransformerEncoderLayer(d_model=64, nhead=4, dim_feedforward=128, batch_first=True), num_layers=2).to(device)
+    rep_pt = shoehorn_svd_attention(pt_enc, mode=SVDAttentionMode.PROCRUSTES_CROSS, svd_rank=16, block_size=16, use_triton=use_triton)
+    xp = torch.randn((2, 32, 64), device=device, requires_grad=True)
+    out_pt = pt_enc(xp)
+    out_pt.pow(2).mean().backward()
+    shoehorn_rows.append({"target": "torch.nn.TransformerEncoder", "replaced": len(rep_pt), "passed": bool(len(rep_pt) == 2 and torch.isfinite(out_pt).all())})
+
+    # 4. Sequence-Length Scaling Latency & VRAM Sweep (S = 64..4096 on GPU, 64..256 in smoke)
+    seq_lens = [64, 128] if smoke else ([64, 128, 256, 512, 1024, 2048, 4096] if vram_gb >= 35.0 else [64, 128, 256, 512, 1024])
+    B_t, D_t, H_t = (2, 128, 4) if smoke else (8, 256, 8)  # head_dim = 32 (exact Triton N=32 sweet spot!)
+    timing_rows = []
+    modes_to_time = [
+        SVDAttentionMode.SOFTMAX_QKNORM,
+        SVDAttentionMode.CHORDAL_QKNORM,
+        SVDAttentionMode.SPECTRAL_BASIS,
+        SVDAttentionMode.POLAR_SPECTRAL,
+        SVDAttentionMode.PROCRUSTES_CROSS,
+        SVDAttentionMode.HYBRID_SVD_SOFTMAX,
+        SVDAttentionMode.RANDOM_BASIS_NULL,
+    ]
+    for S_len in seq_lens:
+        row: Dict[str, Any] = {"seq_len": S_len, "batch": B_t, "dim": D_t, "heads": H_t, "head_dim": D_t // H_t}
+        for mode in modes_to_time:
+            mod = create_svd_attention(
+                f"t_{mode.value}", dim=D_t, num_heads=H_t, mode=mode, svd_rank=16, block_size=16, use_triton=use_triton, tuple_output=False
+            ).to(device)
+            xt = torch.randn((B_t, S_len, D_t), device=device, dtype=torch.float32)
+
+            def _step():
+                mod.zero_grad(set_to_none=True)
+                xi = xt.detach().requires_grad_(True)
+                y = mod(xi)
+                y.pow(2).mean().backward()
+
+            ms, peak_gb = _time_fn_ms(_step, device, warmup=2 if smoke else 4, iters=3 if smoke else 10)
+            row[f"{mode.value}_fb_ms"] = ms
+            row[f"{mode.value}_vram_gb"] = peak_gb
+            del mod
+        timing_rows.append(row)
+        cleanup_gpu()
+
+    passed = (
+        all(v for k, v in deg_results.items() if k != "raw_torch_svd_fp32_finite")
+        and all(v["strictly_causal"] for v in causal_results.values())
+        and all(r["passed"] for r in rope_rows)
+        and all(r["passed"] for r in embed_rows)
+        and all(r["passed"] for r in shoehorn_rows)
+    )
+    return {
+        "passed": passed,
+        "gpu_tier": tier,
+        "device_name": dev_name,
+        "vram_gb": vram_gb,
+        "has_triton_svd": _HAS_TRITON_SVD,
+        "has_normuon": _HAS_NORMUON,
+        "degenerate_gate": deg_results,
+        "causal_leak_gate": causal_results,
+        "rope_compat_rows": rope_rows,
+        "embedding_compat_rows": embed_rows,
+        "shoehorn_compat_rows": shoehorn_rows,
+        "seq_scaling_rows": timing_rows,
+    }
+
+
+# =============================================================================
+# BATTERY 2: CIFAR-10 VIT SHOEHORN (7 MODES + FAILING CONTROL + .SAFETENSORS)
+# =============================================================================
+
+
+def run_b2_vit_cifar10_shoehorn(
+    *,
+    smoke: bool = False,
+    steps: int = 800,
+    batch_size: int = 128,
+    dim: int = 256,
+    depth: int = 6,
+    num_heads: int = 8,
+    optimizer_kind: str = "normuon",
+    seeds: Sequence[int] = (42,),
+    modes: Sequence[str] = (
+        "softmax_qknorm",
+        "chordal_qknorm",
+        "spectral_basis",
+        "polar_spectral",
+        "procrustes_cross",
+        "hybrid_svd_softmax",
+        "random_basis_null",
+    ),
+    ckpt_root: Optional[str] = None,
+    hf_sync: Optional[SVDAttentionHFSync] = None,
+    task_id: str = "b2_vit_cifar10_shoehorn",
+) -> Dict[str, Any]:
+    """Shoehorn all 7 attention modes into Patch-4 ViT on CIFAR-10 and save `.safetensors`."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tier, dev_name, _ = detect_gpu_tier()
+    if smoke:
+        steps = 8
+        batch_size = 32
+        dim = 64
+        depth = 2
+        num_heads = 4
+        modes = ("softmax_qknorm", "spectral_basis", "polar_spectral", "procrustes_cross", "random_basis_null")
+
+    x_tr, y_tr, x_va, y_va, ds_tag = _load_cifar10_tensors(device, smoke=smoke)
+    N_tr = x_tr.shape[0]
+    rows = []
+
+    for seed in seeds:
+        for mode_str in modes:
+            seed_all(seed)
+            model = _PatchViT(dim=dim, depth=depth, num_heads=num_heads, rope_kind="scaled_ntk").to(device)
+            replaced = shoehorn_svd_attention(
+                model,
+                mode=mode_str,
+                svd_rank=min(16, dim // num_heads),
+                block_size=min(16, dim // num_heads),
+                causal=False,
+                use_triton=True,
+                qk_norm=True,
+                zero_init_gate=False,
+            )
+            opt = _make_optimizer(model, optimizer_kind, lr=4e-3, adamw_lr=1e-3, wd=0.05)
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(steps, 1))
+            params_m = round(sum(p.numel() for p in model.parameters()) / 1e6, 3)
+
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
+            step_times = []
+            nonfinite = 0
+            gen = torch.Generator(device=device).manual_seed(seed + 1000)
+
+            model.train()
+            for st in range(steps):
+                idx = torch.randint(0, N_tr, (batch_size,), generator=gen, device=device)
+                xb, yb = x_tr[idx], y_tr[idx]
+                if not smoke and torch.rand(1, generator=gen, device=device).item() > 0.5:
+                    xb = torch.flip(xb, dims=(-1,))
+                t0 = time.perf_counter()
+                opt.zero_grad(set_to_none=True)
+                logits = model(xb)
+                loss = F.cross_entropy(logits, yb)
+                if not torch.isfinite(loss):
+                    nonfinite += 1
+                    continue
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+                sched.step()
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                step_times.append((time.perf_counter() - t0) * 1000.0)
+
+            # Held-out evaluation
+            model.eval()
+            correct = 0
+            val_loss_sum = 0.0
+            feats_all = []
+            with torch.no_grad():
+                for i in range(0, x_va.shape[0], 256):
+                    xv, yv = x_va[i : i + 256], y_va[i : i + 256]
+                    lg, ft = model(xv, return_feat=True)
+                    val_loss_sum += float(F.cross_entropy(lg, yv, reduction="sum").item())
+                    correct += int((lg.argmax(dim=-1) == yv).sum().item())
+                    if len(feats_all) * 256 < 1024:
+                        feats_all.append(ft.cpu())
+            feats_cat = torch.cat(feats_all, dim=0)
+            val_acc = round(100.0 * correct / max(x_va.shape[0], 1), 2)
+            val_loss = round(val_loss_sum / max(x_va.shape[0], 1), 5)
+            erank = round(compute_erank(feats_cat), 2)
+            self_cos = round(compute_mean_self_cos(feats_cat), 5)
+            peak_gb = round(torch.cuda.max_memory_allocated(device) / (1024.0 ** 3), 3) if device.type == "cuda" else 0.0
+            step_ms = round(float(statistics.median(step_times[min(2, len(step_times) - 1) :])), 3) if step_times else 0.0
+
+            arm_name = f"vit_{mode_str}_{optimizer_kind}_s{seed}"
+            ckpt_info = None
+            if ckpt_root is not None:
+                cdir = os.path.join(ckpt_root, task_id, arm_name)
+                ckpt_info = save_checkpoint_safetensors(
+                    model,
+                    cdir,
+                    {
+                        "architecture": "PatchViT_GeoFractal_Shoehorn",
+                        "mode": mode_str,
+                        "optimizer": optimizer_kind,
+                        "seed": seed,
+                        "dim": dim,
+                        "depth": depth,
+                        "num_heads": num_heads,
+                        "steps": steps,
+                        "dataset": ds_tag,
+                        "val_acc": val_acc,
+                        "val_loss": val_loss,
+                        "erank": erank,
+                    },
+                )
+                if hf_sync is not None and hf_sync.enabled and (not smoke):
+                    ckpt_info["hf_path"] = hf_sync.upload_checkpoint_dir(cdir, task_id, arm_name)
+
+            rows.append({
+                "arm": arm_name,
+                "mode": mode_str,
+                "optimizer": optimizer_kind,
+                "seed": seed,
+                "replaced_layers": len(replaced),
+                "params_m": params_m,
+                "val_acc": val_acc,
+                "val_loss": val_loss,
+                "erank": erank,
+                "self_cos": self_cos,
+                "step_ms_median": step_ms,
+                "peak_vram_gb": peak_gb,
+                "nonfinite_steps": nonfinite,
+                "checkpoint": ckpt_info,
+            })
+            del model, opt, sched
+            cleanup_gpu()
+
+    return {
+        "passed": all(r["nonfinite_steps"] == 0 for r in rows),
+        "dataset": ds_tag,
+        "gpu_tier": tier,
+        "device_name": dev_name,
+        "rows": rows,
+    }
+
+
+# =============================================================================
+# BATTERY 3: ROPE x SVD ATTENTION INTERACTION CRUCIBLE
+# =============================================================================
+
+
+class _AssociativeRecallNet(nn.Module):
+    """Compact key-value associative recall benchmark network using `geofractal.Transformer` + RoPE."""
+
+    def __init__(self, vocab_size: int, dim: int, depth: int, num_heads: int, seq_len: int, rope_kind: str):
+        super().__init__()
+        self.emb = nn.Embedding(vocab_size, dim)
+        self.rope = _build_rope_variant(rope_kind, dim // num_heads, seq_len)
+        cfg = TransformerConfig(
+            dim=dim, num_heads=num_heads, depth=depth, ffn_mult=2.0,
+            variant=TransformerVariant.PRENORM, activation=ActivationType.SWIGLU, dropout=0.0,
+        )
+        self.encoder = Transformer("recall_tf", cfg)
+        self.head = nn.Linear(dim, vocab_size)
+
+    def forward(self, x: Tensor) -> Tensor:
+        h, _ = self.encoder(self.emb(x), rope=self.rope)
+        return self.head(h[:, -1, :])
+
+
+def _sample_associative_recall_batch(
+    B: int, seq_len: int, num_keys: int, num_vals: int, device: torch.device, gen: torch.Generator
+) -> Tuple[Tensor, Tensor]:
+    """Sequence `[k_0, v_0, k_1, v_1, ..., query_k]` -> predict paired `v_i` (chance = 1/num_vals)."""
+    n_pairs = (seq_len - 1) // 2
+    keys = torch.randint(0, num_keys, (B, n_pairs), generator=gen, device=device)
+    vals = torch.randint(num_keys, num_keys + num_vals, (B, n_pairs), generator=gen, device=device)
+    # Pick a random unique query index and ensure its key appears only once
+    q_idx = torch.randint(0, n_pairs, (B,), generator=gen, device=device)
+    q_key = keys[torch.arange(B, device=device), q_idx]
+    target = vals[torch.arange(B, device=device), q_idx]
+    # Guarantee no duplicate key collision with q_key
+    coll = keys == q_key[:, None]
+    coll[torch.arange(B, device=device), q_idx] = False
+    keys = torch.where(coll, (keys + 1) % num_keys, keys)
+    seq = torch.empty((B, 2 * n_pairs + 1), device=device, dtype=torch.long)
+    seq[:, 0:-1:2] = keys
+    seq[:, 1:-1:2] = vals
+    seq[:, -1] = q_key
+    return seq, target
+
+
+def run_b3_rope_x_svd_crucible(
+    *,
+    smoke: bool = False,
+    steps: int = 500,
+    seq_len: int = 129,
+    rope_kinds: Sequence[str] = ("rope", "scaled_ntk", "beatrix", "cantor", "sinusoidal", "none"),
+    modes: Sequence[str] = ("softmax_qknorm", "spectral_basis", "polar_spectral", "hybrid_svd_softmax"),
+    seed: int = 42,
+    ckpt_root: Optional[str] = None,
+    hf_sync: Optional[SVDAttentionHFSync] = None,
+    task_id: str = "b3_rope_x_svd_crucible",
+) -> Dict[str, Any]:
+    """Direct RoPE x SVD Attention interaction matrix on Associative Recall."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tier, dev_name, _ = detect_gpu_tier()
+    if smoke:
+        steps = 10
+        seq_len = 33
+        rope_kinds = ("rope", "beatrix", "none")
+        modes = ("softmax_qknorm", "polar_spectral", "hybrid_svd_softmax")
+
+    num_keys, num_vals = 32, 32
+    vocab = num_keys + num_vals
+    dim, depth, heads = (64, 2, 4) if smoke else (128, 3, 4)
+    B = 32 if smoke else 64
+    rows = []
+
+    for rk in rope_kinds:
+        for mode_str in modes:
+            seed_all(seed)
+            model = _AssociativeRecallNet(vocab, dim, depth, heads, seq_len, rk).to(device)
+            shoehorn_svd_attention(
+                model, mode=mode_str, svd_rank=min(16, dim // heads), block_size=min(16, dim // heads), causal=False
+            )
+            opt = _make_optimizer(model, "normuon", lr=4e-3, adamw_lr=1.5e-3, wd=0.01)
+            gen_tr = torch.Generator(device=device).manual_seed(seed + 10)
+            gen_va = torch.Generator(device=device).manual_seed(seed + 9999)
+            nonfinite = 0
+            step_times = []
+
+            model.train()
+            for _ in range(steps):
+                xs, yt = _sample_associative_recall_batch(B, seq_len, num_keys, num_vals, device, gen_tr)
+                t0 = time.perf_counter()
+                opt.zero_grad(set_to_none=True)
+                loss = F.cross_entropy(model(xs), yt)
+                if not torch.isfinite(loss):
+                    nonfinite += 1
+                    continue
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                step_times.append((time.perf_counter() - t0) * 1000.0)
+
+            model.eval()
+            correct, total = 0, 0
+            with torch.no_grad():
+                for _ in range(4 if smoke else 16):
+                    xv, yv = _sample_associative_recall_batch(B, seq_len, num_keys, num_vals, device, gen_va)
+                    correct += int((model(xv).argmax(dim=-1) == yv).sum().item())
+                    total += B
+            acc = round(100.0 * correct / max(total, 1), 2)
+            rows.append({
+                "rope": rk,
+                "mode": mode_str,
+                "seq_len": seq_len,
+                "recall_acc": acc,
+                "chance_acc": round(100.0 / num_vals, 2),
+                "step_ms_median": round(float(statistics.median(step_times)), 3) if step_times else 0.0,
+                "nonfinite_steps": nonfinite,
+            })
+            del model, opt
+            cleanup_gpu()
+
+    return {
+        "passed": all(r["nonfinite_steps"] == 0 for r in rows),
+        "gpu_tier": tier,
+        "device_name": dev_name,
+        "rows": rows,
+    }
+
+
+# =============================================================================
+# BATTERY 4: KNOWN-GOOD SYSTEM SHOEHORNS (BYTELM, COLLECTIVE, UNET2D, CROSS-ATTN)
+# =============================================================================
+
+
+def run_b4_known_good_system_shoehorns(
+    *,
+    smoke: bool = False,
+    lm_steps: int = 600,
+    collective_steps: int = 600,
+    unet_steps: int = 600,
+    cross_steps: int = 400,
+    seed: int = 42,
+    ckpt_root: Optional[str] = None,
+    hf_sync: Optional[SVDAttentionHFSync] = None,
+    task_id: str = "b4_known_good_system_shoehorns",
+) -> Dict[str, Any]:
+    """Shoehorn SVDAttentionComponent into 4 distinct known-good systems."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tier, dev_name, _ = detect_gpu_tier()
+    if smoke:
+        lm_steps = 8
+        collective_steps = 8
+        unet_steps = 8
+        cross_steps = 8
+
+    # ---- 4a: Strictly Causal ByteLM (WikiText-103 bytes) ----
+    tr_b, va_b, lm_tag = _load_wikitext_bytes(smoke=smoke)
+    S_lm = 64 if smoke else 256
+    B_lm = 8 if smoke else 32
+    dim_lm, depth_lm, heads_lm = (64, 2, 4) if smoke else (256, 6, 8)
+    lm_modes = ("softmax_qknorm", "polar_spectral", "spectral_basis", "procrustes_cross", "hybrid_svd_softmax")
+    if smoke:
+        lm_modes = ("softmax_qknorm", "polar_spectral", "spectral_basis")
+    lm_rows = []
+    for mode_str in lm_modes:
+        seed_all(seed)
+        model = _CausalByteLM(256, dim_lm, depth_lm, heads_lm, S_lm, rope_kind="rope").to(device)
+        shoehorn_svd_attention(
+            model,
+            mode=mode_str,
+            svd_rank=min(16, dim_lm // heads_lm),
+            block_size=min(16, dim_lm // heads_lm),
+            causal=True,
+            causal_chunk_size=32 if smoke else 64,
+        )
+        opt = _make_optimizer(model, "normuon", lr=3e-3, adamw_lr=8e-4, wd=0.05)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(lm_steps, 1))
+        gen = torch.Generator().manual_seed(seed + 101)
+        max_start = tr_b.numel() - S_lm - 1
+        nonfinite = 0
+        times = []
+        model.train()
+        for _ in range(lm_steps):
+            starts = torch.randint(0, max_start, (B_lm,), generator=gen)
+            batch = torch.stack([tr_b[s : s + S_lm + 1] for s in starts]).long().to(device)
+            t0 = time.perf_counter()
+            opt.zero_grad(set_to_none=True)
+            logits = model(batch[:, :-1])
+            loss = F.cross_entropy(logits.reshape(-1, 256), batch[:, 1:].reshape(-1))
+            if not torch.isfinite(loss):
+                nonfinite += 1
+                continue
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            times.append((time.perf_counter() - t0) * 1000.0)
+
+        model.eval()
+        va_losses = []
+        feats = []
+        with torch.no_grad():
+            n_val_batches = 4 if smoke else 16
+            v_starts = torch.linspace(0, max(1, va_b.numel() - S_lm - 1), n_val_batches * B_lm).long()
+            for bi in range(n_val_batches):
+                bs = v_starts[bi * B_lm : (bi + 1) * B_lm]
+                vb = torch.stack([va_b[s : s + S_lm + 1] for s in bs]).long().to(device)
+                lg, h = model(vb[:, :-1], return_feat=True)
+                va_losses.append(float(F.cross_entropy(lg.reshape(-1, 256), vb[:, 1:].reshape(-1)).item()))
+                if bi == 0:
+                    feats.append(h.reshape(-1, h.shape[-1]).cpu())
+        val_bpb = round(sum(va_losses) / len(va_losses) / math.log(2.0), 5)
+        erank = round(compute_erank(feats[0]), 2)
+        arm = f"bytelm_{mode_str}_s{seed}"
+        ckpt_info = None
+        if ckpt_root is not None:
+            cdir = os.path.join(ckpt_root, task_id, arm)
+            ckpt_info = save_checkpoint_safetensors(model, cdir, {"track": "bytelm", "mode": mode_str, "val_bpb": val_bpb, "erank": erank})
+            if hf_sync is not None and hf_sync.enabled and (not smoke):
+                ckpt_info["hf_path"] = hf_sync.upload_checkpoint_dir(cdir, task_id, arm)
+        lm_rows.append({
+            "arm": arm, "mode": mode_str, "dataset": lm_tag, "val_bpb": val_bpb, "erank": erank,
+            "step_ms_median": round(float(statistics.median(times)), 3) if times else 0.0,
+            "nonfinite_steps": nonfinite, "checkpoint": ckpt_info,
+        })
+        del model, opt, sched
+        cleanup_gpu()
+
+    # ---- 4b: Multi-Tower GeoFractal Collective + WalkerFusion('shiva') (CIFAR-10) ----
+    x_tr, y_tr, x_va, y_va, ds_tag = _load_cifar10_tensors(device, smoke=smoke)
+    B_c = 32 if smoke else 128
+    coll_modes = ("softmax_qknorm", "polar_spectral", "spectral_basis", "hybrid_svd_softmax")
+    if smoke:
+        coll_modes = ("softmax_qknorm", "polar_spectral")
+    collective_rows = []
+    for mode_str in coll_modes:
+        seed_all(seed)
+        model = _MultiTowerWalkerCollective(
+            dim=64 if smoke else 192, depth=2 if smoke else 3, num_heads=4 if smoke else 6
+        ).to(device)
+        rep = shoehorn_svd_attention(model, mode=mode_str, svd_rank=16, block_size=16, causal=False)
+        opt = _make_optimizer(model, "normuon", lr=4e-3, adamw_lr=1e-3, wd=0.05)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(collective_steps, 1))
+        gen = torch.Generator(device=device).manual_seed(seed + 202)
+        nonfinite = 0
+        times = []
+        model.train()
+        for _ in range(collective_steps):
+            idx = torch.randint(0, x_tr.shape[0], (B_c,), generator=gen, device=device)
+            t0 = time.perf_counter()
+            opt.zero_grad(set_to_none=True)
+            loss = F.cross_entropy(model(x_tr[idx]), y_tr[idx])
+            if not torch.isfinite(loss):
+                nonfinite += 1
+                continue
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            times.append((time.perf_counter() - t0) * 1000.0)
+        model.eval()
+        correct, feats = 0, []
+        with torch.no_grad():
+            for i in range(0, x_va.shape[0], 256):
+                lg, ft = model(x_va[i : i + 256], return_feat=True)
+                correct += int((lg.argmax(dim=-1) == y_va[i : i + 256]).sum().item())
+                if len(feats) < 4:
+                    feats.append(ft.cpu())
+        val_acc = round(100.0 * correct / max(x_va.shape[0], 1), 2)
+        erank = round(compute_erank(torch.cat(feats, dim=0)), 2)
+        arm = f"walker_collective_{mode_str}_s{seed}"
+        ckpt_info = None
+        if ckpt_root is not None:
+            cdir = os.path.join(ckpt_root, task_id, arm)
+            ckpt_info = save_checkpoint_safetensors(model, cdir, {"track": "walker_collective", "mode": mode_str, "val_acc": val_acc, "erank": erank})
+            if hf_sync is not None and hf_sync.enabled and (not smoke):
+                ckpt_info["hf_path"] = hf_sync.upload_checkpoint_dir(cdir, task_id, arm)
+        collective_rows.append({
+            "arm": arm, "mode": mode_str, "replaced_layers": len(rep), "val_acc": val_acc, "erank": erank,
+            "step_ms_median": round(float(statistics.median(times)), 3) if times else 0.0,
+            "nonfinite_steps": nonfinite, "checkpoint": ckpt_info,
+        })
+        del model, opt, sched
+        cleanup_gpu()
+
+    # ---- 4c: Diffusion UNet2D Middle-Attention Shoehorn (CIFAR-10 Denoising sigma=0.50) ----
+    unet_modes = ("softmax_qknorm", "chordal_qknorm", "polar_spectral", "spectral_basis", "procrustes_cross", "hybrid_svd_softmax")
+    if smoke:
+        unet_modes = ("softmax_qknorm", "polar_spectral")
+    unet_rows = []
+    for mode_str in unet_modes:
+        seed_all(seed)
+        model = _CompactDiffusionUNet2D(
+            base_ch=32 if smoke else 64, attn_dim=64 if smoke else 256, num_heads=4 if smoke else 8, attn_depth=2
+        ).to(device)
+        rep = shoehorn_svd_attention(model, mode=mode_str, svd_rank=16, block_size=16, causal=False)
+        opt = _make_optimizer(model, "normuon", lr=3e-3, adamw_lr=1e-3, wd=0.02)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(unet_steps, 1))
+        gen = torch.Generator(device=device).manual_seed(seed + 303)
+        nonfinite = 0
+        times = []
+        model.train()
+        for _ in range(unet_steps):
+            idx = torch.randint(0, x_tr.shape[0], (B_c,), generator=gen, device=device)
+            clean = x_tr[idx]
+            noisy = clean + 0.50 * torch.randn(clean.shape, generator=gen, device=device)
+            t0 = time.perf_counter()
+            opt.zero_grad(set_to_none=True)
+            loss = F.mse_loss(model(noisy), clean)
+            if not torch.isfinite(loss):
+                nonfinite += 1
+                continue
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            times.append((time.perf_counter() - t0) * 1000.0)
+        model.eval()
+        gen_va = torch.Generator(device=device).manual_seed(seed + 909)
+        mse_sum, n_val, mids = 0.0, 0, []
+        with torch.no_grad():
+            for i in range(0, min(x_va.shape[0], 2048), 256):
+                clean = x_va[i : i + 256]
+                noisy = clean + 0.50 * torch.randn(clean.shape, generator=gen_va, device=device)
+                pred, mid = model(noisy, return_mid=True)
+                mse_sum += float(F.mse_loss(pred, clean, reduction="sum").item())
+                n_val += clean.numel()
+                mids.append(mid.cpu())
+        val_mse = mse_sum / max(n_val, 1)
+        val_psnr = round(10.0 * math.log10(4.0 / max(val_mse, 1e-12)), 3)  # range [-1, 1] -> peak=2 -> 2^2=4
+        erank = round(compute_erank(torch.cat(mids, dim=0)), 2)
+        arm = f"unet2d_{mode_str}_s{seed}"
+        ckpt_info = None
+        if ckpt_root is not None:
+            cdir = os.path.join(ckpt_root, task_id, arm)
+            ckpt_info = save_checkpoint_safetensors(model, cdir, {"track": "unet2d", "mode": mode_str, "val_psnr_db": val_psnr, "val_mse": round(val_mse, 6)})
+            if hf_sync is not None and hf_sync.enabled and (not smoke):
+                ckpt_info["hf_path"] = hf_sync.upload_checkpoint_dir(cdir, task_id, arm)
+        unet_rows.append({
+            "arm": arm, "mode": mode_str, "replaced_layers": len(rep), "val_psnr_db": val_psnr,
+            "val_mse": round(val_mse, 6), "mid_erank": erank,
+            "step_ms_median": round(float(statistics.median(times)), 3) if times else 0.0,
+            "nonfinite_steps": nonfinite, "checkpoint": ckpt_info,
+        })
+        del model, opt, sched
+        cleanup_gpu()
+
+    # ---- 4d: Cross-Attention Frame Alignment (Rotated Conditioning Stream) ----
+    cross_modes = ("softmax_qknorm", "procrustes_cross", "spectral_basis", "hybrid_svd_softmax")
+    if smoke:
+        cross_modes = ("softmax_qknorm", "procrustes_cross")
+    cross_rows = []
+    D_x = 64 if smoke else 128
+    H_x = 4
+    Nq_x, Nk_x = (16, 24) if smoke else (32, 48)
+    for mode_str in cross_modes:
+        seed_all(seed)
+        attn = create_svd_attention(
+            f"xattn_{mode_str}", dim=D_x, num_heads=H_x, mode=mode_str, svd_rank=16, block_size=16, causal=False, tuple_output=False
+        ).to(device)
+        opt = _make_optimizer(attn, "normuon", lr=5e-3, adamw_lr=2e-3, wd=0.0)
+        gen = torch.Generator(device=device).manual_seed(seed + 404)
+        nonfinite = 0
+        times = []
+        attn.train()
+        for _ in range(cross_steps):
+            # Per-batch random orthogonal frame rotation on context stream: target = unrotated matched values
+            B_x = 16 if smoke else 64
+            base_tokens = torch.randn((B_x, Nk_x, D_x), generator=gen, device=device)
+            # Queries match top-Nq tokens with mild noise
+            perm = torch.randint(0, Nk_x, (B_x, Nq_x), generator=gen, device=device)
+            q_stream = torch.gather(base_tokens, 1, perm.unsqueeze(-1).expand(-1, -1, D_x)) + 0.1 * torch.randn((B_x, Nq_x, D_x), generator=gen, device=device)
+            # Rotate context stream per-sample with a random block-orthogonal rotation R_batch!
+            R_raw = torch.randn((B_x, D_x // 16, 16, 16), generator=gen, device=device)
+            R_blk, _ = torch.linalg.qr(R_raw)
+            ctx_rot = torch.matmul(base_tokens.view(B_x, Nk_x, D_x // 16, 16).transpose(1, 2), R_blk).transpose(1, 2).reshape(B_x, Nk_x, D_x)
+            target = torch.gather(base_tokens, 1, perm.unsqueeze(-1).expand(-1, -1, D_x))
+            t0 = time.perf_counter()
+            opt.zero_grad(set_to_none=True)
+            pred = attn(q_stream, context=ctx_rot)
+            loss = F.mse_loss(pred, target)
+            if not torch.isfinite(loss):
+                nonfinite += 1
+                continue
+            loss.backward()
+            opt.step()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            times.append((time.perf_counter() - t0) * 1000.0)
+
+        attn.eval()
+        val_mses = []
+        with torch.no_grad():
+            for _ in range(8):
+                B_x = 16 if smoke else 64
+                base_tokens = torch.randn((B_x, Nk_x, D_x), generator=gen, device=device)
+                perm = torch.randint(0, Nk_x, (B_x, Nq_x), generator=gen, device=device)
+                q_stream = torch.gather(base_tokens, 1, perm.unsqueeze(-1).expand(-1, -1, D_x)) + 0.1 * torch.randn((B_x, Nq_x, D_x), generator=gen, device=device)
+                R_raw = torch.randn((B_x, D_x // 16, 16, 16), generator=gen, device=device)
+                R_blk, _ = torch.linalg.qr(R_raw)
+                ctx_rot = torch.matmul(base_tokens.view(B_x, Nk_x, D_x // 16, 16).transpose(1, 2), R_blk).transpose(1, 2).reshape(B_x, Nk_x, D_x)
+                target = torch.gather(base_tokens, 1, perm.unsqueeze(-1).expand(-1, -1, D_x))
+                val_mses.append(float(F.mse_loss(attn(q_stream, context=ctx_rot), target).item()))
+        cross_rows.append({
+            "mode": mode_str,
+            "val_mse_rotated_frame": round(sum(val_mses) / len(val_mses), 5),
+            "step_ms_median": round(float(statistics.median(times)), 3) if times else 0.0,
+            "nonfinite_steps": nonfinite,
+        })
+        del attn, opt
+        cleanup_gpu()
+
+    return {
+        "passed": (
+            all(r["nonfinite_steps"] == 0 for r in lm_rows)
+            and all(r["nonfinite_steps"] == 0 for r in collective_rows)
+            and all(r["nonfinite_steps"] == 0 for r in unet_rows)
+            and all(r["nonfinite_steps"] == 0 for r in cross_rows)
+        ),
+        "gpu_tier": tier,
+        "device_name": dev_name,
+        "bytelm_rows": lm_rows,
+        "walker_collective_rows": collective_rows,
+        "unet2d_rows": unet_rows,
+        "cross_frame_rows": cross_rows,
+    }
+
+
+# =============================================================================
+# FAULT-ISOLATED TASK QUEUE & COLAB POLLING ENGINE
+# =============================================================================
+
+_TASK_REGISTRY: Dict[str, Callable[..., Dict[str, Any]]] = {
+    "b1_subcomponents_speed_and_gates": run_b1_subcomponents_speed_and_gates,
+    "b2_vit_cifar10_shoehorn": run_b2_vit_cifar10_shoehorn,
+    "b3_rope_x_svd_crucible": run_b3_rope_x_svd_crucible,
+    "b4_known_good_system_shoehorns": run_b4_known_good_system_shoehorns,
+}
+
+
+def run_svd_attention_task(
+    task: Dict[str, Any],
+    *,
+    output_dir: str = "/tmp/geofractal_svd_attn_runs",
+    hf_sync: Optional[SVDAttentionHFSync] = None,
+) -> Dict[str, Any]:
+    """Execute one task fault-isolated with guaranteed GPU teardown and HF upload."""
+    task_id = str(task["task_id"])
+    ttype = str(task["type"])
+    params = dict(task.get("params", {}))
+    tier, dev_name, _ = detect_gpu_tier()
+
+    fn = _TASK_REGISTRY.get(ttype)
+    if fn is None:
+        raise KeyError(f"Unknown SVD attention task type: {ttype!r}. Valid: {sorted(_TASK_REGISTRY)}")
+
+    os.makedirs(output_dir, exist_ok=True)
+    ckpt_root = os.path.join(output_dir, "checkpoints")
+    if ttype in ("b2_vit_cifar10_shoehorn", "b3_rope_x_svd_crucible", "b4_known_good_system_shoehorns"):
+        params.setdefault("ckpt_root", ckpt_root)
+        params.setdefault("hf_sync", hf_sync)
+        params.setdefault("task_id", task_id)
+
+    t0 = time.perf_counter()
+    status = "ok"
+    out: Dict[str, Any] = {}
+    err_tb: Optional[str] = None
+    try:
+        out = fn(**params)
+    except Exception:
+        status = "error"
+        err_tb = traceback.format_exc()
+    finally:
+        mem_after = cleanup_gpu()
+
+    dur = round(time.perf_counter() - t0, 3)
+    record = {
+        "task_id": task_id,
+        "type": ttype,
+        "gpu_tier": tier,
+        "device_name": dev_name,
+        "params": {k: v for k, v in params.items() if k not in ("hf_sync",)},
+        "status": status,
+        "duration_s": dur,
+        "output": out,
+        "error": err_tb,
+        "post_cleanup_mem_mb": mem_after,
+    }
+    json_path = os.path.join(output_dir, f"{task_id}.json")
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(record, f, indent=2)
+    if hf_sync is not None and hf_sync.enabled:
+        hf_sync.upload_task_json(json_path, task_id)
+    return record
+
+
+def run_svd_attention_queue(
+    queue_path: str,
+    *,
+    output_dir: str = "/tmp/geofractal_svd_attn_runs",
+    hf_sync: Optional[SVDAttentionHFSync] = None,
+    skip_completed: bool = True,
+    check_remote: bool = True,
+    smoke_override: bool = False,
+    task_ids: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Run all pending enabled tasks in `queue_path`, isolating failures per task."""
+    with open(queue_path, "r", encoding="utf-8") as f:
+        tasks = json.load(f)
+    wanted = set(task_ids) if task_ids else None
+    results = []
+    for task in tasks:
+        if not task.get("enabled", True):
+            continue
+        tid = str(task["task_id"])
+        if wanted is not None and tid not in wanted:
+            continue
+        done_path = os.path.join(output_dir, f"{tid}.json")
+        if skip_completed and os.path.exists(done_path):
+            try:
+                prev = json.load(open(done_path, "r", encoding="utf-8"))
+                if prev.get("status") == "ok":
+                    print(f"[SVD-ATTN LAB] Skipping {tid} (already completed locally).")
+                    continue
+            except Exception:
+                pass
+        if skip_completed and check_remote and hf_sync is not None and hf_sync.has_remote_task(tid):
+            print(f"[SVD-ATTN LAB] Skipping {tid} (already uploaded to {hf_sync.repo_id}/{hf_sync.gpu_tier}).")
+            continue
+
+        run_task = dict(task)
+        if smoke_override:
+            p = dict(run_task.get("params", {}))
+            p["smoke"] = True
+            run_task["params"] = p
+
+        print(f"\n[SVD-ATTN LAB] Running {tid} ({run_task['type']})...", flush=True)
+        rec = run_svd_attention_task(run_task, output_dir=output_dir, hf_sync=hf_sync)
+        print(
+            f"[SVD-ATTN LAB] Done {tid}: status={rec['status']} "
+            f"passed={rec['output'].get('passed')} ({rec['duration_s']}s)",
+            flush=True,
+        )
+        if rec["status"] == "error" and rec.get("error"):
+            print(rec["error"], flush=True)
+        results.append(rec)
+    return results
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="GeoFractal SVD Attention Lab Queue Runner")
+    parser.add_argument("--queue", nargs="+", required=True, help="One or more JSON task queue files")
+    parser.add_argument("--output-dir", default="/tmp/geofractal_svd_attn_runs", help="Directory for task JSONs & checkpoints")
+    parser.add_argument("--hf-repo", default=DEFAULT_SVD_ATTN_HF_REPO, help="Hugging Face model repo for telemetry & safetensors")
+    parser.add_argument("--no-hf", action="store_true", help="Disable Hugging Face uploads")
+    parser.add_argument("--smoke", action="store_true", help="Force smoke=True on all tasks in the queue")
+    parser.add_argument("--force", action="store_true", help="Re-run tasks even if completed locally or on HF")
+    parser.add_argument("--no-remote-skip", action="store_true", help="Do not skip tasks already uploaded to HF")
+    parser.add_argument("--task-ids", nargs="*", default=None, help="Optional subset of task_ids to execute")
+    args = parser.parse_args(argv)
+
+    tier, dev_name, vram_gb = detect_gpu_tier()
+    print(
+        f"[SVD-ATTN LAB] Device: {dev_name} | tier={tier} | vram={vram_gb}GB | "
+        f"triton_svd={_HAS_TRITON_SVD} | normuon={_HAS_NORMUON} | safetensors={_HAS_SAFETENSORS}",
+        flush=True,
+    )
+
+    hf_sync = None if args.no_hf else SVDAttentionHFSync(repo_id=args.hf_repo, gpu_tier=tier, enabled=True)
+    all_records: List[Dict[str, Any]] = []
+    for qpath in args.queue:
+        all_records.extend(
+            run_svd_attention_queue(
+                qpath,
+                output_dir=args.output_dir,
+                hf_sync=hf_sync,
+                skip_completed=not args.force,
+                check_remote=not args.no_remote_skip,
+                smoke_override=args.smoke,
+                task_ids=args.task_ids,
+            )
+        )
+
+    n_err = sum(1 for r in all_records if r.get("status") != "ok")
+    print(f"[SVD-ATTN LAB] Queue finished: {len(all_records)} executed, {n_err} errors.", flush=True)
+    return 0 if n_err == 0 else 1
+
+
+__all__ = [
+    "DEFAULT_SVD_ATTN_HF_REPO",
+    "SVDAttentionHFSync",
+    "detect_gpu_tier",
+    "cleanup_gpu",
+    "save_checkpoint_safetensors",
+    "run_b1_subcomponents_speed_and_gates",
+    "run_b2_vit_cifar10_shoehorn",
+    "run_b3_rope_x_svd_crucible",
+    "run_b4_known_good_system_shoehorns",
+    "run_svd_attention_task",
+    "run_svd_attention_queue",
+    "main",
+]
+
+if __name__ == "__main__":
+    raise SystemExit(main())

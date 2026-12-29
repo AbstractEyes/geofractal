@@ -1,0 +1,101 @@
+[
+  {
+    "task_id": "01_b1_subcomponents_speed_and_gates",
+    "type": "b1_subcomponents_speed_and_gates",
+    "enabled": true,
+    "description": "Exact fp32 degenerate singular-value stability gate, strict causal zero-leak gate, 9 RoPE x 3 SVD + 5 Embeddings + 4 Transformer variants + nn.TransformerEncoder matrix, and S=64..4096 F+B latency/VRAM scaling.",
+    "params": {
+      "smoke": false,
+      "use_triton": true,
+      "seed": 42
+    }
+  },
+  {
+    "task_id": "02_b2_vit_cifar10_shoehorn_normuon",
+    "type": "b2_vit_cifar10_shoehorn",
+    "enabled": true,
+    "description": "Real CIFAR-10 Patch-4 ViT shoehorn comparing all 7 attention modes (incl. random_basis_null failing control) with NorMuonNS8 + .safetensors upload.",
+    "params": {
+      "smoke": false,
+      "steps": 800,
+      "batch_size": 128,
+      "dim": 256,
+      "depth": 6,
+      "num_heads": 8,
+      "optimizer_kind": "normuon",
+      "seeds": [42],
+      "modes": [
+        "softmax_qknorm",
+        "chordal_qknorm",
+        "spectral_basis",
+        "polar_spectral",
+        "procrustes_cross",
+        "hybrid_svd_softmax",
+        "random_basis_null"
+      ]
+    }
+  },
+  {
+    "task_id": "03_b3_rope_x_svd_crucible",
+    "type": "b3_rope_x_svd_crucible",
+    "enabled": true,
+    "description": "6 GeoFractal RoPE variants x 4 attention modes on long-range Associative Key-Value Recall (S=129, 32-way chance=3.12%).",
+    "params": {
+      "smoke": false,
+      "steps": 500,
+      "seq_len": 129,
+      "rope_kinds": [
+        "rope",
+        "scaled_ntk",
+        "beatrix",
+        "cantor",
+        "sinusoidal",
+        "none"
+      ],
+      "modes": [
+        "softmax_qknorm",
+        "spectral_basis",
+        "polar_spectral",
+        "hybrid_svd_softmax"
+      ],
+      "seed": 42
+    }
+  },
+  {
+    "task_id": "04_b4_known_good_system_shoehorns",
+    "type": "b4_known_good_system_shoehorns",
+    "enabled": true,
+    "description": "Known-good system shoehorns: Causal ByteLM (WikiText-103), 3-Tower WalkerFusion Collective (CIFAR-10), Diffusion UNet2D Denoiser (sigma=0.50), and Cross-Attention Rotated-Frame Alignment + .safetensors upload.",
+    "params": {
+      "smoke": false,
+      "lm_steps": 600,
+      "collective_steps": 600,
+      "unet_steps": 600,
+      "cross_steps": 400,
+      "seed": 42
+    }
+  },
+  {
+    "task_id": "05_b2_vit_cifar10_seed43_and_adamw_control",
+    "type": "b2_vit_cifar10_shoehorn",
+    "enabled": true,
+    "description": "Two-seed confirmation + AdamW optimizer control on real CIFAR-10 Patch-4 ViT shoehorn + .safetensors upload.",
+    "params": {
+      "smoke": false,
+      "steps": 800,
+      "batch_size": 128,
+      "dim": 256,
+      "depth": 6,
+      "num_heads": 8,
+      "optimizer_kind": "adamw",
+      "seeds": [42, 43],
+      "modes": [
+        "softmax_qknorm",
+        "spectral_basis",
+        "polar_spectral",
+        "procrustes_cross",
+        "hybrid_svd_softmax"
+      ]
+    }
+  }
+]
