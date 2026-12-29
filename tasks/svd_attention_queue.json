@@ -184,5 +184,122 @@
       "steps": 400,
       "seed": 42
     }
+  },
+  {
+    "task_id": "11_w3_vit_cifar10_spectral_chordal_and_hybrid_chordal",
+    "type": "b2_vit_cifar10_shoehorn",
+    "enabled": true,
+    "description": "Wave 3: 2-seed Patch-4 CIFAR-10 ViT testing linear-time O(S) spectral_chordal (r=32) and hybrid_svd_chordal (r=32) head-to-head against polar_chordal & softmax_qknorm + .safetensors upload.",
+    "params": {
+      "smoke": false,
+      "steps": 800,
+      "batch_size": 128,
+      "dim": 256,
+      "depth": 6,
+      "num_heads": 8,
+      "patch_size": 4,
+      "svd_rank": 32,
+      "block_size": 16,
+      "optimizer_kind": "normuon",
+      "seeds": [42, 43],
+      "modes": [
+        "spectral_chordal",
+        "hybrid_svd_chordal"
+      ]
+    }
+  },
+  {
+    "task_id": "12_w3_pixel_vit_1024tok_speed_and_acc",
+    "type": "b2_vit_cifar10_shoehorn",
+    "enabled": true,
+    "description": "Wave 3 Headline: Real CIFAR-10 Patch-1 Pixel-ViT (S=1,024 tokens!) testing whether exact r=32 linear-time spectral_chordal & spectral_basis beat quadratic softmax_qknorm in BOTH speed AND accuracy simultaneously + .safetensors upload.",
+    "params": {
+      "smoke": false,
+      "steps": 600,
+      "batch_size": 32,
+      "dim": 192,
+      "depth": 4,
+      "num_heads": 6,
+      "patch_size": 1,
+      "svd_rank": 32,
+      "block_size": 16,
+      "optimizer_kind": "normuon",
+      "seeds": [42],
+      "modes": [
+        "softmax_qknorm",
+        "chordal_qknorm",
+        "polar_chordal",
+        "spectral_basis",
+        "spectral_chordal"
+      ]
+    }
+  },
+  {
+    "task_id": "13_w3_causal_mqar_rope_x_svd",
+    "type": "w3_causal_mqar_rope_x_svd",
+    "enabled": true,
+    "description": "Wave 3: Verified-grokking strictly causal MQAR (n_pairs=16, S=48, AdamW lr=3e-3, 700 steps) across 6 GeoFractal RoPE variants x 6 attention modes.",
+    "params": {
+      "smoke": false,
+      "steps": 700,
+      "n_pairs": 16,
+      "rope_kinds": [
+        "rope",
+        "scaled_ntk",
+        "beatrix",
+        "cantor",
+        "sinusoidal",
+        "none"
+      ],
+      "modes": [
+        "softmax_qknorm",
+        "chordal_qknorm",
+        "polar_chordal",
+        "polar_spectral",
+        "spectral_basis",
+        "spectral_chordal"
+      ],
+      "seed": 42
+    }
+  },
+  {
+    "task_id": "14_w3_real_cifar10_rope_x_svd",
+    "type": "w3_real_cifar10_rope_x_svd",
+    "enabled": true,
+    "description": "Wave 3: Real-image CIFAR-10 Patch-4 ViT 6 GeoFractal RoPE variants x 4 top attention modes (softmax_qknorm, polar_chordal, spectral_chordal, spectral_basis).",
+    "params": {
+      "smoke": false,
+      "steps": 600,
+      "batch_size": 128,
+      "dim": 256,
+      "depth": 6,
+      "num_heads": 8,
+      "rope_kinds": [
+        "rope",
+        "scaled_ntk",
+        "beatrix",
+        "cantor",
+        "sinusoidal",
+        "none"
+      ],
+      "modes": [
+        "softmax_qknorm",
+        "polar_chordal",
+        "spectral_chordal",
+        "spectral_basis"
+      ],
+      "seed": 42
+    }
+  },
+  {
+    "task_id": "15_w3_long_context_spectral_chordal_16k",
+    "type": "w2_long_context_r32_scaling",
+    "enabled": true,
+    "description": "Wave 3: S=64..16,384 scaling sweep including linear-time exact r=32 spectral_chordal alongside spectral_basis and softmax_qknorm.",
+    "params": {
+      "smoke": false,
+      "use_triton": true,
+      "seed": 42
+    }
   }
 ]

@@ -360,10 +360,12 @@ class SVDAttentionMode(str, Enum):
     """Supported SVD attention mechanisms and matched baselines/controls."""
 
     SPECTRAL_BASIS = "spectral_basis"
+    SPECTRAL_CHORDAL = "spectral_chordal"
     POLAR_SPECTRAL = "polar_spectral"
     POLAR_CHORDAL = "polar_chordal"
     PROCRUSTES_CROSS = "procrustes_cross"
     HYBRID_SVD_SOFTMAX = "hybrid_svd_softmax"
+    HYBRID_SVD_CHORDAL = "hybrid_svd_chordal"
     SOFTMAX_QKNORM = "softmax_qknorm"
     CHORDAL_QKNORM = "chordal_qknorm"
     RANDOM_BASIS_NULL = "random_basis_null"
@@ -473,7 +475,9 @@ class SVDAttentionComponent(TorchComponent):
 
         if self.mode in (
             SVDAttentionMode.SPECTRAL_BASIS,
+            SVDAttentionMode.SPECTRAL_CHORDAL,
             SVDAttentionMode.HYBRID_SVD_SOFTMAX,
+            SVDAttentionMode.HYBRID_SVD_CHORDAL,
             SVDAttentionMode.RANDOM_BASIS_NULL,
         ):
             init_logit = math.log(max(config.spectral_alpha_init, 1e-4) / max(1.0 - config.spectral_alpha_init, 1e-4))
@@ -495,10 +499,11 @@ class SVDAttentionComponent(TorchComponent):
             SVDAttentionMode.POLAR_CHORDAL,
             SVDAttentionMode.PROCRUSTES_CROSS,
             SVDAttentionMode.HYBRID_SVD_SOFTMAX,
+            SVDAttentionMode.HYBRID_SVD_CHORDAL,
         ):
             if config.zero_init_gate:
                 gate_val = 0.0
-            elif self.mode == SVDAttentionMode.HYBRID_SVD_SOFTMAX:
+            elif self.mode in (SVDAttentionMode.HYBRID_SVD_SOFTMAX, SVDAttentionMode.HYBRID_SVD_CHORDAL):
                 w0 = min(max(float(config.hybrid_init_svd_weight), -0.95), 0.95)
                 gate_val = math.atanh(w0)
             elif self.mode == SVDAttentionMode.PROCRUSTES_CROSS and config.procrustes_anchor_tokens > 0:
@@ -507,7 +512,12 @@ class SVDAttentionComponent(TorchComponent):
                 gate_val = 0.5
             self.svd_gate = nn.Parameter(torch.full((1, self.num_heads, 1, 1), float(gate_val)))
 
-        if self.mode in (SVDAttentionMode.CHORDAL_QKNORM, SVDAttentionMode.POLAR_CHORDAL):
+        if self.mode in (
+            SVDAttentionMode.CHORDAL_QKNORM,
+            SVDAttentionMode.POLAR_CHORDAL,
+            SVDAttentionMode.SPECTRAL_CHORDAL,
+            SVDAttentionMode.HYBRID_SVD_CHORDAL,
+        ):
             self.chord_alpha = nn.Parameter(torch.ones(1, self.num_heads, 1, 1))
 
     # -------------------------------------------------------------------------
@@ -929,6 +939,19 @@ class SVDAttentionComponent(TorchComponent):
                     q, k, v, bool_mask, random_null=False
                 )
 
+        elif self.mode == SVDAttentionMode.SPECTRAL_CHORDAL:
+            # Pure O(S * d * r) linear-time sign-invariant SVD attention + unit-sphere chordal differential
+            with _fp32_guard(x.device):
+                v_hat = F.normalize(v.float(), dim=-1, eps=1e-6)
+                if self.config.causal and context is None:
+                    u_svd, singular_vals = self._spectral_basis_causal(q.float(), k.float(), v_hat, bool_mask)
+                else:
+                    u_svd, singular_vals = self._spectral_basis_bidirectional(
+                        q.float(), k.float(), v_hat, bool_mask, random_null=False
+                    )
+                ref_hat = v_hat if Nq == Nk else F.normalize(q.float(), dim=-1, eps=1e-6)
+                attn_out = (u_svd - self.chord_alpha.float() * ref_hat).to(x.dtype)
+
         elif self.mode == SVDAttentionMode.RANDOM_BASIS_NULL:
             attn_out, singular_vals = self._spectral_basis_bidirectional(
                 q, k, v, bool_mask, random_null=True
@@ -955,6 +978,21 @@ class SVDAttentionComponent(TorchComponent):
                 )
             w = torch.tanh(self.svd_gate.float()).to(sdpa_out.dtype)
             attn_out = sdpa_out + w * (svd_out - sdpa_out)
+
+        elif self.mode == SVDAttentionMode.HYBRID_SVD_CHORDAL:
+            with _fp32_guard(x.device):
+                v_hat = F.normalize(v.float(), dim=-1, eps=1e-6)
+                u_bar = self._sdpa(q.float(), k.float(), v_hat, bool_mask, causal=self.config.causal)
+                if self.config.causal and context is None:
+                    u_svd, singular_vals = self._spectral_basis_causal(q.float(), k.float(), v_hat, bool_mask)
+                else:
+                    u_svd, singular_vals = self._spectral_basis_bidirectional(
+                        q.float(), k.float(), v_hat, bool_mask, random_null=False
+                    )
+                w = torch.tanh(self.svd_gate.float())
+                u_mix = u_bar + w * (u_svd - u_bar)
+                ref_hat = v_hat if Nq == Nk else F.normalize(q.float(), dim=-1, eps=1e-6)
+                attn_out = (u_mix - self.chord_alpha.float() * ref_hat).to(x.dtype)
 
         else:
             raise ValueError(f"Unsupported SVDAttentionMode: {self.mode}")

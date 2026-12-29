@@ -48,10 +48,12 @@ from geofractal.router.components.transformer_component import (
 ALL_MODES = list(SVDAttentionMode)
 SVD_MODES = [
     SVDAttentionMode.SPECTRAL_BASIS,
+    SVDAttentionMode.SPECTRAL_CHORDAL,
     SVDAttentionMode.POLAR_SPECTRAL,
     SVDAttentionMode.POLAR_CHORDAL,
     SVDAttentionMode.PROCRUSTES_CROSS,
     SVDAttentionMode.HYBRID_SVD_SOFTMAX,
+    SVDAttentionMode.HYBRID_SVD_CHORDAL,
 ]
 
 
@@ -130,8 +132,10 @@ def test_degenerate_fp32_singular_values_finite(mode: SVDAttentionMode):
         SVDAttentionMode.POLAR_SPECTRAL,
         SVDAttentionMode.POLAR_CHORDAL,
         SVDAttentionMode.SPECTRAL_BASIS,
+        SVDAttentionMode.SPECTRAL_CHORDAL,
         SVDAttentionMode.PROCRUSTES_CROSS,
         SVDAttentionMode.HYBRID_SVD_SOFTMAX,
+        SVDAttentionMode.HYBRID_SVD_CHORDAL,
     ],
 )
 @pytest.mark.parametrize("seq_len,chunk_sz,t_cut", [(16, 32, 11), (72, 24, 35)])
@@ -488,22 +492,41 @@ def test_procrustes_anchored_recovers_random_head_rotation():
     )
 
 
-def test_wave2_smoke_benchmarks(tmp_path: Path):
-    """Run all 4 Wave 2 benchmark tasks in smoke mode via CLI."""
+def test_wave2_and_wave3_smoke_benchmarks(tmp_path: Path):
+    """Run all Wave 2 & Wave 3 benchmark tasks in smoke mode via CLI and verify hybrid_svd_chordal zero-birth."""
+    torch.manual_seed(67)
+    base = create_svd_attention(
+        "cbase", dim=64, num_heads=4, mode=SVDAttentionMode.CHORDAL_QKNORM, use_triton=False, tuple_output=False
+    )
+    hc = create_svd_attention(
+        "hchord", dim=64, num_heads=4, mode=SVDAttentionMode.HYBRID_SVD_CHORDAL,
+        svd_rank=8, zero_init_gate=True, use_triton=False, tuple_output=False
+    )
+    with torch.no_grad():
+        hc.q_proj.weight.copy_(base.q_proj.weight)
+        hc.k_proj.weight.copy_(base.k_proj.weight)
+        hc.v_proj.weight.copy_(base.v_proj.weight)
+        hc.out_proj.weight.copy_(base.out_proj.weight)
+        hc.out_proj.bias.copy_(base.out_proj.bias)
+    x = torch.randn(2, 24, 64)
+    assert float((base(x) - hc(x)).abs().max().item()) < 1e-6
+
     q_tasks = [
         {"task_id": "w2_smoke_lc", "type": "w2_long_context_r32_scaling", "params": {"smoke": True, "use_triton": False}},
         {"task_id": "w2_smoke_mqar", "type": "w2_mqar_rope_x_svd_crucible", "params": {"smoke": True}},
         {"task_id": "w2_smoke_bw", "type": "w2_bytelm_and_walker_shoehorns", "params": {"smoke": True}},
         {"task_id": "w2_smoke_proc", "type": "w2_procrustes_anchored_frame_alignment", "params": {"smoke": True}},
+        {"task_id": "w3_smoke_cmqar", "type": "w3_causal_mqar_rope_x_svd", "params": {"smoke": True}},
+        {"task_id": "w3_smoke_rcifar", "type": "w3_real_cifar10_rope_x_svd", "params": {"smoke": True}},
     ]
-    q_file = tmp_path / "w2_smoke_queue.json"
+    q_file = tmp_path / "w23_smoke_queue.json"
     q_file.write_text(json.dumps(q_tasks, indent=2), encoding="utf-8")
-    out_dir = tmp_path / "w2_runs"
+    out_dir = tmp_path / "w23_runs"
     rc = bench_cli_main(["--queue", str(q_file), "--output-dir", str(out_dir), "--no-hf"])
     assert rc == 0
     for t in q_tasks:
         rec = json.loads((out_dir / f"{t['task_id']}.json").read_text(encoding="utf-8"))
-        assert rec["status"] == "ok", f"Wave 2 task {t['task_id']} errored: {rec.get('error')}"
+        assert rec["status"] == "ok", f"Task {t['task_id']} errored: {rec.get('error')}"
         assert rec["output"]["passed"] is True
 
 
