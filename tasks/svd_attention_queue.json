@@ -97,5 +97,92 @@
         "hybrid_svd_softmax"
       ]
     }
+  },
+  {
+    "task_id": "06_w2_exact_r32_long_context_scaling",
+    "type": "w2_long_context_r32_scaling",
+    "enabled": true,
+    "description": "Wave 2: Single-launch exact full-rank r=32 Triton spectral_basis vs r=16 sketch, polar_spectral, polar_chordal, and softmax_qknorm across S=64..16384.",
+    "params": {
+      "smoke": false,
+      "use_triton": true,
+      "seed": 42
+    }
+  },
+  {
+    "task_id": "07_w2_vit_cifar10_polar_chordal_and_signed_svd",
+    "type": "b2_vit_cifar10_shoehorn",
+    "enabled": true,
+    "description": "Wave 2: 2-seed CIFAR-10 Patch-4 ViT testing polar_chordal fusion + fixed sign-invariant exact r=32 spectral_basis & hybrid_svd_softmax vs chordal_qknorm and softmax_qknorm + .safetensors upload.",
+    "params": {
+      "smoke": false,
+      "steps": 800,
+      "batch_size": 128,
+      "dim": 256,
+      "depth": 6,
+      "num_heads": 8,
+      "svd_rank": 32,
+      "block_size": 16,
+      "optimizer_kind": "normuon",
+      "seeds": [42, 43],
+      "modes": [
+        "softmax_qknorm",
+        "chordal_qknorm",
+        "polar_chordal",
+        "polar_spectral",
+        "spectral_basis",
+        "hybrid_svd_softmax"
+      ]
+    }
+  },
+  {
+    "task_id": "08_w2_mqar_rope_x_svd_crucible",
+    "type": "w2_mqar_rope_x_svd_crucible",
+    "enabled": true,
+    "description": "Wave 2: High-signal Multi-Query Associative Recall (24 simultaneous queries/seq, 600 steps) across 6 GeoFractal RoPE variants x 5 attention modes (incl. polar_chordal & signed exact r=32 spectral_basis).",
+    "params": {
+      "smoke": false,
+      "steps": 600,
+      "n_pairs": 24,
+      "rope_kinds": [
+        "rope",
+        "scaled_ntk",
+        "beatrix",
+        "cantor",
+        "sinusoidal",
+        "none"
+      ],
+      "modes": [
+        "softmax_qknorm",
+        "chordal_qknorm",
+        "polar_chordal",
+        "polar_spectral",
+        "spectral_basis"
+      ],
+      "seed": 42
+    }
+  },
+  {
+    "task_id": "09_w2_bytelm_and_walker_polar_chordal_signed_svd",
+    "type": "w2_bytelm_and_walker_shoehorns",
+    "enabled": true,
+    "description": "Wave 2: 1000-step Causal ByteLM (WikiText-103) and 800-step 3-Tower WalkerFusion Collective (CIFAR-10) testing polar_chordal, chordal_qknorm, polar_spectral, and fixed sign-invariant exact r=32 SVD + .safetensors upload.",
+    "params": {
+      "smoke": false,
+      "lm_steps": 1000,
+      "collective_steps": 800,
+      "seed": 42
+    }
+  },
+  {
+    "task_id": "10_w2_procrustes_anchored_frame_alignment",
+    "type": "w2_procrustes_anchored_frame_alignment",
+    "enabled": true,
+    "description": "Wave 2: Anchored Procrustes cross-attention (A=16 landmarks) recovering unknown per-sample O(16) rotations on unseen queries vs static softmax_qknorm and polar_chordal.",
+    "params": {
+      "smoke": false,
+      "steps": 400,
+      "seed": 42
+    }
   }
 ]

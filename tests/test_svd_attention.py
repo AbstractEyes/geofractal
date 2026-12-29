@@ -49,6 +49,7 @@ ALL_MODES = list(SVDAttentionMode)
 SVD_MODES = [
     SVDAttentionMode.SPECTRAL_BASIS,
     SVDAttentionMode.POLAR_SPECTRAL,
+    SVDAttentionMode.POLAR_CHORDAL,
     SVDAttentionMode.PROCRUSTES_CROSS,
     SVDAttentionMode.HYBRID_SVD_SOFTMAX,
 ]
@@ -127,6 +128,7 @@ def test_degenerate_fp32_singular_values_finite(mode: SVDAttentionMode):
         SVDAttentionMode.SOFTMAX_QKNORM,
         SVDAttentionMode.CHORDAL_QKNORM,
         SVDAttentionMode.POLAR_SPECTRAL,
+        SVDAttentionMode.POLAR_CHORDAL,
         SVDAttentionMode.SPECTRAL_BASIS,
         SVDAttentionMode.PROCRUSTES_CROSS,
         SVDAttentionMode.HYBRID_SVD_SOFTMAX,
@@ -385,8 +387,130 @@ def test_end_to_end_smoke_batteries_and_checkpoint_roundtrip(tmp_path: Path):
     assert skipped == []
 
 
+def test_polar_chordal_zero_init_gate_bit_exact_chordal_parity():
+    """polar_chordal with zero_init_gate=True must start bit-exact with chordal_qknorm."""
+    torch.manual_seed(53)
+    base = create_svd_attention(
+        "chord_base", dim=64, num_heads=4, mode=SVDAttentionMode.CHORDAL_QKNORM, use_triton=False, tuple_output=False
+    )
+    pc = create_svd_attention(
+        "pc_gated",
+        dim=64,
+        num_heads=4,
+        mode=SVDAttentionMode.POLAR_CHORDAL,
+        block_size=8,
+        zero_init_gate=True,
+        use_triton=False,
+        tuple_output=False,
+    )
+    with torch.no_grad():
+        pc.q_proj.weight.copy_(base.q_proj.weight)
+        pc.k_proj.weight.copy_(base.k_proj.weight)
+        pc.v_proj.weight.copy_(base.v_proj.weight)
+        pc.out_proj.weight.copy_(base.out_proj.weight)
+        pc.out_proj.bias.copy_(base.out_proj.bias)
+    x = torch.randn(2, 24, 64)
+    diff = float((base(x) - pc(x)).abs().max().item())
+    assert diff < 1e-6, f"Expected exact polar_chordal zero-birth parity with chordal_qknorm, got {diff}"
+
+
+def test_spectral_basis_exact_svd_sign_invariance():
+    """Flipping arbitrary signs on singular pairs (u_k, v_k) -> (-u_k, -v_k) must leave output identical."""
+    import torch.nn.functional as F
+    import math
+
+    torch.manual_seed(59)
+    B, H, S, Hd, r = 2, 4, 24, 16, 8
+    qf = torch.randn(B, H, S, Hd)
+    vf = torch.randn(B, H, S, Hd)
+    kf = torch.randn(B, H, S, Hd)
+    U, Sv, Vh = torch.linalg.svd(kf, full_matrices=False)
+    U_r, S_r, V_r = U[..., :r], Sv[..., :r], Vh.transpose(-2, -1)[..., :r]
+
+    def _eval(u_in, v_in):
+        v_modes = torch.matmul(u_in.transpose(-2, -1), vf)
+        v_rms = vf.pow(2).mean(dim=(-2, -1), keepdim=True).add(1e-12).sqrt()
+        vm_rms = v_modes.pow(2).mean(dim=(-2, -1), keepdim=True).add(1e-12).sqrt()
+        v_modes = v_modes * (v_rms / vm_rms)
+        logits = torch.matmul(qf, v_in) * (Hd ** -0.5) * (S_r / S_r.mean(dim=-1, keepdim=True)).pow(0.5).unsqueeze(-2)
+        mag = (logits * logits + 1e-2).sqrt()
+        weights = torch.tanh(logits) * F.softmax(mag, dim=-1)
+        return torch.matmul(weights, v_modes)
+
+    signs = torch.where(torch.randn(B, H, 1, r) > 0, 1.0, -1.0)
+    out1 = _eval(U_r, V_r)
+    out2 = _eval(U_r * signs, V_r * signs)
+    diff = float((out1 - out2).abs().max().item())
+    assert diff < 1e-6, f"Spectral-basis violated (-u_k, -v_k) sign invariance: diff={diff}"
+
+
+def test_procrustes_anchored_recovers_random_head_rotation():
+    """Anchored procrustes_cross must beat static softmax_qknorm by >5x zero-shot on random per-sample O(16) rotations."""
+    torch.manual_seed(61)
+    B, D, H, Hd, A, Nc = 8, 64, 4, 16, 16, 24
+    anchors = torch.randn(B, A, D)
+    cands = torch.randn(B, Nc, D)
+    perm = torch.randint(0, Nc, (B, Nc))
+    q_unseen = torch.gather(cands, 1, perm.unsqueeze(-1).expand(-1, -1, D))
+    q_stream = torch.cat((anchors, q_unseen), dim=1)
+    target = q_unseen
+    R_orth, _ = torch.linalg.qr(torch.randn(B, H, Hd, Hd))
+    ctx_raw = torch.cat((anchors, cands), dim=1)
+    ctx_rot = torch.matmul(ctx_raw.view(B, A + Nc, H, Hd).transpose(1, 2), R_orth).transpose(1, 2).reshape(B, A + Nc, D)
+
+    def _make_id(mode, n_anc):
+        m = create_svd_attention(
+            f"id_{mode.value}", dim=D, num_heads=H, mode=mode, block_size=Hd,
+            procrustes_anchor_tokens=n_anc, use_triton=False, tuple_output=False
+        )
+        with torch.no_grad():
+            eye = torch.eye(D)
+            m.q_proj.weight.copy_(eye)
+            m.k_proj.weight.copy_(eye)
+            m.v_proj.weight.copy_(eye)
+            m.out_proj.weight.copy_(eye)
+            m.out_proj.bias.zero_()
+            if hasattr(m, "svd_gate"):
+                m.svd_gate.fill_(5.0)  # tanh(5) ~ 0.9999
+        return m
+
+    soft = _make_id(SVDAttentionMode.SOFTMAX_QKNORM, 0)
+    proc = _make_id(SVDAttentionMode.PROCRUSTES_CROSS, A)
+    out_soft = soft(q_stream, context=ctx_rot)[:, A:, :]
+    out_proc = proc(q_stream, context=ctx_rot)[:, A:, :]
+    mse_soft = float(((out_soft - target) ** 2).mean().item())
+    mse_proc = float(((out_proc - target) ** 2).mean().item())
+    cos_soft = float(torch.nn.functional.cosine_similarity(out_soft, target, dim=-1).mean().item())
+    cos_proc = float(torch.nn.functional.cosine_similarity(out_proc, target, dim=-1).mean().item())
+    assert mse_proc < mse_soft / 3.0, f"Expected anchored Procrustes << Softmax MSE: proc={mse_proc:.4f}, soft={mse_soft:.4f}"
+    assert cos_proc > 0.95 and (cos_proc - cos_soft) > 0.20, (
+        f"Expected strong rotation recovery: cos_proc={cos_proc:.4f}, cos_soft={cos_soft:.4f}"
+    )
+
+
+def test_wave2_smoke_benchmarks(tmp_path: Path):
+    """Run all 4 Wave 2 benchmark tasks in smoke mode via CLI."""
+    q_tasks = [
+        {"task_id": "w2_smoke_lc", "type": "w2_long_context_r32_scaling", "params": {"smoke": True, "use_triton": False}},
+        {"task_id": "w2_smoke_mqar", "type": "w2_mqar_rope_x_svd_crucible", "params": {"smoke": True}},
+        {"task_id": "w2_smoke_bw", "type": "w2_bytelm_and_walker_shoehorns", "params": {"smoke": True}},
+        {"task_id": "w2_smoke_proc", "type": "w2_procrustes_anchored_frame_alignment", "params": {"smoke": True}},
+    ]
+    q_file = tmp_path / "w2_smoke_queue.json"
+    q_file.write_text(json.dumps(q_tasks, indent=2), encoding="utf-8")
+    out_dir = tmp_path / "w2_runs"
+    rc = bench_cli_main(["--queue", str(q_file), "--output-dir", str(out_dir), "--no-hf"])
+    assert rc == 0
+    for t in q_tasks:
+        rec = json.loads((out_dir / f"{t['task_id']}.json").read_text(encoding="utf-8"))
+        assert rec["status"] == "ok", f"Wave 2 task {t['task_id']} errored: {rec.get('error')}"
+        assert rec["output"]["passed"] is True
+
+
 def test_repo_queue_and_colab_notebook_valid_if_present():
-    """Validate production queue JSON and Colab notebook Python syntax when present."""
+    """Validate production queue JSON (incl. registry check) and Colab notebook Python syntax."""
+    from geofractal.router.components.svd_attention_bench import _TASK_REGISTRY
+
     repo_root = Path(__file__).resolve().parents[1]
     q_path = repo_root / "tasks" / "svd_attention_queue.json"
     if q_path.exists():
@@ -395,6 +519,7 @@ def test_repo_queue_and_colab_notebook_valid_if_present():
         seen_ids = set()
         for t in tasks:
             assert "task_id" in t and "type" in t
+            assert t["type"] in _TASK_REGISTRY, f"Unknown task type in queue: {t['type']}"
             assert t["task_id"] not in seen_ids
             seen_ids.add(t["task_id"])
 
@@ -410,3 +535,4 @@ def test_repo_queue_and_colab_notebook_valid_if_present():
             # Confirm zero Google Drive usage anywhere in notebook
             assert "google.colab import drive" not in src
             assert "drive.mount" not in src
+

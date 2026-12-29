@@ -864,6 +864,9 @@ def run_b2_vit_cifar10_shoehorn(
     dim: int = 256,
     depth: int = 6,
     num_heads: int = 8,
+    svd_rank: int = 16,
+    block_size: int = 16,
+    zero_init_gate: bool = False,
     optimizer_kind: str = "normuon",
     seeds: Sequence[int] = (42,),
     modes: Sequence[str] = (
@@ -879,7 +882,7 @@ def run_b2_vit_cifar10_shoehorn(
     hf_sync: Optional[SVDAttentionHFSync] = None,
     task_id: str = "b2_vit_cifar10_shoehorn",
 ) -> Dict[str, Any]:
-    """Shoehorn all 7 attention modes into Patch-4 ViT on CIFAR-10 and save `.safetensors`."""
+    """Shoehorn all attention modes into Patch-4 ViT on CIFAR-10 and save `.safetensors`."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tier, dev_name, _ = detect_gpu_tier()
     if smoke:
@@ -888,7 +891,7 @@ def run_b2_vit_cifar10_shoehorn(
         dim = 64
         depth = 2
         num_heads = 4
-        modes = ("softmax_qknorm", "spectral_basis", "polar_spectral", "procrustes_cross", "random_basis_null")
+        modes = ("softmax_qknorm", "spectral_basis", "polar_spectral", "polar_chordal", "random_basis_null")
 
     x_tr, y_tr, x_va, y_va, ds_tag = _load_cifar10_tensors(device, smoke=smoke)
     N_tr = x_tr.shape[0]
@@ -901,12 +904,12 @@ def run_b2_vit_cifar10_shoehorn(
             replaced = shoehorn_svd_attention(
                 model,
                 mode=mode_str,
-                svd_rank=min(16, dim // num_heads),
-                block_size=min(16, dim // num_heads),
+                svd_rank=min(svd_rank, dim // num_heads),
+                block_size=min(block_size, dim // num_heads),
                 causal=False,
                 use_triton=True,
                 qk_norm=True,
-                zero_init_gate=False,
+                zero_init_gate=zero_init_gate,
             )
             opt = _make_optimizer(model, optimizer_kind, lr=4e-3, adamw_lr=1e-3, wd=0.05)
             sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(steps, 1))
@@ -1449,6 +1452,529 @@ def run_b4_known_good_system_shoehorns(
 
 
 # =============================================================================
+# WAVE 2: EXACT R=32 LONG-CONTEXT SCALING, MQAR CRUCIBLE, POLAR-CHORDAL & PROCRUSTES
+# =============================================================================
+
+
+def run_w2_long_context_r32_scaling(
+    *,
+    smoke: bool = False,
+    use_triton: bool = True,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Compare single-launch exact `r=32` Triton `spectral_basis` vs `r=16` sketch, `softmax_qknorm`,
+    `polar_spectral`, and `polar_chordal` across `S = 64..16384` (adaptive batch for VRAM safety).
+    """
+    seed_all(seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tier, dev_name, vram_gb = detect_gpu_tier()
+
+    if smoke:
+        configs = [(64, 2), (128, 2)]
+        D_t, H_t = 128, 4  # head_dim = 32
+    elif vram_gb >= 60.0:
+        configs = [
+            (64, 8), (128, 8), (256, 8), (512, 8), (1024, 8),
+            (2048, 8), (4096, 8), (8192, 4), (16384, 2),
+        ]
+        D_t, H_t = 256, 8  # head_dim = 32 (exact Triton N=32 sweet spot!)
+    elif vram_gb >= 35.0:
+        configs = [
+            (64, 8), (128, 8), (256, 8), (512, 8), (1024, 8),
+            (2048, 8), (4096, 4), (8192, 2),
+        ]
+        D_t, H_t = 256, 8
+    else:
+        configs = [(64, 4), (128, 4), (256, 4), (512, 4), (1024, 4), (2048, 2)]
+        D_t, H_t = 256, 8
+
+    arms = [
+        ("softmax_qknorm", SVDAttentionMode.SOFTMAX_QKNORM, 32, 16),
+        ("chordal_qknorm", SVDAttentionMode.CHORDAL_QKNORM, 32, 16),
+        ("polar_spectral_b16", SVDAttentionMode.POLAR_SPECTRAL, 32, 16),
+        ("polar_chordal_b16", SVDAttentionMode.POLAR_CHORDAL, 32, 16),
+        ("spectral_basis_r16_sketch", SVDAttentionMode.SPECTRAL_BASIS, 16, 16),
+        ("spectral_basis_r32_exact", SVDAttentionMode.SPECTRAL_BASIS, 32, 32),
+        ("hybrid_svd_r32_exact", SVDAttentionMode.HYBRID_SVD_SOFTMAX, 32, 32),
+    ]
+
+    rows = []
+    for S_len, B_t in configs:
+        row: Dict[str, Any] = {"seq_len": S_len, "batch": B_t, "dim": D_t, "heads": H_t, "head_dim": D_t // H_t}
+        for arm_name, mode, rank, blk in arms:
+            try:
+                mod = create_svd_attention(
+                    f"lc_{arm_name}",
+                    dim=D_t,
+                    num_heads=H_t,
+                    mode=mode,
+                    svd_rank=min(rank, D_t // H_t),
+                    block_size=min(blk, D_t // H_t),
+                    use_triton=use_triton,
+                    tuple_output=False,
+                ).to(device)
+                xt = torch.randn((B_t, S_len, D_t), device=device, dtype=torch.float32)
+
+                def _step():
+                    mod.zero_grad(set_to_none=True)
+                    xi = xt.detach().requires_grad_(True)
+                    y = mod(xi)
+                    y.pow(2).mean().backward()
+
+                ms, peak_gb = _time_fn_ms(_step, device, warmup=2 if smoke else 3, iters=3 if smoke else 8)
+                row[f"{arm_name}_fb_ms"] = ms
+                row[f"{arm_name}_vram_gb"] = peak_gb
+                del mod, xt
+            except torch.cuda.OutOfMemoryError:
+                row[f"{arm_name}_fb_ms"] = None
+                row[f"{arm_name}_vram_gb"] = "OOM"
+            cleanup_gpu()
+
+        base_ms = row.get("softmax_qknorm_fb_ms")
+        r32_ms = row.get("spectral_basis_r32_exact_fb_ms")
+        r16_ms = row.get("spectral_basis_r16_sketch_fb_ms")
+        if base_ms and r32_ms:
+            row["speedup_r32_vs_softmax"] = round(base_ms / r32_ms, 3)
+        if base_ms and r16_ms:
+            row["speedup_r16_vs_softmax"] = round(base_ms / r16_ms, 3)
+        rows.append(row)
+
+    return {
+        "passed": len(rows) > 0,
+        "gpu_tier": tier,
+        "device_name": dev_name,
+        "vram_gb": vram_gb,
+        "has_triton_svd": _HAS_TRITON_SVD,
+        "seq_scaling_rows": rows,
+    }
+
+
+class _MQARNet(nn.Module):
+    """Multi-Query Associative Recall network: 24-32 simultaneous queries per sequence for sharp grokking."""
+
+    def __init__(self, vocab_size: int, dim: int, depth: int, num_heads: int, seq_len: int, rope_kind: str):
+        super().__init__()
+        self.emb = nn.Embedding(vocab_size, dim)
+        self.rope = _build_rope_variant(rope_kind, dim // num_heads, seq_len)
+        cfg = TransformerConfig(
+            dim=dim,
+            num_heads=num_heads,
+            depth=depth,
+            ffn_mult=2.5,
+            variant=TransformerVariant.PRENORM,
+            activation=ActivationType.SWIGLU,
+            dropout=0.0,
+        )
+        self.encoder = Transformer("mqar_tf", cfg)
+        self.head = nn.Linear(dim, vocab_size)
+
+    def forward(self, x: Tensor, n_queries: int) -> Tensor:
+        h, _ = self.encoder(self.emb(x), rope=self.rope)
+        return self.head(h[:, -n_queries:, :])
+
+
+def _sample_mqar_batch(
+    B: int, n_pairs: int, num_keys: int, num_vals: int, device: torch.device, gen: torch.Generator
+) -> Tuple[Tensor, Tensor]:
+    """Build `[k_0, v_0, ..., k_{M-1}, v_{M-1}, q_0, ..., q_{M-1}]` with M unique keys & M queries.
+
+    Each query `q_j` is a random permutation of the context keys; targets are their exact paired values.
+    Gives `M` supervised induction targets per sequence (`24x-32x` denser gradient than single-query recall).
+    """
+    # Unique keys per sample via argsort of random scores (fast on GPU & CPU!)
+    scores_k = torch.rand((B, num_keys), generator=gen, device=device)
+    keys = scores_k.argsort(dim=-1)[:, :n_pairs]  # (B, M), strictly unique per row!
+    vals = torch.randint(num_keys, num_keys + num_vals, (B, n_pairs), generator=gen, device=device)
+
+    # Query permutation of the M context pairs
+    scores_q = torch.rand((B, n_pairs), generator=gen, device=device)
+    perm = scores_q.argsort(dim=-1)
+    q_keys = torch.gather(keys, 1, perm)
+    targets = torch.gather(vals, 1, perm)
+
+    seq = torch.empty((B, 3 * n_pairs), device=device, dtype=torch.long)
+    seq[:, 0 : 2 * n_pairs : 2] = keys
+    seq[:, 1 : 2 * n_pairs : 2] = vals
+    seq[:, 2 * n_pairs :] = q_keys
+    return seq, targets
+
+
+def run_w2_mqar_rope_x_svd_crucible(
+    *,
+    smoke: bool = False,
+    steps: int = 600,
+    n_pairs: int = 24,
+    rope_kinds: Sequence[str] = ("rope", "scaled_ntk", "beatrix", "cantor", "sinusoidal", "none"),
+    modes: Sequence[str] = ("softmax_qknorm", "chordal_qknorm", "polar_chordal", "polar_spectral", "spectral_basis"),
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """High-signal Multi-Query Associative Recall (MQAR) RoPE x SVD Attention crucible."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tier, dev_name, _ = detect_gpu_tier()
+    if smoke:
+        steps = 8
+        n_pairs = 8
+        rope_kinds = ("rope", "beatrix", "none")
+        modes = ("softmax_qknorm", "polar_chordal", "spectral_basis")
+
+    num_keys = max(64, n_pairs * 2)
+    num_vals = 32
+    vocab = num_keys + num_vals
+    seq_len = 3 * n_pairs
+    dim, depth, heads = (64, 2, 4) if smoke else (128, 3, 4)  # head_dim = 32 -> exact Triton r=32!
+    B = 32 if smoke else 64
+    rows = []
+
+    for rk in rope_kinds:
+        for mode_str in modes:
+            seed_all(seed)
+            model = _MQARNet(vocab, dim, depth, heads, seq_len, rk).to(device)
+            shoehorn_svd_attention(
+                model,
+                mode=mode_str,
+                svd_rank=min(32, dim // heads),
+                block_size=min(16, dim // heads),
+                causal=False,
+            )
+            opt = _make_optimizer(model, "normuon", lr=4e-3, adamw_lr=2e-3, wd=0.01)
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(steps, 1))
+            gen_tr = torch.Generator(device=device).manual_seed(seed + 17)
+            gen_va = torch.Generator(device=device).manual_seed(seed + 8888)
+            nonfinite = 0
+            step_times = []
+
+            model.train()
+            for _ in range(steps):
+                xs, yt = _sample_mqar_batch(B, n_pairs, num_keys, num_vals, device, gen_tr)
+                t0 = time.perf_counter()
+                opt.zero_grad(set_to_none=True)
+                logits = model(xs, n_pairs)
+                loss = F.cross_entropy(logits.reshape(-1, vocab), yt.reshape(-1))
+                if not torch.isfinite(loss):
+                    nonfinite += 1
+                    continue
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+                sched.step()
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                step_times.append((time.perf_counter() - t0) * 1000.0)
+
+            model.eval()
+            correct, total = 0, 0
+            with torch.no_grad():
+                for _ in range(4 if smoke else 16):
+                    xv, yv = _sample_mqar_batch(B, n_pairs, num_keys, num_vals, device, gen_va)
+                    pred = model(xv, n_pairs).argmax(dim=-1)
+                    correct += int((pred == yv).sum().item())
+                    total += yv.numel()
+            acc = round(100.0 * correct / max(total, 1), 2)
+            rows.append({
+                "rope": rk,
+                "mode": mode_str,
+                "n_pairs": n_pairs,
+                "seq_len": seq_len,
+                "mqar_acc": acc,
+                "chance_acc": round(100.0 / num_vals, 2),
+                "step_ms_median": round(float(statistics.median(step_times)), 3) if step_times else 0.0,
+                "nonfinite_steps": nonfinite,
+            })
+            del model, opt, sched
+            cleanup_gpu()
+
+    return {
+        "passed": all(r["nonfinite_steps"] == 0 for r in rows),
+        "gpu_tier": tier,
+        "device_name": dev_name,
+        "rows": rows,
+    }
+
+
+def run_w2_bytelm_and_walker_shoehorns(
+    *,
+    smoke: bool = False,
+    lm_steps: int = 1000,
+    collective_steps: int = 800,
+    seed: int = 42,
+    ckpt_root: Optional[str] = None,
+    hf_sync: Optional[SVDAttentionHFSync] = None,
+    task_id: str = "w2_bytelm_and_walker_shoehorns",
+) -> Dict[str, Any]:
+    """Wave 2 shoehorn head-to-head on Causal ByteLM (WikiText-103) and 3-Tower Walker Collective (CIFAR-10)
+    evaluating `polar_chordal`, `chordal_qknorm`, `polar_spectral`, and fixed sign-invariant exact `r=32` SVD.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tier, dev_name, _ = detect_gpu_tier()
+    if smoke:
+        lm_steps = 8
+        collective_steps = 8
+
+    modes = (
+        ("softmax_qknorm", "polar_chordal", "spectral_basis")
+        if smoke
+        else ("softmax_qknorm", "chordal_qknorm", "polar_chordal", "polar_spectral", "spectral_basis", "hybrid_svd_softmax")
+    )
+
+    # 1. Strictly Causal ByteLM on WikiText-103
+    tr_b, va_b, lm_tag = _load_wikitext_bytes(smoke=smoke)
+    S_lm = 64 if smoke else 256
+    B_lm = 8 if smoke else 32
+    dim_lm, depth_lm, heads_lm = (64, 2, 4) if smoke else (256, 6, 8)
+    lm_rows = []
+    for mode_str in modes:
+        seed_all(seed)
+        model = _CausalByteLM(256, dim_lm, depth_lm, heads_lm, S_lm, rope_kind="rope").to(device)
+        shoehorn_svd_attention(
+            model,
+            mode=mode_str,
+            svd_rank=min(32, dim_lm // heads_lm),
+            block_size=min(16, dim_lm // heads_lm),
+            causal=True,
+            causal_chunk_size=32 if smoke else 64,
+        )
+        opt = _make_optimizer(model, "normuon", lr=3e-3, adamw_lr=8e-4, wd=0.05)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(lm_steps, 1))
+        gen = torch.Generator().manual_seed(seed + 501)
+        max_start = tr_b.numel() - S_lm - 1
+        nonfinite, times = 0, []
+        model.train()
+        for _ in range(lm_steps):
+            starts = torch.randint(0, max_start, (B_lm,), generator=gen)
+            batch = torch.stack([tr_b[s : s + S_lm + 1] for s in starts]).long().to(device)
+            t0 = time.perf_counter()
+            opt.zero_grad(set_to_none=True)
+            loss = F.cross_entropy(model(batch[:, :-1]).reshape(-1, 256), batch[:, 1:].reshape(-1))
+            if not torch.isfinite(loss):
+                nonfinite += 1
+                continue
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            times.append((time.perf_counter() - t0) * 1000.0)
+
+        model.eval()
+        va_losses, feats = [], []
+        with torch.no_grad():
+            n_vb = 4 if smoke else 16
+            v_starts = torch.linspace(0, max(1, va_b.numel() - S_lm - 1), n_vb * B_lm).long()
+            for bi in range(n_vb):
+                bs = v_starts[bi * B_lm : (bi + 1) * B_lm]
+                vb = torch.stack([va_b[s : s + S_lm + 1] for s in bs]).long().to(device)
+                lg, h = model(vb[:, :-1], return_feat=True)
+                va_losses.append(float(F.cross_entropy(lg.reshape(-1, 256), vb[:, 1:].reshape(-1)).item()))
+                if bi == 0:
+                    feats.append(h.reshape(-1, h.shape[-1]).cpu())
+        val_bpb = round(sum(va_losses) / len(va_losses) / math.log(2.0), 5)
+        erank = round(compute_erank(feats[0]), 2)
+        arm = f"w2_bytelm_{mode_str}_s{seed}"
+        ckpt_info = None
+        if ckpt_root is not None:
+            cdir = os.path.join(ckpt_root, task_id, arm)
+            ckpt_info = save_checkpoint_safetensors(model, cdir, {"track": "w2_bytelm", "mode": mode_str, "val_bpb": val_bpb, "erank": erank, "steps": lm_steps})
+            if hf_sync is not None and hf_sync.enabled and (not smoke):
+                ckpt_info["hf_path"] = hf_sync.upload_checkpoint_dir(cdir, task_id, arm)
+        lm_rows.append({
+            "arm": arm, "mode": mode_str, "dataset": lm_tag, "val_bpb": val_bpb, "erank": erank,
+            "step_ms_median": round(float(statistics.median(times)), 3) if times else 0.0,
+            "nonfinite_steps": nonfinite, "checkpoint": ckpt_info,
+        })
+        del model, opt, sched
+        cleanup_gpu()
+
+    # 2. 3-Tower GeoFractal Collective + WalkerFusion('shiva') on CIFAR-10
+    x_tr, y_tr, x_va, y_va, ds_tag = _load_cifar10_tensors(device, smoke=smoke)
+    B_c = 32 if smoke else 128
+    collective_rows = []
+    for mode_str in modes:
+        seed_all(seed)
+        dim_c, depth_c, heads_c = (64, 2, 4) if smoke else (192, 3, 6)  # head_dim = 32!
+        model = _MultiTowerWalkerCollective(dim=dim_c, depth=depth_c, num_heads=heads_c).to(device)
+        rep = shoehorn_svd_attention(
+            model, mode=mode_str, svd_rank=min(32, dim_c // heads_c), block_size=min(16, dim_c // heads_c), causal=False
+        )
+        opt = _make_optimizer(model, "normuon", lr=4e-3, adamw_lr=1e-3, wd=0.05)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(collective_steps, 1))
+        gen = torch.Generator(device=device).manual_seed(seed + 602)
+        nonfinite, times = 0, []
+        model.train()
+        for _ in range(collective_steps):
+            idx = torch.randint(0, x_tr.shape[0], (B_c,), generator=gen, device=device)
+            t0 = time.perf_counter()
+            opt.zero_grad(set_to_none=True)
+            loss = F.cross_entropy(model(x_tr[idx]), y_tr[idx])
+            if not torch.isfinite(loss):
+                nonfinite += 1
+                continue
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            times.append((time.perf_counter() - t0) * 1000.0)
+        model.eval()
+        correct, feats = 0, []
+        with torch.no_grad():
+            for i in range(0, x_va.shape[0], 256):
+                lg, ft = model(x_va[i : i + 256], return_feat=True)
+                correct += int((lg.argmax(dim=-1) == y_va[i : i + 256]).sum().item())
+                if len(feats) < 4:
+                    feats.append(ft.cpu())
+        val_acc = round(100.0 * correct / max(x_va.shape[0], 1), 2)
+        erank = round(compute_erank(torch.cat(feats, dim=0)), 2)
+        arm = f"w2_walker_{mode_str}_s{seed}"
+        ckpt_info = None
+        if ckpt_root is not None:
+            cdir = os.path.join(ckpt_root, task_id, arm)
+            ckpt_info = save_checkpoint_safetensors(model, cdir, {"track": "w2_walker", "mode": mode_str, "val_acc": val_acc, "erank": erank, "steps": collective_steps})
+            if hf_sync is not None and hf_sync.enabled and (not smoke):
+                ckpt_info["hf_path"] = hf_sync.upload_checkpoint_dir(cdir, task_id, arm)
+        collective_rows.append({
+            "arm": arm, "mode": mode_str, "replaced_layers": len(rep), "val_acc": val_acc, "erank": erank,
+            "step_ms_median": round(float(statistics.median(times)), 3) if times else 0.0,
+            "nonfinite_steps": nonfinite, "checkpoint": ckpt_info,
+        })
+        del model, opt, sched
+        cleanup_gpu()
+
+    return {
+        "passed": all(r["nonfinite_steps"] == 0 for r in lm_rows) and all(r["nonfinite_steps"] == 0 for r in collective_rows),
+        "gpu_tier": tier,
+        "device_name": dev_name,
+        "bytelm_rows": lm_rows,
+        "walker_collective_rows": collective_rows,
+    }
+
+
+def run_w2_procrustes_anchored_frame_alignment(
+    *,
+    smoke: bool = False,
+    steps: int = 400,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Cross-attention frame alignment with per-sample random `O(16)` rotations and `A=16` shared anchors.
+
+    Evaluates whether anchored `procrustes_cross` recovers unknown per-sample frame rotations before SDPA
+    on unseen query tokens, where static linear `softmax_qknorm` hits an information-theoretic wall.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tier, dev_name, _ = detect_gpu_tier()
+    if smoke:
+        steps = 8
+
+    D, H, Hd = 64, 4, 16
+    A_tok = 16
+    N_cand = 24 if smoke else 32
+    B = 16 if smoke else 64
+
+    def _make_batch(gen: torch.Generator):
+        # Shared unrotated anchors (B, A, D) + candidate bank (B, N_cand, D)
+        anchors = torch.randn((B, A_tok, D), generator=gen, device=device)
+        cands = torch.randn((B, N_cand, D), generator=gen, device=device)
+        # Queries select random candidates with light noise
+        perm = torch.randint(0, N_cand, (B, N_cand), generator=gen, device=device)
+        q_unseen = torch.gather(cands, 1, perm.unsqueeze(-1).expand(-1, -1, D)) + 0.1 * torch.randn((B, N_cand, D), generator=gen, device=device)
+        q_stream = torch.cat((anchors, q_unseen), dim=1)  # (B, A + N_cand, D)
+        target = torch.gather(cands, 1, perm.unsqueeze(-1).expand(-1, -1, D))  # (B, N_cand, D)
+
+        # Rotate context stream [anchors, cands] by an independent random per-sample, per-head O(16) matrix!
+        R_raw = torch.randn((B, H, Hd, Hd), generator=gen, device=device)
+        R_orth, _ = torch.linalg.qr(R_raw)
+        ctx_raw = torch.cat((anchors, cands), dim=1)  # (B, A + N_cand, D)
+        ctx_rot = torch.matmul(ctx_raw.view(B, A_tok + N_cand, H, Hd).transpose(1, 2), R_orth).transpose(1, 2).reshape(B, A_tok + N_cand, D)
+        return q_stream, ctx_rot, target
+
+    arm_specs = [
+        ("softmax_qknorm", SVDAttentionMode.SOFTMAX_QKNORM, 0, False),
+        ("polar_chordal", SVDAttentionMode.POLAR_CHORDAL, 0, False),
+        ("procrustes_anchored_id_init", SVDAttentionMode.PROCRUSTES_CROSS, A_tok, True),
+        ("procrustes_anchored_learned", SVDAttentionMode.PROCRUSTES_CROSS, A_tok, False),
+    ]
+    rows = []
+    for arm_name, mode, n_anc, id_init in arm_specs:
+        seed_all(seed)
+        attn = create_svd_attention(
+            f"anc_{arm_name}",
+            dim=D,
+            num_heads=H,
+            mode=mode,
+            svd_rank=Hd,
+            block_size=Hd,
+            causal=False,
+            procrustes_anchor_tokens=n_anc,
+            tuple_output=False,
+        ).to(device)
+        if id_init:
+            with torch.no_grad():
+                eye = torch.eye(D, device=device)
+                attn.q_proj.weight.copy_(eye)
+                attn.k_proj.weight.copy_(eye)
+                attn.v_proj.weight.copy_(eye)
+                attn.out_proj.weight.copy_(eye)
+                if attn.out_proj.bias is not None:
+                    attn.out_proj.bias.zero_()
+
+        opt = torch.optim.AdamW(attn.parameters(), lr=2e-3, weight_decay=0.0)
+        gen_tr = torch.Generator(device=device).manual_seed(seed + 707)
+        gen_va = torch.Generator(device=device).manual_seed(seed + 9099)
+        nonfinite, times = 0, []
+
+        # Measure zero-shot (step 0) MSE first
+        attn.eval()
+        with torch.no_grad():
+            qs0, cr0, tg0 = _make_batch(gen_va)
+            p0 = attn(qs0, context=cr0)[:, A_tok:, :]
+            zs_mse = round(float(F.mse_loss(p0, tg0).item()), 5)
+
+        attn.train()
+        for _ in range(steps):
+            qs, cr, tg = _make_batch(gen_tr)
+            t0 = time.perf_counter()
+            opt.zero_grad(set_to_none=True)
+            pred = attn(qs, context=cr)[:, A_tok:, :]
+            loss = F.mse_loss(pred, tg)
+            if not torch.isfinite(loss):
+                nonfinite += 1
+                continue
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(attn.parameters(), 1.0)
+            opt.step()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            times.append((time.perf_counter() - t0) * 1000.0)
+
+        attn.eval()
+        va_mses = []
+        with torch.no_grad():
+            for _ in range(8):
+                qs, cr, tg = _make_batch(gen_va)
+                pred = attn(qs, context=cr)[:, A_tok:, :]
+                va_mses.append(float(F.mse_loss(pred, tg).item()))
+        rows.append({
+            "arm": arm_name,
+            "mode": mode.value,
+            "anchor_tokens": n_anc,
+            "zeroshot_mse": zs_mse,
+            "val_mse_unseen_queries": round(sum(va_mses) / len(va_mses), 5),
+            "step_ms_median": round(float(statistics.median(times)), 3) if times else 0.0,
+            "nonfinite_steps": nonfinite,
+        })
+        del attn, opt
+        cleanup_gpu()
+
+    return {
+        "passed": all(r["nonfinite_steps"] == 0 for r in rows),
+        "gpu_tier": tier,
+        "device_name": dev_name,
+        "rows": rows,
+    }
+
+
+# =============================================================================
 # FAULT-ISOLATED TASK QUEUE & COLAB POLLING ENGINE
 # =============================================================================
 
@@ -1457,6 +1983,10 @@ _TASK_REGISTRY: Dict[str, Callable[..., Dict[str, Any]]] = {
     "b2_vit_cifar10_shoehorn": run_b2_vit_cifar10_shoehorn,
     "b3_rope_x_svd_crucible": run_b3_rope_x_svd_crucible,
     "b4_known_good_system_shoehorns": run_b4_known_good_system_shoehorns,
+    "w2_long_context_r32_scaling": run_w2_long_context_r32_scaling,
+    "w2_mqar_rope_x_svd_crucible": run_w2_mqar_rope_x_svd_crucible,
+    "w2_bytelm_and_walker_shoehorns": run_w2_bytelm_and_walker_shoehorns,
+    "w2_procrustes_anchored_frame_alignment": run_w2_procrustes_anchored_frame_alignment,
 }
 
 
@@ -1478,7 +2008,12 @@ def run_svd_attention_task(
 
     os.makedirs(output_dir, exist_ok=True)
     ckpt_root = os.path.join(output_dir, "checkpoints")
-    if ttype in ("b2_vit_cifar10_shoehorn", "b3_rope_x_svd_crucible", "b4_known_good_system_shoehorns"):
+    if ttype in (
+        "b2_vit_cifar10_shoehorn",
+        "b3_rope_x_svd_crucible",
+        "b4_known_good_system_shoehorns",
+        "w2_bytelm_and_walker_shoehorns",
+    ):
         params.setdefault("ckpt_root", ckpt_root)
         params.setdefault("hf_sync", hf_sync)
         params.setdefault("task_id", task_id)

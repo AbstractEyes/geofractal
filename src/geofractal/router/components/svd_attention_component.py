@@ -361,6 +361,7 @@ class SVDAttentionMode(str, Enum):
 
     SPECTRAL_BASIS = "spectral_basis"
     POLAR_SPECTRAL = "polar_spectral"
+    POLAR_CHORDAL = "polar_chordal"
     PROCRUSTES_CROSS = "procrustes_cross"
     HYBRID_SVD_SOFTMAX = "hybrid_svd_softmax"
     SOFTMAX_QKNORM = "softmax_qknorm"
@@ -390,9 +391,10 @@ class SVDAttentionConfig:
     causal_chunk_size: int = 64
     spectral_alpha_init: float = 0.5  # 0.0 = pure polar (U V^T), 1.0 = unwhitened (U S V^T)
     learnable_spectrum: bool = True
-    zero_init_gate: bool = False  # True -> exact 0.0 birth delta from QK-norm SDPA
+    zero_init_gate: bool = False  # True -> exact 0.0 birth delta from QK-norm SDPA / Chordal
     zero_init_out: bool = False   # True -> exact 0.0 residual block birth (e.g. specialist)
     hybrid_init_svd_weight: float = 0.5
+    procrustes_anchor_tokens: int = 0  # >0: pre-align K & V via shared anchor slots before SDPA
     # Standard Transformer options
     qkv_bias: bool = False
     out_bias: bool = True
@@ -490,6 +492,7 @@ class SVDAttentionComponent(TorchComponent):
 
         if self.mode in (
             SVDAttentionMode.POLAR_SPECTRAL,
+            SVDAttentionMode.POLAR_CHORDAL,
             SVDAttentionMode.PROCRUSTES_CROSS,
             SVDAttentionMode.HYBRID_SVD_SOFTMAX,
         ):
@@ -498,11 +501,13 @@ class SVDAttentionComponent(TorchComponent):
             elif self.mode == SVDAttentionMode.HYBRID_SVD_SOFTMAX:
                 w0 = min(max(float(config.hybrid_init_svd_weight), -0.95), 0.95)
                 gate_val = math.atanh(w0)
+            elif self.mode == SVDAttentionMode.PROCRUSTES_CROSS and config.procrustes_anchor_tokens > 0:
+                gate_val = 2.0  # tanh(2.0) ~ 0.964 -> load-bearing frame alignment from step 0
             else:
                 gate_val = 0.5
             self.svd_gate = nn.Parameter(torch.full((1, self.num_heads, 1, 1), float(gate_val)))
 
-        if self.mode == SVDAttentionMode.CHORDAL_QKNORM:
+        if self.mode in (SVDAttentionMode.CHORDAL_QKNORM, SVDAttentionMode.POLAR_CHORDAL):
             self.chord_alpha = nn.Parameter(torch.ones(1, self.num_heads, 1, 1))
 
     # -------------------------------------------------------------------------
@@ -633,8 +638,11 @@ class SVDAttentionComponent(TorchComponent):
             q_proj_modes = torch.matmul(qf, V_r) * (self.scale * self.mode_temp.float().clamp(min=0.1, max=10.0))
             logits = q_proj_modes * spec_weight.unsqueeze(-2)  # (B, H, Nq, r)
 
-            # Smooth graded mode competition (softmax over r principal modes)
-            weights = F.softmax(logits, dim=-1)
+            # Exact odd sign-preserving spectral competition:
+            # f(-z) == -f(z) identically -> exact (-u_k, -v_k) SVD sign invariance!
+            # Unit slope at 0, smooth everywhere, sum_k |w_k| <= 1, competitive mode sharpening.
+            mag = (logits * logits + 1e-2).sqrt()
+            weights = torch.tanh(logits) * F.softmax(mag, dim=-1)
             weights = self.attn_dropout(weights)
             out = torch.matmul(weights, v_modes)
 
@@ -693,8 +701,44 @@ class SVDAttentionComponent(TorchComponent):
         return torch.cat(outs, dim=-2), last_s
 
     # -------------------------------------------------------------------------
-    # Mode 2: Singularity-Free Polar / Spectral-Shaped Full Attention
+    # Mode 2 & 2b: Singularity-Free Polar / Polar-Chordal Full Attention
     # -------------------------------------------------------------------------
+
+    def _apply_polar_block(self, xf: Tensor) -> Tensor:
+        """Apply RMS-matched singularity-free Triton Polar to fp32 tensor `(B, H, S, Hd)`.
+
+        - Bidirectional (`causal=False`): per-head sequence blocks `(S, b)`.
+        - Causal (`causal=True`): strictly per-token across heads `(H, b)` (zero cross-time leak).
+        """
+        B, H, S, Hd = xf.shape
+        if self.config.causal:
+            tok = xf.transpose(1, 2).contiguous()  # (B, S, H, Hd)
+            b = min(self.config.block_size, Hd)
+            if Hd % b == 0 and H >= 2:
+                n_blk = Hd // b
+                mat = tok.view(B * S, H, n_blk, b).transpose(1, 2).reshape(B * S * n_blk, H, b)
+                rms = mat.pow(2).mean(dim=(-2, -1), keepdim=True).clamp(min=1e-12).sqrt()
+                pol = _safe_polar(mat, use_triton=self.config.use_triton, compute_dtype=self.config.compute_dtype)
+                pol_rms = pol.pow(2).mean(dim=(-2, -1), keepdim=True).clamp(min=1e-12).sqrt()
+                pol_scaled = pol * (rms / pol_rms)
+                return (
+                    pol_scaled.view(B * S, n_blk, H, b)
+                    .transpose(1, 2)
+                    .reshape(B, S, H, Hd)
+                    .transpose(1, 2)
+                )
+            return F.normalize(xf, dim=-1, eps=1e-6) * xf.norm(dim=-1, keepdim=True)
+
+        b = min(self.config.block_size, Hd, S)
+        if Hd % b == 0 and b >= 2:
+            n_blk = Hd // b
+            mat = xf.reshape(B * H, S, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, S, b)
+            rms = mat.pow(2).mean(dim=(-2, -1), keepdim=True).clamp(min=1e-12).sqrt()
+            pol = _safe_polar(mat, use_triton=self.config.use_triton, compute_dtype=self.config.compute_dtype)
+            pol_rms = pol.pow(2).mean(dim=(-2, -1), keepdim=True).clamp(min=1e-12).sqrt()
+            pol_scaled = pol * (rms / pol_rms)
+            return pol_scaled.view(B, H, n_blk, S, b).transpose(2, 3).reshape(B, H, S, Hd)
+        return xf
 
     def _polar_spectral_forward(
         self,
@@ -703,58 +747,37 @@ class SVDAttentionComponent(TorchComponent):
         v: Tensor,
         bool_mask: Optional[Tensor],
     ) -> Tuple[Tensor, Optional[Tensor]]:
-        """QK-norm SDPA followed by singularity-free Triton Polar orthogonalization.
-
-        - Bidirectional (`causal=False`): applies Triton Polar to per-head blocks `(S, b)` with
-          `b = min(block_size, head_dim)` (anti-rank-collapse across tokens, preserves per-head RMS).
-        - Causal (`causal=True`): applies Triton Polar strictly per-token across heads `(H, b)`
-          (or `(num_blocks, b)` when H < 2) so token t NEVER touches token > t!
-        """
+        """QK-norm SDPA followed by singularity-free Triton Polar orthogonalization."""
         base_out = self._sdpa(q, k, v, bool_mask, causal=self.config.causal)
-        B, H, S, Hd = base_out.shape
-
         with _fp32_guard(base_out.device):
             xf = base_out.float()
-            if self.config.causal:
-                # Strictly per-token channel/head polar: shape (B * S, H, Hd)
-                # Ensure tall/thin <= 32 for fused Triton Polar: reshape to (B * S * n_grp, rows, cols)
-                tok = xf.transpose(1, 2).contiguous()  # (B, S, H, Hd)
-                b = min(self.config.block_size, Hd)
-                if Hd % b == 0 and H >= 2:
-                    n_blk = Hd // b
-                    mat = tok.view(B * S, H, n_blk, b).transpose(1, 2).reshape(B * S * n_blk, H, b)
-                    # Polar factor on (H, b) or (b, H), preserving per-slice Frobenius norm
-                    rms = mat.pow(2).mean(dim=(-2, -1), keepdim=True).clamp(min=1e-12).sqrt()
-                    pol = _safe_polar(mat, use_triton=self.config.use_triton, compute_dtype=self.config.compute_dtype)
-                    pol_rms = pol.pow(2).mean(dim=(-2, -1), keepdim=True).clamp(min=1e-12).sqrt()
-                    pol_scaled = pol * (rms / pol_rms)
-                    pol_out = (
-                        pol_scaled.view(B * S, n_blk, H, b)
-                        .transpose(1, 2)
-                        .reshape(B, S, H, Hd)
-                        .transpose(1, 2)
-                    )
-                else:
-                    # Single-head fallback: unit-norm per token
-                    pol_out = F.normalize(xf, dim=-1, eps=1e-6) * xf.norm(dim=-1, keepdim=True)
-            else:
-                # Bidirectional per-head sequence-block polar: shape (B * H * n_blk, S, b)
-                b = min(self.config.block_size, Hd, S)
-                if Hd % b == 0 and b >= 2:
-                    n_blk = Hd // b
-                    mat = xf.reshape(B * H, S, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, S, b)
-                    rms = mat.pow(2).mean(dim=(-2, -1), keepdim=True).clamp(min=1e-12).sqrt()
-                    pol = _safe_polar(mat, use_triton=self.config.use_triton, compute_dtype=self.config.compute_dtype)
-                    pol_rms = pol.pow(2).mean(dim=(-2, -1), keepdim=True).clamp(min=1e-12).sqrt()
-                    pol_scaled = pol * (rms / pol_rms)
-                    pol_out = pol_scaled.view(B, H, n_blk, S, b).transpose(2, 3).reshape(B, H, S, Hd)
-                else:
-                    pol_out = xf
-
-            gate = torch.tanh(self.svd_gate.float())  # smooth bounded in (-1, 1); 0.0 at zero_init_gate=True
+            pol_out = self._apply_polar_block(xf)
+            gate = torch.tanh(self.svd_gate.float())  # 0.0 exact at zero_init_gate=True
             out = xf + gate * (pol_out - xf)
-
         return out.to(base_out.dtype), None
+
+    def _polar_chordal_forward(
+        self,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        bool_mask: Optional[Tensor],
+    ) -> Tuple[Tensor, Optional[Tensor]]:
+        """Unit-sphere Chordal differential fused with singularity-free Triton Polar equalization.
+
+        Combines `chordal_qknorm` (`u_bar - alpha * ref_hat`) with `polar_spectral`
+        (`U V^T` block orthogonalization) in one strictly causal-safe operator.
+        """
+        Nq, Nk = q.shape[-2], k.shape[-2]
+        with _fp32_guard(q.device):
+            v_hat = F.normalize(v.float(), dim=-1, eps=1e-6)
+            u_bar = self._sdpa(q.float(), k.float(), v_hat, bool_mask, causal=self.config.causal)
+            ref_hat = v_hat if Nq == Nk else F.normalize(q.float(), dim=-1, eps=1e-6)
+            chord = u_bar - self.chord_alpha.float() * ref_hat
+            pol_out = self._apply_polar_block(chord)
+            gate = torch.tanh(self.svd_gate.float())  # 0.0 exact -> bit-identical to chordal_qknorm
+            out = chord + gate * (pol_out - chord)
+        return out.to(q.dtype), None
 
     # -------------------------------------------------------------------------
     # Mode 3: Procrustes Cross-Covariance Frame-Aligning Attention
@@ -766,40 +789,66 @@ class SVDAttentionComponent(TorchComponent):
         k: Tensor,
         v: Tensor,
         bool_mask: Optional[Tensor],
+        *,
+        is_cross: bool = False,
     ) -> Tuple[Tensor, Optional[Tensor]]:
         """Differentiable Orthogonal Procrustes Frame-Aligning Attention.
 
-        Computes attended keys `K_bar = SDPA(Q, K, K)` and attended values `V_bar = SDPA(Q, K, V)`.
-        Then finds the exact orthogonal Procrustes rotation aligning the Query frame to the
-        attended Key frame on blocks of width `b <= 32`:
-            C_h = (1 / N_q) Q_h^T K_bar_h      (b x b)
-            R_h = Polar_Triton(C_h) = U_h V_h^T  (exact orthogonal rotation, zero NaN)
-        and transports the attended values cleanly into the Query frame:
-            V_aligned = V_bar @ R_h^T
-            out = V_bar + tanh(gate) * (V_aligned - V_bar)
-
-        Works for BOTH self-attention and mismatched-length cross-attention (`N_q != N_k`).
-        For `causal=True`, uses strictly causal prefix cumulative cross-covariance so token t
-        only sees C_t = sum_{j <= t} q_j^T k_bar_j (zero future-token leak!).
+        Two modes:
+          1. Anchored Pre-Alignment (`procrustes_anchor_tokens > 0` and not causal):
+             Estimates exact orthogonal rotation `R = Polar(Q_a^T K_a / A + eps I)` from the
+             first `A` shared anchor tokens BEFORE attention, aligns `K_aligned = K R^T` and
+             `V_aligned = V R^T` into Q's coordinate frame, and computes `SDPA(Q, K_aligned, V_aligned)`.
+             Solves unknown per-sample frame rotations where static Softmax attention is blind.
+          2. Post-Attention Alignment (`procrustes_anchor_tokens == 0`):
+             Aligns attended values into Q's frame via `Polar(Q^T V_bar)` (self-attention)
+             or `Polar(Q^T K_bar)` (cross-attention), with strictly causal cumulative prefixes
+             when `causal=True`.
         """
         B, H, Nq, Hd = q.shape
-        # Jointly compute attended K_bar and V_bar in a single SDPA call by concatenating [K, V]
-        kv_cat = torch.cat((k, v), dim=-1)  # (B, H, Nk, 2*Hd)
-        kv_bar = self._sdpa(q, k, kv_cat, bool_mask, causal=self.config.causal)
-        k_bar, v_bar = kv_bar.chunk(2, dim=-1)  # (B, H, Nq, Hd) each
-
+        Nk = k.shape[-2]
         b = min(self.config.block_size, Hd)
         if Hd % b != 0 or b < 2:
-            return v_bar, None
+            return self._sdpa(q, k, v, bool_mask, causal=self.config.causal), None
         n_blk = Hd // b
+
+        # Path A: Anchored pre-alignment BEFORE SDPA (solves unknown per-sample orthogonal rotations!)
+        A_tok = int(self.config.procrustes_anchor_tokens)
+        if A_tok > 0 and (not self.config.causal) and A_tok <= min(Nq, Nk):
+            with _fp32_guard(q.device):
+                qa = q[:, :, :A_tok, :].float().reshape(B * H, A_tok, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, A_tok, b)
+                ka = k[:, :, :A_tok, :].float().reshape(B * H, A_tok, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, A_tok, b)
+                eye = torch.eye(b, device=q.device, dtype=torch.float32).unsqueeze(0)
+                C_a = torch.matmul(qa.transpose(-2, -1), ka) / float(A_tok) + 1e-4 * eye
+                R_a = _safe_polar(C_a, use_triton=self.config.use_triton, compute_dtype=self.config.compute_dtype)
+
+                k_blk = k.float().reshape(B * H, Nk, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, Nk, b)
+                v_blk = v.float().reshape(B * H, Nk, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, Nk, b)
+                k_al = torch.matmul(k_blk, R_a.transpose(-2, -1)).view(B, H, n_blk, Nk, b).transpose(2, 3).reshape(B, H, Nk, Hd)
+                v_al = torch.matmul(v_blk, R_a.transpose(-2, -1)).view(B, H, n_blk, Nk, b).transpose(2, 3).reshape(B, H, Nk, Hd)
+
+                gate = torch.tanh(self.svd_gate.float())
+                k_eff = k.float() + gate * (k_al - k.float())
+                v_eff = v.float() + gate * (v_al - v.float())
+                out = self._sdpa(q.float(), k_eff, v_eff, bool_mask, causal=False)
+            return out.to(q.dtype), None
+
+        # Path B: Post-attention alignment (supports arbitrary Nq != Nk and strict causality)
+        if is_cross:
+            kv_cat = torch.cat((k, v), dim=-1)
+            kv_bar = self._sdpa(q, k, kv_cat, bool_mask, causal=self.config.causal)
+            ref_bar, v_bar = kv_bar.chunk(2, dim=-1)
+        else:
+            # In self-attention, align V_bar toward Q directly rather than scrambling V_proj with K_bar's basis
+            v_bar = self._sdpa(q, k, v, bool_mask, causal=self.config.causal)
+            ref_bar = v_bar
 
         with _fp32_guard(q.device):
             qf = q.float().reshape(B * H, Nq, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, Nq, b)
-            kf = k_bar.float().reshape(B * H, Nq, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, Nq, b)
+            rf = ref_bar.float().reshape(B * H, Nq, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, Nq, b)
             vf = v_bar.float().reshape(B * H, Nq, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, Nq, b)
 
             if self.config.causal:
-                # Strictly causal chunked prefix Procrustes rotation (zero future-token leak)
                 C_sz = max(16, int(self.config.causal_chunk_size))
                 n_chunks = (Nq + C_sz - 1) // C_sz
                 cov_running = torch.zeros((B * H * n_blk, b, b), device=q.device, dtype=torch.float32)
@@ -817,16 +866,13 @@ class SVDAttentionComponent(TorchComponent):
                             C_past, use_triton=self.config.use_triton, compute_dtype=self.config.compute_dtype
                         )
                         v_aligned_chunks.append(torch.matmul(vf[:, st:ed, :], R_past.transpose(-2, -1)))
-                    # Update cumulative cross-covariance AFTER emitting chunk ci
-                    cov_running = cov_running + torch.matmul(qf[:, st:ed, :].transpose(-2, -1), kf[:, st:ed, :])
+                    cov_running = cov_running + torch.matmul(qf[:, st:ed, :].transpose(-2, -1), rf[:, st:ed, :])
                     seen += (ed - st)
                 v_aligned = torch.cat(v_aligned_chunks, dim=1)
             else:
-                # Global bidirectional exact Procrustes frame alignment: C = (Q^T K_bar) / Nq + eps*I
                 eye = torch.eye(b, device=q.device, dtype=torch.float32).unsqueeze(0)
-                C = torch.matmul(qf.transpose(-2, -1), kf) / float(max(Nq, 1)) + 1e-4 * eye
+                C = torch.matmul(qf.transpose(-2, -1), rf) / float(max(Nq, 1)) + 1e-4 * eye
                 R = _safe_polar(C, use_triton=self.config.use_triton, compute_dtype=self.config.compute_dtype)
-                # Transport V_bar from Key frame into Query frame via R^T (orthogonal isometry!)
                 v_aligned = torch.matmul(vf, R.transpose(-2, -1))
 
             v_aligned = v_aligned.view(B, H, n_blk, Nq, b).transpose(2, 3).reshape(B, H, Nq, Hd)
@@ -891,8 +937,13 @@ class SVDAttentionComponent(TorchComponent):
         elif self.mode == SVDAttentionMode.POLAR_SPECTRAL:
             attn_out, singular_vals = self._polar_spectral_forward(q, k, v, bool_mask)
 
+        elif self.mode == SVDAttentionMode.POLAR_CHORDAL:
+            attn_out, singular_vals = self._polar_chordal_forward(q, k, v, bool_mask)
+
         elif self.mode == SVDAttentionMode.PROCRUSTES_CROSS:
-            attn_out, singular_vals = self._procrustes_cross_forward(q, k, v, bool_mask)
+            attn_out, singular_vals = self._procrustes_cross_forward(
+                q, k, v, bool_mask, is_cross=(context is not None)
+            )
 
         elif self.mode == SVDAttentionMode.HYBRID_SVD_SOFTMAX:
             sdpa_out = self._sdpa(q, k, v, bool_mask, causal=self.config.causal)
