@@ -1236,6 +1236,65 @@ def shoehorn_svd_attention(
     return replaced
 
 
+def shoehorn_svd_attention_schedule(
+    model: nn.Module,
+    schedule: Iterable[Union[SVDAttentionMode, str]],
+    *,
+    svd_rank: int = 32,
+    block_size: int = 16,
+    causal: bool = False,
+    use_triton: bool = True,
+    compute_dtype: str = "fp32",
+    qk_norm: bool = True,
+    zero_init_gate: bool = False,
+    copy_weights: bool = True,
+    **extra_cfg_kwargs,
+) -> List[Tuple[str, str]]:
+    """Replace attention layers in-place cycling through a per-layer mode `schedule`.
+
+    Example (2:1 linear-SVD to Polar exact-recall hybrid stack):
+        `shoehorn_svd_attention_schedule(model, ["spectral_basis", "spectral_basis", "polar_spectral"], causal=True)`
+
+    Returns a list of `(module_path, assigned_mode_value)` pairs.
+    """
+    sched = [m if isinstance(m, SVDAttentionMode) else SVDAttentionMode(str(m).lower()) for m in schedule]
+    if not sched:
+        raise ValueError("schedule must contain at least one attention mode")
+
+    from geofractal.router.components.transformer_component import StandardAttention
+
+    targets: List[Tuple[nn.Module, str, str, nn.Module]] = []
+
+    def _collect(parent: nn.Module, prefix: str = "") -> None:
+        for child_name, child in list(parent.named_children()):
+            full_name = f"{prefix}.{child_name}" if prefix else child_name
+            if isinstance(child, (StandardAttention, nn.MultiheadAttention)):
+                targets.append((parent, child_name, full_name, child))
+            else:
+                _collect(child, full_name)
+
+    _collect(model)
+    assigned: List[Tuple[str, str]] = []
+    for idx, (parent, child_name, full_name, child) in enumerate(targets):
+        m = sched[idx % len(sched)]
+        shoehorn_svd_attention(
+            parent,
+            mode=m,
+            svd_rank=svd_rank,
+            block_size=block_size,
+            causal=causal,
+            use_triton=use_triton,
+            compute_dtype=compute_dtype,
+            qk_norm=qk_norm,
+            zero_init_gate=zero_init_gate,
+            copy_weights=copy_weights,
+            layer_filter=lambda name, _mod, target=child_name: name == target,
+            **extra_cfg_kwargs,
+        )
+        assigned.append((full_name, m.value))
+    return assigned
+
+
 __all__ = [
     "SVDAttentionMode",
     "SVDAttentionConfig",
@@ -1243,4 +1302,5 @@ __all__ = [
     "SVDMultiheadAttentionAdapter",
     "create_svd_attention",
     "shoehorn_svd_attention",
+    "shoehorn_svd_attention_schedule",
 ]

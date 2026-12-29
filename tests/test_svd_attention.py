@@ -511,6 +511,22 @@ def test_wave2_and_wave3_smoke_benchmarks(tmp_path: Path):
     x = torch.randn(2, 24, 64)
     assert float((base(x) - hc(x)).abs().max().item()) < 1e-6
 
+    from geofractal.router.components.svd_attention_component import shoehorn_svd_attention_schedule
+
+    tf_sched = Transformer(
+        "tf_sched",
+        TransformerConfig(dim=64, num_heads=4, depth=4, variant=TransformerVariant.PRENORM, dropout=0.0),
+    )
+    assigned = shoehorn_svd_attention_schedule(
+        tf_sched, ["spectral_chordal", "polar_chordal"], svd_rank=16, block_size=8, use_triton=False
+    )
+    assert [m for _, m in assigned] == ["spectral_chordal", "polar_chordal", "spectral_chordal", "polar_chordal"]
+    xs = torch.randn(2, 24, 64, requires_grad=True)
+    ys, _ = tf_sched(xs)
+    assert torch.isfinite(ys).all()
+    ys.pow(2).mean().backward()
+    assert torch.isfinite(xs.grad).all()
+
     q_tasks = [
         {"task_id": "w2_smoke_lc", "type": "w2_long_context_r32_scaling", "params": {"smoke": True, "use_triton": False}},
         {"task_id": "w2_smoke_mqar", "type": "w2_mqar_rope_x_svd_crucible", "params": {"smoke": True}},
@@ -518,10 +534,13 @@ def test_wave2_and_wave3_smoke_benchmarks(tmp_path: Path):
         {"task_id": "w2_smoke_proc", "type": "w2_procrustes_anchored_frame_alignment", "params": {"smoke": True}},
         {"task_id": "w3_smoke_cmqar", "type": "w3_causal_mqar_rope_x_svd", "params": {"smoke": True}},
         {"task_id": "w3_smoke_rcifar", "type": "w3_real_cifar10_rope_x_svd", "params": {"smoke": True}},
+        {"task_id": "w4_smoke_mqar", "type": "w4_hybrid_stack_causal_mqar", "params": {"smoke": True}},
+        {"task_id": "w4_smoke_bpix", "type": "w4_hybrid_stack_bytelm_and_pixel_vit", "params": {"smoke": True}},
+        {"task_id": "w4_smoke_6l", "type": "w4_hybrid_stack_6l_transformer_scaling", "params": {"smoke": True}},
     ]
-    q_file = tmp_path / "w23_smoke_queue.json"
+    q_file = tmp_path / "w234_smoke_queue.json"
     q_file.write_text(json.dumps(q_tasks, indent=2), encoding="utf-8")
-    out_dir = tmp_path / "w23_runs"
+    out_dir = tmp_path / "w234_runs"
     rc = bench_cli_main(["--queue", str(q_file), "--output-dir", str(out_dir), "--no-hf"])
     assert rc == 0
     for t in q_tasks:

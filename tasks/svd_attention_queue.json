@@ -301,5 +301,40 @@
       "use_triton": true,
       "seed": 42
     }
+  },
+  {
+    "task_id": "16_w4_hybrid_stack_causal_mqar",
+    "type": "w4_hybrid_stack_causal_mqar",
+    "enabled": true,
+    "description": "Wave 4: 4-layer Hybrid-Stack (alternating linear spectral_basis + polar_spectral) on verified Causal MQAR across RoPE, BeatrixRoPE, and CantorRoPE.",
+    "params": {
+      "smoke": false,
+      "steps": 700,
+      "n_pairs": 16,
+      "rope_kinds": ["rope", "beatrix", "cantor"],
+      "seed": 42
+    }
+  },
+  {
+    "task_id": "17_w4_hybrid_stack_bytelm_and_pixel_vit",
+    "type": "w4_hybrid_stack_bytelm_and_pixel_vit",
+    "enabled": true,
+    "description": "Wave 4: Hybrid-Stack schedules on real 6L WikiText-103 ByteLM (50%-67% linear) and 4L 1,024-token CIFAR-10 Pixel-ViT (50%-75% linear) + .safetensors upload.",
+    "params": {
+      "smoke": false,
+      "lm_steps": 1000,
+      "pixel_steps": 600,
+      "seed": 42
+    }
+  },
+  {
+    "task_id": "18_w4_hybrid_stack_6l_transformer_scaling",
+    "type": "w4_hybrid_stack_6l_transformer_scaling",
+    "enabled": true,
+    "description": "Wave 4: Full end-to-end 6-layer geofractal.Transformer (PreNorm+SwiGLU+RoPE) F+B speedup scaling across S=512..8192.",
+    "params": {
+      "smoke": false,
+      "seed": 42
+    }
   }
 ]
