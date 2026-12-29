@@ -39,6 +39,7 @@ tensorflow = ["tensorflow>=2.12"]
 
 hub = ["huggingface_hub", "safetensors"]
 train = ["PyYAML>=6.0"]
+triton-svd = ["geolip-svd-triton @ git+https://github.com/AbstractEyes/geolip-svd-triton.git"]
 all = [
   "huggingface_hub",
   "safetensors",

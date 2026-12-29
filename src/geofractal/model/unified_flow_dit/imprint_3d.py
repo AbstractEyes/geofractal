@@ -581,3 +581,70 @@ def build_core_imprint3d_param_groups(
         "manifest": manifest,
     }
     return groups, stats
+
+
+def build_core_imprint3d_normuon_optimizer(
+    model: nn.Module,
+    *,
+    trunk_lr: float = 0.0,
+    imprint3d_lr: float = 2e-4,
+    scene_lr: float = 0.0,
+    coop_lr: float = 0.0,
+    train_find_gain: bool = False,
+    muon_lr_ratio: float = 3.0,
+    trunk_muon_lr: Optional[float] = None,
+    imprint3d_muon_lr: Optional[float] = None,
+    scene_muon_lr: Optional[float] = None,
+    coop_muon_lr: Optional[float] = None,
+    weight_decay: float = 0.0,
+    ns_steps: int = 8,
+    normuon_beta2: float = 0.95,
+    samuon: bool = False,
+    samuon_gamma: float = 2.0,
+    samuon_rank: int = 16,
+    samuon_warmup_steps: int = 400,
+    compute_dtype: str = "bf16",
+    **optim_kwargs: Any,
+) -> Tuple[torch.optim.Optimizer, Dict[str, Any]]:
+    """Construct a drop-in `geolip_svd_triton.NorMuonNS8` optimizer on differential `muon_adam_readout` groups.
+
+    Preserves every audited routing and zero-weight-decay guarantee of `build_core_imprint3d_param_groups`
+    (interior 2D transport matrices ride NorMuon NS_8; zero-born readouts, norms, biases, embeddings,
+    and gates ride decoupled AdamW with `wd = 0.0`).
+    """
+    try:
+        from geolip_svd_triton import NorMuonNS8
+    except ImportError as exc:
+        raise ImportError(
+            "build_core_imprint3d_normuon_optimizer requires geolip-svd-triton. "
+            "Install with: pip install 'geofractal[triton-svd]' or "
+            "pip install git+https://github.com/AbstractEyes/geolip-svd-triton.git"
+        ) from exc
+
+    groups, stats = build_core_imprint3d_param_groups(
+        model,
+        trunk_lr=trunk_lr,
+        imprint3d_lr=imprint3d_lr,
+        scene_lr=scene_lr,
+        coop_lr=coop_lr,
+        train_find_gain=train_find_gain,
+        muon_lr_ratio=muon_lr_ratio,
+        trunk_muon_lr=trunk_muon_lr,
+        imprint3d_muon_lr=imprint3d_muon_lr,
+        scene_muon_lr=scene_muon_lr,
+        coop_muon_lr=coop_muon_lr,
+        weight_decay=weight_decay,
+    )
+    opt = NorMuonNS8(
+        groups,
+        ns_steps=ns_steps,
+        normuon_beta2=normuon_beta2,
+        samuon=samuon,
+        samuon_gamma=samuon_gamma,
+        samuon_rank=samuon_rank,
+        samuon_warmup_steps=samuon_warmup_steps,
+        compute_dtype=compute_dtype,
+        **optim_kwargs,
+    )
+    return opt, stats
+

@@ -246,3 +246,46 @@ def test_hf_export_roundtrip_with_core_imprint3d(tmp_path: Path) -> None:
         v1, _ = dit(x_t, t, 8, 8, cond=cond, find_enabled=False, imprint3d_undertone=u)
         v2, _ = dit2(x_t, t, 8, 8, cond=cond, find_enabled=False, imprint3d_undertone=u)
     assert float((v1 - v2).abs().max().item()) == 0.0
+
+
+def test_core_imprint3d_normuon_ns8_optimizer_step() -> None:
+    pytest.importorskip("geolip_svd_triton")
+    from geofractal.model.unified_flow_dit import build_core_imprint3d_normuon_optimizer
+
+    dit = _tiny_dit().train()
+    dit.attach_imprint3d(CoreImprint3DConfig(inner_dim=48, patch_size=2, encoder_layers=2))
+    opt, stats = build_core_imprint3d_normuon_optimizer(
+        dit,
+        trunk_lr=1e-4,
+        imprint3d_lr=2e-4,
+        muon_lr_ratio=3.0,
+        weight_decay=0.08,
+        compute_dtype="fp32",
+    )
+    assert stats["imprint3d_muon_fraction"] > 0.50
+
+    by_name = {g["name"]: g for g in opt.param_groups}
+    assert by_name["imprint3d_muon"]["use_svd"] is True
+    assert by_name["imprint3d_muon"]["ns_steps"] == 8
+    assert by_name["imprint3d_muon"]["normuon_beta2"] == pytest.approx(0.95)
+    assert by_name["imprint3d_muon"]["weight_decay"] == 0.0
+    assert by_name["imprint3d_adam"]["use_svd"] is False
+    assert by_name["imprint3d_adam"]["weight_decay"] == 0.0
+    assert by_name["trunk_muon"]["use_svd"] is True
+    assert by_name["trunk_muon"]["weight_decay"] == pytest.approx(0.08)
+
+    B, H, W = 2, 8, 8
+    x_t = torch.randn(B, H * W, 16)
+    t = torch.tensor([0.75, 0.45])
+    cond = torch.randn(B, 8, 32)
+    u = torch.randn(B, 16, H * 2, W * 2)
+    u[:, 0] = u[:, 0].tanh()
+    u[:, 6] = (u[:, 6] > 0).float()
+
+    opt.zero_grad(set_to_none=True)
+    v, p, _ = dit.forward_with_imprint3d(x_t, t, H, W, cond=cond, imprint3d_undertone=u, return_imprint3d_pred=True)
+    loss = v.pow(2).mean() + 0.15 * compute_subpredictor_3d_loss(p, u)["loss_3d"]
+    loss.backward()
+    opt.step()
+    assert all(torch.isfinite(param).all() for param in dit.parameters())
+
