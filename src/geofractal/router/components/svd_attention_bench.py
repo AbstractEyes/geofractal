@@ -71,10 +71,27 @@ from geofractal.router.components.rope_component import (
     CantorRoPE,
     DualRoPE,
     PartialRoPE,
+    QuadRoPE,
     RoPE,
     ScaledRoPE,
     SinusoidalRoPE,
+    TriRoPE,
     YaRNRoPE,
+)
+from geofractal.router.components.multirotary_component import (
+    Axial2DRoPEAdapter,
+    DecoupledMultiRotary,
+    FrequencyBankRoPE,
+    PrimeCantorHybridRoPE,
+    RotaryBandSpec,
+    aleph_candidate_weights,
+    aleph_rest_weights,
+    build_fhrr_phase_table,
+    make_decoupled_1d_multirotary,
+    make_decoupled_2d_multirotary,
+    make_phase_procrustes_multirotary,
+    multi_level_address_match,
+    simplex_level_kernel,
 )
 from geofractal.router.components.svd_attention_component import (
     SVDAttentionComponent,
@@ -609,8 +626,21 @@ class _CompactDiffusionUNet2D(nn.Module):
         return out
 
 
+class _RoPEModeAdapter(nn.Module):
+    """Wrap Dual/Tri/QuadRoPE so `.rotate(q, k, seq_len=S)` invokes the chosen `mode` (`augment` or `modulate`)."""
+
+    def __init__(self, inner: nn.Module, mode: str = "modulate"):
+        super().__init__()
+        self.inner = inner
+        self.mode = mode
+
+    def rotate(self, q: Tensor, k: Tensor, seq_len: Optional[int] = None) -> Tuple[Tensor, Tensor]:
+        s = int(seq_len) if seq_len is not None else q.shape[-2]
+        return self.inner.rotate(q, k, seq_len=s, mode=self.mode)
+
+
 def _build_rope_variant(kind: str, head_dim: int, seq_len: int) -> Optional[nn.Module]:
-    """Construct GeoFractal RoPE variants cleanly (fixing Beatrix/Cantor max_seq_len=seq_len)."""
+    """Construct all audited GeoFractal & AbstractEyes RoPE variants cleanly."""
     k = kind.lower()
     if k in ("none", "nope"):
         return None
@@ -623,8 +653,22 @@ def _build_rope_variant(kind: str, head_dim: int, seq_len: int) -> Optional[nn.M
     if k == "partial":
         rdim = max(2, (head_dim // 2) // 2 * 2)
         return PartialRoPE("partial", head_dim=head_dim, rotary_dim=rdim, max_seq_len=max(seq_len, 256))
-    if k == "dual":
-        return DualRoPE("dual", head_dim=head_dim)
+    if k in ("dual", "dual_lerp"):
+        return DualRoPE("dual_lerp", head_dim=head_dim, theta_primary=10000.0, theta_secondary=3000.0, augmentation="lerp")
+    if k == "dual_phase":
+        return _RoPEModeAdapter(
+            DualRoPE("dual_phase", head_dim=head_dim, theta_primary=10000.0, theta_secondary=3000.0, modulation="phase_blend"),
+            mode="modulate",
+        )
+    if k in ("tri", "tri_bary"):
+        return TriRoPE("tri_bary", head_dim=head_dim, theta_alpha=10000.0, theta_beta=5000.0, theta_gamma=2500.0, augmentation="barycentric")
+    if k == "tri_phase":
+        return _RoPEModeAdapter(
+            TriRoPE("tri_phase", head_dim=head_dim, theta_alpha=10000.0, theta_beta=5000.0, theta_gamma=2500.0, modulation="phase_blend"),
+            mode="modulate",
+        )
+    if k in ("quad", "quad_simplex"):
+        return QuadRoPE("quad_simplex", head_dim=head_dim, normalize_output=True)
     if k == "beatrix":
         # Audited fix: set max_seq_len == seq_len so Beatrix staircase spans [0, 1] cleanly
         return BeatrixRoPE("beatrix", head_dim=head_dim, levels=5, max_seq_len=seq_len)
@@ -632,6 +676,26 @@ def _build_rope_variant(kind: str, head_dim: int, seq_len: int) -> Optional[nn.M
         return CantorRoPE("cantor", head_dim=head_dim, levels=5, max_seq_len=seq_len)
     if k == "sinusoidal":
         return SinusoidalRoPE("sinusoidal", head_dim=head_dim, max_seq_len=max(seq_len, 256))
+    if k == "golden_irrational":
+        return FrequencyBankRoPE("golden_irrational", head_dim=head_dim, kind="golden_irrational")
+    if k == "residue":
+        return FrequencyBankRoPE("residue", head_dim=head_dim, kind="residue")
+    if k == "axial2d_ntk":
+        side = int(math.isqrt(seq_len))
+        gh, gw = (side, side) if side * side == seq_len else (1, seq_len)
+        return Axial2DRoPEAdapter("axial2d_ntk", head_dim=head_dim, grid_h=gh, grid_w=gw, kind="scaled_ntk4")
+    if k == "axial2d_golden":
+        side = int(math.isqrt(seq_len))
+        gh, gw = (side, side) if side * side == seq_len else (1, seq_len)
+        return Axial2DRoPEAdapter("axial2d_golden", head_dim=head_dim, grid_h=gh, grid_w=gw, kind="golden_irrational")
+    if k == "prime_cantor":
+        return PrimeCantorHybridRoPE("prime_cantor", head_dim=head_dim, cantor_scale=16.0, levels=8)
+    if k == "multirotary_1d":
+        return make_decoupled_1d_multirotary(head_dim=head_dim, rel_kind="scaled_ntk4")
+    if k == "multirotary_2d":
+        side = int(math.isqrt(seq_len))
+        gh, gw = (side, side) if side * side == seq_len else (1, seq_len)
+        return make_decoupled_2d_multirotary(head_dim=head_dim, grid_hw=(gh, gw), rel_kind="golden_irrational")
     raise ValueError(f"Unknown rope kind: {kind!r}")
 
 
@@ -2546,6 +2610,903 @@ def run_w4_hybrid_stack_6l_transformer_scaling(
 
 
 # =============================================================================
+# WAVE 5: REMAINING ROPES, DECOUPLED MULTIROTARY & PHASE-ANCHORED PROCRUSTES
+# =============================================================================
+
+
+def run_w5_remaining_ropes_cifar10(
+    *,
+    smoke: bool = False,
+    steps: int = 600,
+    batch_size: int = 128,
+    dim: int = 256,
+    depth: int = 6,
+    num_heads: int = 8,
+    rope_kinds: Sequence[str] = (
+        "partial",
+        "dual_lerp",
+        "tri_bary",
+        "quad_simplex",
+        "axial2d_ntk",
+        "axial2d_golden",
+        "prime_cantor",
+        "multirotary_2d",
+    ),
+    modes: Sequence[str] = ("softmax_qknorm", "polar_chordal", "band_polar_decoupled"),
+    seed: int = 42,
+    ckpt_root: Optional[str] = None,
+    hf_sync: Optional[SVDAttentionHFSync] = None,
+    task_id: str = "w5_remaining_ropes_cifar10",
+) -> Dict[str, Any]:
+    """Real CIFAR-10 Patch-4 ViT across all remaining AbstractEyes RoPE families x SVD modes.
+
+    Tests whether `polar_chordal` and `band_polar_decoupled` (`band_chordal=True`) rescue
+    non-unit multi-ladder RoPEs (`dual_lerp`, `tri_bary`) and lift 2D Axial / `PrimeCantor` /
+    `DecoupledMultiRotary` over `softmax_qknorm`.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tier, dev_name, _ = detect_gpu_tier()
+    if smoke:
+        steps = 6
+        batch_size = 32
+        dim, depth, num_heads = 64, 2, 4
+        rope_kinds = ("dual_lerp", "axial2d_golden", "multirotary_2d")
+        modes = ("softmax_qknorm", "band_polar_decoupled")
+
+    x_tr, y_tr, x_va, y_va, ds_tag = _load_cifar10_tensors(device, smoke=smoke)
+    N_tr = x_tr.shape[0]
+    gh, gw = 8, 8
+    ys = (torch.arange(gh, device=device) * 4) // gh
+    xs = (torch.arange(gw, device=device) * 4) // gw
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    quad_digits_1 = torch.stack((gy.reshape(-1), gx.reshape(-1)), dim=-1).unsqueeze(0)  # (1, 64, 2)
+    rows = []
+
+    for rk in rope_kinds:
+        for mode_str in modes:
+            seed_all(seed)
+            model = _PatchViT(patch_size=4, dim=dim, depth=depth, num_heads=num_heads, rope_kind=rk).to(device)
+            is_mrot2d = rk == "multirotary_2d"
+            extra = (
+                {"band_polar_placement": "pre", "band_chordal": True, "band_pair_unit_norm": True}
+                if mode_str == "band_polar_decoupled"
+                else {}
+            )
+            shoehorn_svd_attention(
+                model,
+                mode=mode_str,
+                svd_rank=min(32, dim // num_heads),
+                block_size=min(16, dim // num_heads),
+                causal=False,
+                **extra,
+            )
+            opt = _make_optimizer(model, "normuon", lr=4e-3, adamw_lr=1e-3, wd=0.05)
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(steps, 1))
+            gen = torch.Generator(device=device).manual_seed(seed + 1000)
+            nonfinite, times = 0, []
+
+            model.train()
+            for _ in range(steps):
+                idx = torch.randint(0, N_tr, (batch_size,), generator=gen, device=device)
+                xb, yb = x_tr[idx], y_tr[idx]
+                if not smoke and torch.rand(1, generator=gen, device=device).item() > 0.5:
+                    xb = torch.flip(xb, dims=(-1,))
+                if is_mrot2d:
+                    qd = quad_digits_1.expand(xb.shape[0], -1, -1)
+                    model.rope.set_streams(dq={"address": qd}, dk={"address": qd}, grid_hw=(gh, gw))
+                t0 = time.perf_counter()
+                opt.zero_grad(set_to_none=True)
+                loss = F.cross_entropy(model(xb), yb)
+                if is_mrot2d:
+                    model.rope.clear_streams()
+                if not torch.isfinite(loss):
+                    nonfinite += 1
+                    continue
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+                sched.step()
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                times.append((time.perf_counter() - t0) * 1000.0)
+
+            model.eval()
+            correct, val_loss_sum = 0, 0.0
+            with torch.no_grad():
+                for i in range(0, x_va.shape[0], 256):
+                    xv, yv = x_va[i : i + 256], y_va[i : i + 256]
+                    if is_mrot2d:
+                        qd = quad_digits_1.expand(xv.shape[0], -1, -1)
+                        model.rope.set_streams(dq={"address": qd}, dk={"address": qd}, grid_hw=(gh, gw))
+                    lg = model(xv)
+                    if is_mrot2d:
+                        model.rope.clear_streams()
+                    val_loss_sum += float(F.cross_entropy(lg, yv, reduction="sum").item())
+                    correct += int((lg.argmax(dim=-1) == yv).sum().item())
+            val_acc = round(100.0 * correct / max(x_va.shape[0], 1), 2)
+            val_loss = round(val_loss_sum / max(x_va.shape[0], 1), 5)
+
+            ckpt_info = None
+            if ckpt_root is not None and rk in ("axial2d_golden", "multirotary_2d", "prime_cantor"):
+                arm = f"w5_c10_{rk}_{mode_str}_s{seed}"
+                cdir = os.path.join(ckpt_root, task_id, arm)
+                ckpt_info = save_checkpoint_safetensors(
+                    model, cdir, {"track": "w5_ropes_c10", "rope": rk, "mode": mode_str, "val_acc": val_acc, "val_loss": val_loss}
+                )
+                if hf_sync is not None and hf_sync.enabled and (not smoke):
+                    ckpt_info["hf_path"] = hf_sync.upload_checkpoint_dir(cdir, task_id, arm)
+
+            rows.append({
+                "rope": rk,
+                "mode": mode_str,
+                "val_acc": val_acc,
+                "val_loss": val_loss,
+                "step_ms_median": round(float(statistics.median(times)), 3) if times else 0.0,
+                "nonfinite_steps": nonfinite,
+                "checkpoint": ckpt_info,
+            })
+            del model, opt, sched
+            cleanup_gpu()
+
+    return {
+        "passed": all(r["nonfinite_steps"] == 0 for r in rows),
+        "dataset": ds_tag,
+        "gpu_tier": tier,
+        "device_name": dev_name,
+        "rows": rows,
+    }
+
+
+class _DecoupledMultiRotaryNet(nn.Module):
+    """3-layer causal Transformer testing simultaneous Address-Band + Shifted-Key-Band decoupling."""
+
+    def __init__(self, vocab_size: int, dim: int, depth: int, num_heads: int, seq_len: int, use_multirotary: bool):
+        super().__init__()
+        self.emb = nn.Embedding(vocab_size, dim)
+        self.use_multirotary = bool(use_multirotary)
+        hd = dim // num_heads
+        if self.use_multirotary:
+            self.rope = make_decoupled_1d_multirotary(
+                head_dim=hd,
+                rel_kind="scaled_ntk4",
+                key_mode="key_next",
+                key_vocab=vocab_size,
+                key_reach=1,
+                address_levels=2,
+                name="mrot_crucible",
+            )
+        else:
+            self.rope = RoPE("plain_rope", head_dim=hd, max_seq_len=max(seq_len, 256))
+        cfg = TransformerConfig(
+            dim=dim,
+            num_heads=num_heads,
+            depth=depth,
+            ffn_mult=2.0,
+            variant=TransformerVariant.PRENORM,
+            activation=ActivationType.SWIGLU,
+            dropout=0.0,
+        )
+        self.encoder = Transformer("mrot_tf", cfg)
+        self.head = nn.Linear(dim, vocab_size)
+
+    def forward(
+        self,
+        tokens: Tensor,
+        dq: Tensor,
+        dk: Tensor,
+        key_q: Tensor,
+        key_k: Tensor,
+        *,
+        amp_scale: Optional[Tensor] = None,
+    ) -> Tensor:
+        h = self.emb(tokens)
+        if amp_scale is not None:
+            # Anisotropic channel distortion (survives PreNorm RMSNorm & whole-head QK-norm):
+            # scales first half of channels by amp_scale and second half by 1/amp_scale.
+            d_half = h.shape[-1] // 2
+            s = amp_scale.unsqueeze(-1)
+            h = torch.cat((h[..., :d_half] * s, h[..., d_half:] / s), dim=-1)
+        if self.use_multirotary:
+            self.rope.set_streams(
+                dq={"address": dq},
+                dk={"address": dk},
+                key_q={"key": key_q},
+                key_k={"key": key_k},
+            )
+        try:
+            out, _ = self.encoder(h, rope=self.rope)
+        finally:
+            if self.use_multirotary:
+                self.rope.clear_streams()
+        return self.head(out)
+
+
+def _sample_decoupled_multirotary_batch(
+    B: int,
+    n_rec: int,
+    num_keys: int,
+    num_vals: int,
+    device: torch.device,
+    gen: torch.Generator,
+    *,
+    distractor_boost: float = 1.0,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Generate a strictly causal sequence testing BOTH disjoint routing bands simultaneously.
+
+    Layout (`S = 3 * n_rec`, where `n_rec <= 16` for 2-level radix-4 simplex `4x4 = 16` addresses):
+      - Prefix `[0 .. 2*n_rec - 1]`: `n_rec` shuffled records `[k_i, v_i]`.
+        Each record `i` sits at unique 2-digit simplex address `(a0_i, a1_i) in {0..3} x {0..3}`
+        placed on the VALUE token `v_i` (`dk` at `2*i+1`), while its key token `k_i` carries
+        FHRR key phase `k_i` at `2*i` (so `key_next` shifts `phi_k(k_i)` directly onto `v_i` at `2*i+1`!).
+      - Suffix `[2*n_rec .. 3*n_rec - 1]`: `n_rec` simultaneous queries:
+          * First `n_rec // 2` queries are ADDRESS-ONLY queries: token ID = `ADDR_Q_TOK` (NO key info!),
+            `dq = (a0_target, a1_target)`, `key_q = -1` -> MUST use the simplex `address` band!
+          * Last `n_rec // 2` queries are SHIFTED-KEY-ONLY queries: token ID = `KEY_Q_TOK` (NO address!),
+            `dq = (4, 4)` (null), `key_q = k_target` -> MUST use the FHRR `key_next` band!
+    """
+    S = 3 * n_rec
+    addr_q_tok = num_keys + num_vals
+    key_q_tok = num_keys + num_vals + 1
+
+    # Unique keys per sample in [0, num_keys)
+    scores_k = torch.rand((B, num_keys), generator=gen, device=device)
+    keys = scores_k.argsort(dim=-1)[:, :n_rec]  # (B, n_rec)
+    vals = torch.randint(num_keys, num_keys + num_vals, (B, n_rec), generator=gen, device=device)
+
+    # Shuffled unique 2-digit simplex addresses (a0, a1) in {0..3}x{0..3} -> 16 compartments
+    addr_perm = torch.rand((B, 16), generator=gen, device=device).argsort(dim=-1)[:, :n_rec]
+    a0 = addr_perm // 4
+    a1 = addr_perm % 4
+
+    tokens = torch.empty((B, S), device=device, dtype=torch.long)
+    tokens[:, 0 : 2 * n_rec : 2] = keys
+    tokens[:, 1 : 2 * n_rec : 2] = vals
+
+    # Null simplex digit = 4 (modulus=5 -> null turns by 0)
+    dk = torch.full((B, S, 2), 4, device=device, dtype=torch.long)
+    dq = torch.full((B, S, 2), 4, device=device, dtype=torch.long)
+    key_k = torch.full((B, S), -1, device=device, dtype=torch.long)
+    key_q = torch.full((B, S), -1, device=device, dtype=torch.long)
+
+    # Place compartment address digits on value slots 2*i+1 (both dk and dq on prefix)
+    dk[:, 1 : 2 * n_rec : 2, 0] = a0
+    dk[:, 1 : 2 * n_rec : 2, 1] = a1
+    # Place key IDs on key slots 2*i (key_next automatically shifts them onto value slot 2*i+1!)
+    key_k[:, 0 : 2 * n_rec : 2] = keys
+
+    # Query permutations for half address queries, half shifted-key queries
+    n_half = n_rec // 2
+    q_perm = torch.rand((B, n_rec), generator=gen, device=device).argsort(dim=-1)
+    idx_addr = q_perm[:, :n_half]
+    idx_key = q_perm[:, n_half : 2 * n_half]
+
+    q_start = 2 * n_rec
+    tokens[:, q_start : q_start + n_half] = addr_q_tok
+    tokens[:, q_start + n_half : q_start + 2 * n_half] = key_q_tok
+
+    dq[:, q_start : q_start + n_half, 0] = torch.gather(a0, 1, idx_addr)
+    dq[:, q_start : q_start + n_half, 1] = torch.gather(a1, 1, idx_addr)
+    key_q[:, q_start + n_half : q_start + 2 * n_half] = torch.gather(keys, 1, idx_key)
+
+    tgt_addr = torch.gather(vals, 1, idx_addr)
+    tgt_key = torch.gather(vals, 1, idx_key)
+
+    # Optional amplitude stress: boost half of prefix tokens by `distractor_boost`
+    amp = torch.ones((B, S), device=device, dtype=torch.float32)
+    if distractor_boost != 1.0:
+        flip = (torch.rand((B, n_rec), generator=gen, device=device) > 0.5).float()
+        scale_rec = 1.0 + flip * (float(distractor_boost) - 1.0)
+        amp[:, 0 : 2 * n_rec : 2] = scale_rec
+        amp[:, 1 : 2 * n_rec : 2] = scale_rec
+
+    return tokens, dq, dk, key_q, key_k, tgt_addr, tgt_key, amp
+
+
+def run_w5_decoupled_multirotary_crucible(
+    *,
+    smoke: bool = False,
+    steps: int = 700,
+    n_rec: int = 16,
+    seed: int = 42,
+    ckpt_root: Optional[str] = None,
+    hf_sync: Optional[SVDAttentionHFSync] = None,
+    task_id: str = "w5_decoupled_multirotary_crucible",
+) -> Dict[str, Any]:
+    """Headline Decoupled Multirotary + Band-Polar SVD Crucible.
+
+    Tests simultaneous 2-level simplex address routing + FHRR shifted-next key binding +
+    zero-retraining band-off decoupling ablations + 5x amplitude-stress robustness (no manual rho!)
+    + zero-retraining fresh random phase-table swap + exact Aleph abstention check.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tier, dev_name, _ = detect_gpu_tier()
+    if smoke:
+        steps = 8
+        n_rec = 8
+
+    num_keys, num_vals = 48, 32
+    vocab = num_keys + num_vals + 2
+    seq_len = 3 * n_rec
+    n_half = n_rec // 2
+    dim, depth, heads = (64, 2, 4) if smoke else (128, 3, 4)
+    B = 32 if smoke else 64
+
+    # Exact fp64 Aleph abstention parity gate (zero off-address leak)
+    u_test = torch.tensor([[8.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], dtype=torch.float64)
+    w_cand, base_cand = aleph_candidate_weights(u_test)
+    aleph_off_leak = float(w_cand[0, 1:].abs().max().item() + w_cand[1].abs().max().item())
+    aleph_sum_err = float((w_cand.sum(dim=-1) + base_cand - 1.0).abs().max().item())
+
+    arm_specs = [
+        ("control_plain_rope_softmax", False, "softmax_qknorm", {}),
+        ("multirotary_softmax_no_rho", True, "softmax_qknorm", {}),
+        ("multirotary_polar_spectral", True, "polar_spectral", {}),
+        ("multirotary_band_polar_pre", True, "band_polar_decoupled", {"band_polar_placement": "pre", "band_pair_unit_norm": True}),
+        ("multirotary_band_polar_post", True, "band_polar_decoupled", {"band_polar_placement": "post", "band_pair_unit_norm": True}),
+        ("multirotary_band_polar_both", True, "band_polar_decoupled", {"band_polar_placement": "both", "band_pair_unit_norm": True}),
+    ]
+    if smoke:
+        arm_specs = [arm_specs[0], arm_specs[1], arm_specs[3]]
+
+    rows = []
+    for arm_name, use_mrot, mode_str, extra in arm_specs:
+        seed_all(seed)
+        model = _DecoupledMultiRotaryNet(vocab, dim, depth, heads, seq_len, use_multirotary=use_mrot).to(device)
+        shoehorn_svd_attention(
+            model,
+            mode=mode_str,
+            svd_rank=min(32, dim // heads),
+            block_size=min(16, dim // heads),
+            causal=True,
+            **extra,
+        )
+        opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=0.01)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(steps, 1))
+        gen_tr = torch.Generator(device=device).manual_seed(seed + 51)
+        nonfinite, times = 0, []
+
+        model.train()
+        for _ in range(steps):
+            tok, dq, dk, kq, kk, t_addr, t_key, amp = _sample_decoupled_multirotary_batch(
+                B, n_rec, num_keys, num_vals, device, gen_tr, distractor_boost=1.0
+            )
+            t0 = time.perf_counter()
+            opt.zero_grad(set_to_none=True)
+            lg = model(tok, dq, dk, kq, kk, amp_scale=amp)
+            q_lg = lg[:, 2 * n_rec :, :]
+            tgt = torch.cat((t_addr, t_key), dim=1)
+            loss = F.cross_entropy(q_lg.reshape(-1, vocab), tgt.reshape(-1))
+            if not torch.isfinite(loss):
+                nonfinite += 1
+                continue
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            times.append((time.perf_counter() - t0) * 1000.0)
+
+        def _eval_split(*, boost: float = 1.0, disable_band: Optional[str] = None, fresh_phase: bool = False):
+            model.eval()
+            saved_tbl = None
+            if use_mrot and disable_band is not None:
+                model.rope.set_band_enabled(disable_band, False)
+            if use_mrot and fresh_phase:
+                saved_tbl = model.rope.fhrr_key.clone()
+                model.rope.fhrr_key.copy_(
+                    build_fhrr_phase_table(
+                        model.rope.fhrr_key.shape[0],
+                        vocab_size=model.rope.fhrr_key.shape[2],
+                        reach=model.rope.fhrr_key.shape[1],
+                        seed_tag="FRESH_RANDOM_PHASE_SWAP_2026",
+                    ).to(device)
+                )
+            c_a, c_k, tot = 0, 0, 0
+            gen_va = torch.Generator(device=device).manual_seed(seed + 8888)
+            with torch.no_grad():
+                for _ in range(3 if smoke else 12):
+                    tok, dq, dk, kq, kk, t_addr, t_key, amp = _sample_decoupled_multirotary_batch(
+                        B, n_rec, num_keys, num_vals, device, gen_va, distractor_boost=boost
+                    )
+                    lg = model(tok, dq, dk, kq, kk, amp_scale=amp)[:, 2 * n_rec :, :]
+                    pred_a = lg[:, :n_half, :].argmax(dim=-1)
+                    pred_k = lg[:, n_half:, :].argmax(dim=-1)
+                    c_a += int((pred_a == t_addr).sum().item())
+                    c_k += int((pred_k == t_key).sum().item())
+                    tot += t_addr.numel()
+            if use_mrot and disable_band is not None:
+                model.rope.set_band_enabled(disable_band, True)
+            if saved_tbl is not None:
+                model.rope.fhrr_key.copy_(saved_tbl)
+            return round(100.0 * c_a / max(tot, 1), 2), round(100.0 * c_k / max(tot, 1), 2)
+
+        addr_acc, key_acc = _eval_split(boost=1.0)
+        s5_addr, s5_key = _eval_split(boost=5.0)
+        aoff_a, aoff_k = _eval_split(boost=1.0, disable_band="address") if use_mrot else (addr_acc, key_acc)
+        koff_a, koff_k = _eval_split(boost=1.0, disable_band="key") if use_mrot else (addr_acc, key_acc)
+        fp_addr, fp_key = _eval_split(boost=1.0, fresh_phase=True) if use_mrot else (addr_acc, key_acc)
+
+        ckpt_info = None
+        if ckpt_root is not None:
+            cdir = os.path.join(ckpt_root, task_id, arm_name)
+            ckpt_info = save_checkpoint_safetensors(
+                model,
+                cdir,
+                {
+                    "track": "w5_decoupled_multirotary",
+                    "arm": arm_name,
+                    "mode": mode_str,
+                    "addr_acc": addr_acc,
+                    "key_next_acc": key_acc,
+                    "stress5x_addr_acc": s5_addr,
+                    "stress5x_key_acc": s5_key,
+                    "fresh_phase_key_acc": fp_key,
+                },
+            )
+            if hf_sync is not None and hf_sync.enabled and (not smoke):
+                ckpt_info["hf_path"] = hf_sync.upload_checkpoint_dir(cdir, task_id, arm_name)
+
+        rows.append({
+            "arm": arm_name,
+            "mode": mode_str,
+            "addr_acc": addr_acc,
+            "key_next_acc": key_acc,
+            "mean_acc": round(0.5 * (addr_acc + key_acc), 2),
+            "stress5x_addr_acc": s5_addr,
+            "stress5x_key_acc": s5_key,
+            "addr_off_addr_acc": aoff_a,
+            "addr_off_key_acc": aoff_k,
+            "key_off_addr_acc": koff_a,
+            "key_off_key_acc": koff_k,
+            "fresh_phase_key_acc": fp_key,
+            "step_ms_median": round(float(statistics.median(times)), 3) if times else 0.0,
+            "nonfinite_steps": nonfinite,
+            "checkpoint": ckpt_info,
+        })
+        del model, opt, sched
+        cleanup_gpu()
+
+    return {
+        "passed": all(r["nonfinite_steps"] == 0 for r in rows) and aleph_off_leak == 0.0 and aleph_sum_err < 1e-14,
+        "gpu_tier": tier,
+        "device_name": dev_name,
+        "aleph_off_addr_leak": aleph_off_leak,
+        "aleph_sum_err": aleph_sum_err,
+        "rows": rows,
+    }
+
+
+def run_w5_phase_anchored_procrustes_shuffled_frames(
+    *,
+    smoke: bool = False,
+    steps: int = 400,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Zero-anchor cross-sense alignment under SHUFFLED positions & unknown per-sample O(16) / O(32) rotations.
+
+    Stream A (Nq=48) and Stream B (Nk=48) share 16 phase-keyed concepts placed at COMPLETELY RANDOM
+    SHUFFLED positions, plus 32 completely novel UN-KEYED queries (`key_id = -1`, zero phase).
+    Stream B is rotated by a fresh random per-sample, per-head orthogonal matrix `R in O(Hd)`.
+    Evaluates MSE EXCLUSIVELY on the 32 novel un-keyed queries, plus a zero-retraining fresh-random-phase
+    table swap proving the phase-correspondence interface is 100% content-free!
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tier, dev_name, _ = detect_gpu_tier()
+    if smoke:
+        steps = 8
+
+    head_dims = (16,) if smoke else (16, 32)
+    rows = []
+    for Hd in head_dims:
+        H = 4
+        D = H * Hd
+        A_shared = 16
+        N_novel = 16 if smoke else 32
+        N_tot = A_shared + N_novel
+        B = 16 if smoke else 64
+        key_vocab = 64
+
+        def _make_shuffled_batch(gen: torch.Generator):
+            shared_keys = torch.randn((B, A_shared, D), generator=gen, device=device)
+            shared_vals = torch.randn((B, A_shared, D), generator=gen, device=device)
+            novel_keys = torch.randn((B, N_novel, D), generator=gen, device=device)
+            novel_vals = torch.randn((B, N_novel, D), generator=gen, device=device)
+
+            # Novel queries ask for random novel KEYS and must retrieve their DISTINCT unrotated VALUES!
+            q_pick = torch.randint(0, N_novel, (B, N_novel), generator=gen, device=device)
+            novel_q = torch.gather(novel_keys, 1, q_pick.unsqueeze(-1).expand(-1, -1, D)) + 0.08 * torch.randn(
+                (B, N_novel, D), generator=gen, device=device
+            )
+            novel_tgt = torch.gather(novel_vals, 1, q_pick.unsqueeze(-1).expand(-1, -1, D))
+
+            # Assign unique key IDs to the 16 shared tokens; -1 (unbound!) to all 32 novel tokens
+            shared_ids = torch.rand((B, key_vocab), generator=gen, device=device).argsort(dim=-1)[:, :A_shared]
+            unbound_ids = torch.full((B, N_novel), -1, device=device, dtype=torch.long)
+
+            q_raw = torch.cat((shared_keys, novel_q), dim=1)
+            q_ids_raw = torch.cat((shared_ids, unbound_ids), dim=1)
+            is_novel_raw = torch.cat(
+                (
+                    torch.zeros((B, A_shared), device=device, dtype=torch.bool),
+                    torch.ones((B, N_novel), device=device, dtype=torch.bool),
+                ),
+                dim=1,
+            )
+
+            k_raw = torch.cat((shared_keys, novel_keys), dim=1)
+            v_raw = torch.cat((shared_vals, novel_vals), dim=1)
+            k_ids_raw = torch.cat((shared_ids, unbound_ids), dim=1)
+
+            # INDEPENDENT random shuffles of Stream A and Stream B!
+            perm_q = torch.rand((B, N_tot), generator=gen, device=device).argsort(dim=-1)
+            perm_k = torch.rand((B, N_tot), generator=gen, device=device).argsort(dim=-1)
+
+            q_shuf = torch.gather(q_raw, 1, perm_q.unsqueeze(-1).expand(-1, -1, D))
+            q_ids = torch.gather(q_ids_raw, 1, perm_q)
+            is_novel_q = torch.gather(is_novel_raw, 1, perm_q)
+            tgt_full_raw = torch.cat((shared_vals, novel_tgt), dim=1)
+            tgt_shuf = torch.gather(tgt_full_raw, 1, perm_q.unsqueeze(-1).expand(-1, -1, D))
+
+            k_shuf_unrot = torch.gather(k_raw, 1, perm_k.unsqueeze(-1).expand(-1, -1, D))
+            v_shuf_unrot = torch.gather(v_raw, 1, perm_k.unsqueeze(-1).expand(-1, -1, D))
+            k_ids = torch.gather(k_ids_raw, 1, perm_k)
+
+            # Exact Mezzadri Haar-uniform per-sample, per-head random orthogonal rotation R in O(Hd) on Stream B!
+            Q_raw, R_tri = torch.linalg.qr(torch.randn((B, H, Hd, Hd), generator=gen, device=device))
+            sgn = torch.sign(torch.diagonal(R_tri, dim1=-2, dim2=-1))
+            sgn = torch.where(sgn == 0, torch.ones_like(sgn), sgn)
+            R_orth = Q_raw * sgn.unsqueeze(-2)
+            k_rot = (
+                torch.matmul(k_shuf_unrot.view(B, N_tot, H, Hd).transpose(1, 2), R_orth)
+                .transpose(1, 2)
+                .reshape(B, N_tot, D)
+            )
+            v_rot = (
+                torch.matmul(v_shuf_unrot.view(B, N_tot, H, Hd).transpose(1, 2), R_orth)
+                .transpose(1, 2)
+                .reshape(B, N_tot, D)
+            )
+            return q_shuf, k_rot, v_rot, q_ids, k_ids, tgt_shuf, is_novel_q
+
+        arm_specs = [
+            ("softmax_qknorm", SVDAttentionMode.SOFTMAX_QKNORM, 0, False, False),
+            ("procrustes_fixed_anchors_must_fail", SVDAttentionMode.PROCRUSTES_CROSS, A_shared, True, False),
+            ("phase_anchored_procrustes_id_init", SVDAttentionMode.PHASE_ANCHORED_PROCRUSTES, 0, True, True),
+            ("phase_anchored_procrustes_learned", SVDAttentionMode.PHASE_ANCHORED_PROCRUSTES, 0, False, True),
+        ]
+
+        for arm_name, mode, n_anc, id_init, use_mrot in arm_specs:
+            seed_all(seed)
+            mrot = make_phase_procrustes_multirotary(head_dim=Hd, key_vocab=key_vocab).to(device) if use_mrot else None
+            attn = create_svd_attention(
+                f"pa_{Hd}_{arm_name}",
+                dim=D,
+                num_heads=H,
+                mode=mode,
+                svd_rank=Hd,
+                block_size=Hd,
+                causal=False,
+                procrustes_anchor_tokens=n_anc,
+                tuple_output=False,
+            ).to(device)
+            if id_init:
+                with torch.no_grad():
+                    eye = torch.eye(D, device=device)
+                    attn.q_proj.weight.copy_(eye)
+                    attn.k_proj.weight.copy_(eye)
+                    attn.v_proj.weight.copy_(eye)
+                    attn.out_proj.weight.copy_(eye)
+                    if attn.out_proj.bias is not None:
+                        attn.out_proj.bias.zero_()
+
+            def _run_fwd(qs, kr, vr, qid, kid):
+                if mrot is not None:
+                    mrot.set_streams(key_q={"key": qid}, key_k={"key": kid})
+                try:
+                    return attn(qs, context=kr, context_v=vr, rope=mrot)
+                finally:
+                    if mrot is not None:
+                        mrot.clear_streams()
+
+            opt = torch.optim.AdamW(attn.parameters(), lr=2e-3, weight_decay=0.0)
+            gen_tr = torch.Generator(device=device).manual_seed(seed + 717 + Hd)
+            gen_va = torch.Generator(device=device).manual_seed(seed + 9199 + Hd)
+            nonfinite, times = 0, []
+
+            # Zero-shot MSE on novel un-keyed queries (step 0)
+            attn.eval()
+            with torch.no_grad():
+                qs0, kr0, vr0, qid0, kid0, tg0, nov0 = _make_shuffled_batch(gen_va)
+                p0 = _run_fwd(qs0, kr0, vr0, qid0, kid0)
+                zs_mse = round(float(F.mse_loss(p0[nov0], tg0[nov0]).item()), 5)
+                zs_cos = round(float(F.cosine_similarity(p0[nov0], tg0[nov0], dim=-1).mean().item()), 4)
+
+            attn.train()
+            for _ in range(steps):
+                qs, kr, vr, qid, kid, tg, nov = _make_shuffled_batch(gen_tr)
+                t0 = time.perf_counter()
+                opt.zero_grad(set_to_none=True)
+                pred = _run_fwd(qs, kr, vr, qid, kid)
+                loss = F.mse_loss(pred[nov], tg[nov])
+                if not torch.isfinite(loss):
+                    nonfinite += 1
+                    continue
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(attn.parameters(), 1.0)
+                opt.step()
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                times.append((time.perf_counter() - t0) * 1000.0)
+
+            attn.eval()
+            va_mses, va_cos = [], []
+            gen_va2 = torch.Generator(device=device).manual_seed(seed + 9199 + Hd)
+            with torch.no_grad():
+                for _ in range(4 if smoke else 8):
+                    qs, kr, vr, qid, kid, tg, nov = _make_shuffled_batch(gen_va2)
+                    pred = _run_fwd(qs, kr, vr, qid, kid)
+                    va_mses.append(float(F.mse_loss(pred[nov], tg[nov]).item()))
+                    va_cos.append(float(F.cosine_similarity(pred[nov], tg[nov], dim=-1).mean().item()))
+            trained_mse = round(sum(va_mses) / len(va_mses), 5)
+            trained_cos = round(sum(va_cos) / len(va_cos), 4)
+
+            # Zero-retraining fresh random phase-table swap test (proves 100% content-free interface!)
+            fresh_swap_mse = trained_mse
+            if mrot is not None:
+                saved = mrot.fhrr_key.clone()
+                mrot.fhrr_key.copy_(
+                    build_fhrr_phase_table(
+                        mrot.fhrr_key.shape[0],
+                        vocab_size=mrot.fhrr_key.shape[2],
+                        reach=mrot.fhrr_key.shape[1],
+                        seed_tag="FRESH_PHASE_PROCRUSTES_SWAP_2026",
+                    ).to(device)
+                )
+                sw_mses = []
+                gen_va3 = torch.Generator(device=device).manual_seed(seed + 9199 + Hd)
+                with torch.no_grad():
+                    for _ in range(4 if smoke else 8):
+                        qs, kr, vr, qid, kid, tg, nov = _make_shuffled_batch(gen_va3)
+                        pred = _run_fwd(qs, kr, vr, qid, kid)
+                        sw_mses.append(float(F.mse_loss(pred[nov], tg[nov]).item()))
+                fresh_swap_mse = round(sum(sw_mses) / len(sw_mses), 5)
+                mrot.fhrr_key.copy_(saved)
+
+            rows.append({
+                "head_dim": Hd,
+                "rotation_group": f"O({Hd})",
+                "arm": arm_name,
+                "mode": mode.value,
+                "zeroshot_novel_mse": zs_mse,
+                "zeroshot_novel_cos": zs_cos,
+                "trained_novel_mse": trained_mse,
+                "trained_novel_cos": trained_cos,
+                "fresh_phase_swap_mse": fresh_swap_mse,
+                "step_ms_median": round(float(statistics.median(times)), 3) if times else 0.0,
+                "nonfinite_steps": nonfinite,
+            })
+            del attn, opt
+            if mrot is not None:
+                del mrot
+            cleanup_gpu()
+
+    return {
+        "passed": all(r["nonfinite_steps"] == 0 for r in rows),
+        "gpu_tier": tier,
+        "device_name": dev_name,
+        "rows": rows,
+    }
+
+
+def run_w5_band_split_2d_vision_and_scaling(
+    *,
+    smoke: bool = False,
+    pixel_steps: int = 600,
+    seed: int = 42,
+    ckpt_root: Optional[str] = None,
+    hf_sync: Optional[SVDAttentionHFSync] = None,
+    task_id: str = "w5_band_split_2d_vision_and_scaling",
+) -> Dict[str, Any]:
+    """2D DecoupledMultiRotary (Axial2D golden + Content + 4x4 spatial compartment simplex Address)
+    on 1,024-token CIFAR-10 Pixel-ViT AND 6-layer Transformer scaling (S = 512..8,192).
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tier, dev_name, vram_gb = detect_gpu_tier()
+    if smoke:
+        pixel_steps = 6
+
+    # Part A: Real 1,024-token CIFAR-10 Pixel-ViT with 2D spatial compartment multirotary addresses
+    x_tr, y_tr, x_va, y_va, ds_tag = _load_cifar10_tensors(device, smoke=smoke)
+    patch_p = 4 if smoke else 1
+    gh = 32 // patch_p
+    gw = 32 // patch_p
+    B_px = 32
+    dim_px, depth_px, heads_px = (64, 2, 4) if smoke else (192, 4, 6)
+
+    # Precompute 4x4 quadrant spatial compartment address digits [1, gh*gw, 2]
+    ys = (torch.arange(gh, device=device) * 4) // max(gh, 1)
+    xs = (torch.arange(gw, device=device) * 4) // max(gw, 1)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    quad_digits_1 = torch.stack((gy.reshape(-1), gx.reshape(-1)), dim=-1).unsqueeze(0)  # (1, N, 2)
+
+    pixel_arms = [
+        ("mrot2d_softmax_qknorm", ["softmax_qknorm"], [{}]),
+        ("mrot2d_polar_chordal", ["polar_chordal"], [{}]),
+        ("mrot2d_band_polar_chordal", ["band_polar_decoupled"], [{"band_polar_placement": "pre", "band_chordal": True}]),
+        (
+            "mrot2d_band_polar_linear_chordal",
+            ["band_polar_decoupled"],
+            [{"band_polar_placement": "pre", "band_chordal": True, "band_linear_context": True}],
+        ),
+        (
+            "mrot2d_hybrid_50pct_band_polar",
+            ["band_polar_decoupled", "band_polar_decoupled"],
+            [
+                {"band_polar_placement": "pre", "band_chordal": True, "band_linear_context": True},
+                {"band_polar_placement": "pre", "band_chordal": True, "band_linear_context": False},
+            ],
+        ),
+    ]
+    if smoke:
+        pixel_arms = [pixel_arms[0], pixel_arms[2], pixel_arms[3]]
+
+    pixel_rows = []
+    for arm_name, mode_list, extra_list in pixel_arms:
+        seed_all(seed)
+        model = _PatchViT(
+            patch_size=patch_p, dim=dim_px, depth=depth_px, num_heads=heads_px, rope_kind="multirotary_2d"
+        ).to(device)
+        # Apply per-layer shoehorn with custom extra kwargs per layer
+        from geofractal.router.components.transformer_component import StandardAttention
+
+        targets = []
+        for pname, mod in model.named_modules():
+            for cname, ch in list(mod.named_children()):
+                if isinstance(ch, StandardAttention):
+                    targets.append((mod, cname))
+        for li, (par, cname) in enumerate(targets):
+            m_i = mode_list[li % len(mode_list)]
+            ex_i = extra_list[li % len(extra_list)]
+            shoehorn_svd_attention(
+                par,
+                mode=m_i,
+                svd_rank=min(32, dim_px // heads_px),
+                block_size=min(16, dim_px // heads_px),
+                causal=False,
+                layer_filter=lambda name, _m, tgt=cname: name == tgt,
+                **ex_i,
+            )
+
+        opt = _make_optimizer(model, "normuon", lr=4e-3, adamw_lr=1e-3, wd=0.05)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(pixel_steps, 1))
+        gen = torch.Generator(device=device).manual_seed(seed + 1300)
+        nonfinite, times = 0, []
+
+        model.train()
+        for _ in range(pixel_steps):
+            idx = torch.randint(0, x_tr.shape[0], (B_px,), generator=gen, device=device)
+            xb, yb = x_tr[idx], y_tr[idx]
+            if not smoke and torch.rand(1, generator=gen, device=device).item() > 0.5:
+                xb = torch.flip(xb, dims=(-1,))
+            qd = quad_digits_1.expand(xb.shape[0], -1, -1)
+            model.rope.set_streams(dq={"address": qd}, dk={"address": qd}, grid_hw=(gh, gw))
+            t0 = time.perf_counter()
+            opt.zero_grad(set_to_none=True)
+            loss = F.cross_entropy(model(xb), yb)
+            model.rope.clear_streams()
+            if not torch.isfinite(loss):
+                nonfinite += 1
+                continue
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            sched.step()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            times.append((time.perf_counter() - t0) * 1000.0)
+
+        model.eval()
+        correct, val_loss_sum = 0, 0.0
+        with torch.no_grad():
+            for i in range(0, x_va.shape[0], 128):
+                xv, yv = x_va[i : i + 128], y_va[i : i + 128]
+                qd = quad_digits_1.expand(xv.shape[0], -1, -1)
+                model.rope.set_streams(dq={"address": qd}, dk={"address": qd}, grid_hw=(gh, gw))
+                lg = model(xv)
+                model.rope.clear_streams()
+                val_loss_sum += float(F.cross_entropy(lg, yv, reduction="sum").item())
+                correct += int((lg.argmax(dim=-1) == yv).sum().item())
+        val_acc = round(100.0 * correct / max(x_va.shape[0], 1), 2)
+        val_loss = round(val_loss_sum / max(x_va.shape[0], 1), 5)
+
+        ckpt_info = None
+        if ckpt_root is not None:
+            cdir = os.path.join(ckpt_root, task_id, arm_name)
+            ckpt_info = save_checkpoint_safetensors(
+                model, cdir, {"track": "w5_mrot2d_pixel_vit", "arm": arm_name, "val_acc": val_acc, "val_loss": val_loss}
+            )
+            if hf_sync is not None and hf_sync.enabled and (not smoke):
+                ckpt_info["hf_path"] = hf_sync.upload_checkpoint_dir(cdir, task_id, arm_name)
+
+        pixel_rows.append({
+            "arm": arm_name,
+            "seq_len": gh * gw,
+            "val_acc": val_acc,
+            "val_loss": val_loss,
+            "step_ms_median": round(float(statistics.median(times)), 3) if times else 0.0,
+            "nonfinite_steps": nonfinite,
+            "checkpoint": ckpt_info,
+        })
+        del model, opt, sched
+        cleanup_gpu()
+
+    # Part B: End-to-end 6L Transformer scaling with DecoupledMultiRotary (S = 512..8,192)
+    if smoke:
+        configs = [(64, 2)]
+        D_t, H_t, depth = 128, 4, 2
+    elif vram_gb >= 60.0:
+        configs = [(512, 8), (1024, 8), (2048, 4), (4096, 4), (8192, 2)]
+        D_t, H_t, depth = 256, 8, 6
+    else:
+        configs = [(512, 4), (1024, 4), (2048, 2), (4096, 2)]
+        D_t, H_t, depth = 256, 8, 6
+
+    scale_arms = [
+        ("mrot_softmax_6L", "softmax_qknorm", {}),
+        ("mrot_band_polar_6L", "band_polar_decoupled", {"band_polar_placement": "pre", "band_chordal": True}),
+        (
+            "mrot_band_polar_linear_6L",
+            "band_polar_decoupled",
+            {"band_polar_placement": "pre", "band_chordal": True, "band_linear_context": True},
+        ),
+    ]
+    scaling_rows = []
+    for S_len, B_t in configs:
+        row: Dict[str, Any] = {"seq_len": S_len, "batch": B_t, "dim": D_t, "depth": depth, "heads": H_t}
+        rope = make_decoupled_2d_multirotary(head_dim=D_t // H_t, rel_kind="golden_irrational").to(device)
+        for sname, mstr, ex in scale_arms:
+            tf = Transformer(
+                f"tf_{sname}",
+                TransformerConfig(
+                    dim=D_t, num_heads=H_t, depth=depth, ffn_mult=3.0,
+                    variant=TransformerVariant.PRENORM, activation=ActivationType.SWIGLU, dropout=0.0,
+                ),
+            ).to(device)
+            shoehorn_svd_attention(
+                tf, mode=mstr, svd_rank=min(32, D_t // H_t), block_size=min(16, D_t // H_t), causal=False, **ex
+            )
+            xt = torch.randn((B_t, S_len, D_t), device=device, dtype=torch.float32)
+
+            def _step():
+                tf.zero_grad(set_to_none=True)
+                xi = xt.detach().requires_grad_(True)
+                y, _ = tf(xi, rope=rope)
+                y.pow(2).mean().backward()
+
+            ms, peak_gb = _time_fn_ms(_step, device, warmup=2 if smoke else 3, iters=3 if smoke else 8)
+            row[f"{sname}_fb_ms"] = ms
+            row[f"{sname}_vram_gb"] = peak_gb
+            del tf, xt
+            cleanup_gpu()
+        base = row.get("mrot_softmax_6L_fb_ms")
+        for sname, _, _ in scale_arms[1:]:
+            val = row.get(f"{sname}_fb_ms")
+            if base and val:
+                row[f"speedup_{sname}"] = round(base / val, 3)
+        scaling_rows.append(row)
+
+    return {
+        "passed": all(r["nonfinite_steps"] == 0 for r in pixel_rows) and len(scaling_rows) > 0,
+        "dataset": ds_tag,
+        "gpu_tier": tier,
+        "device_name": dev_name,
+        "pixel_vit_rows": pixel_rows,
+        "scaling_rows": scaling_rows,
+    }
+
+
+# =============================================================================
 # FAULT-ISOLATED TASK QUEUE & COLAB POLLING ENGINE
 # =============================================================================
 
@@ -2563,6 +3524,10 @@ _TASK_REGISTRY: Dict[str, Callable[..., Dict[str, Any]]] = {
     "w4_hybrid_stack_causal_mqar": run_w4_hybrid_stack_causal_mqar,
     "w4_hybrid_stack_bytelm_and_pixel_vit": run_w4_hybrid_stack_bytelm_and_pixel_vit,
     "w4_hybrid_stack_6l_transformer_scaling": run_w4_hybrid_stack_6l_transformer_scaling,
+    "w5_remaining_ropes_cifar10": run_w5_remaining_ropes_cifar10,
+    "w5_decoupled_multirotary_crucible": run_w5_decoupled_multirotary_crucible,
+    "w5_phase_anchored_procrustes_shuffled_frames": run_w5_phase_anchored_procrustes_shuffled_frames,
+    "w5_band_split_2d_vision_and_scaling": run_w5_band_split_2d_vision_and_scaling,
 }
 
 
@@ -2590,6 +3555,9 @@ def run_svd_attention_task(
         "b4_known_good_system_shoehorns",
         "w2_bytelm_and_walker_shoehorns",
         "w4_hybrid_stack_bytelm_and_pixel_vit",
+        "w5_remaining_ropes_cifar10",
+        "w5_decoupled_multirotary_crucible",
+        "w5_band_split_2d_vision_and_scaling",
     ):
         params.setdefault("ckpt_root", ckpt_root)
         params.setdefault("hf_sync", hf_sync)

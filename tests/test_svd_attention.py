@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -577,4 +578,255 @@ def test_repo_queue_and_colab_notebook_valid_if_present():
             # Confirm zero Google Drive usage anywhere in notebook
             assert "google.colab import drive" not in src
             assert "drive.mount" not in src
+
+
+def test_multirotary_simplex_and_aleph_fp64_exactness():
+    """Verify exact fp64 simplex address kernels (1.0 / 0.0) and non-comparative Aleph abstention."""
+    from geofractal.router.components.multirotary_component import (
+        aleph_candidate_weights,
+        aleph_rest_weights,
+        aleph_serve,
+        multi_level_address_match,
+        simplex_level_kernel,
+    )
+
+    # Regular simplex moduli 5 (4x4) and 9 (8x2 / 8x3)
+    for mod in (3, 5, 9):
+        digits = torch.arange(mod, dtype=torch.long)
+        K = simplex_level_kernel(digits[:, None], digits[None, :], mod)
+        assert torch.equal(K, torch.eye(mod, dtype=torch.float64)), f"Non-identity simplex kernel at M={mod}"
+
+    # Multi-level address product: 5^2 = 25 exact addresses
+    q_d = torch.tensor([[1, 3], [2, 0], [1, 3]], dtype=torch.long)
+    k_d = torch.tensor([[1, 3], [2, 1], [0, 3]], dtype=torch.long)
+    m = multi_level_address_match(q_d, k_d, (5, 5))
+    assert m.tolist() == [1.0, 0.0, 0.0]
+
+    # Non-comparative Aleph candidate & rest gates: single owner = tanh(U) at 4 vs 256 members, 0.0 leak!
+    for roster in (4, 64, 256):
+        u = torch.zeros((2, roster), dtype=torch.float64)
+        u[0, 0] = 6.0  # single active owner
+        w_c, b_c = aleph_candidate_weights(u)
+        w_r, b_r = aleph_rest_weights(u)
+        assert abs(float(w_c[0, 0].item()) - math.tanh(6.0)) < 1e-12
+        assert abs(float(w_r[0, 0].item()) - math.tanh(6.0)) < 1e-12
+        assert float(w_c[0, 1:].abs().max().item()) == 0.0
+        assert float(w_c[1].abs().max().item()) == 0.0
+        assert float((w_c.sum(dim=-1) + b_c - 1.0).abs().max().item()) < 1e-14
+        assert float(b_c[1].item()) == 1.0
+
+    # Aleph serve exactness
+    base_ans = torch.ones((2, 4, 8))
+    mem_ans = torch.full((3, 2, 4, 8), 5.0)
+    u_s = torch.zeros((2, 4, 3), dtype=torch.float64)
+    w_s, b_s = aleph_candidate_weights(u_s)
+    served = aleph_serve(base_ans, mem_ans, w_s, b_s)
+    assert float((served - base_ans).abs().max().item()) == 0.0
+
+
+def test_decoupled_multirotary_bands_and_band_polar_gates():
+    """Verify DecoupledMultiRotary band partition, zero-birth parity, causal zero-leak, degenerate stability & vmap."""
+    from geofractal.router.components.multirotary_component import (
+        make_decoupled_1d_multirotary,
+        make_decoupled_2d_multirotary,
+    )
+
+    torch.manual_seed(101)
+    mrot = make_decoupled_1d_multirotary(head_dim=32, key_mode="key_next", key_vocab=64)
+    spans = mrot.band_pair_spans()
+    assert sum(ed - st for _, st, ed, _ in spans) == 16
+    assert len(mrot.routing_pair_indices()) == 8 and len(mrot.content_pair_indices()) == 8
+
+    # 1. Exact zero_init_gate=True birth parity for BAND_POLAR_DECOUPLED (both softmax and chordal!)
+    for use_chord, base_mode in ((False, SVDAttentionMode.SOFTMAX_QKNORM), (True, SVDAttentionMode.CHORDAL_QKNORM)):
+        base = create_svd_attention("base", dim=64, num_heads=2, mode=base_mode, use_triton=False, tuple_output=False)
+        bp = create_svd_attention(
+            "bp",
+            dim=64,
+            num_heads=2,
+            mode=SVDAttentionMode.BAND_POLAR_DECOUPLED,
+            band_polar_placement="pre",
+            band_chordal=use_chord,
+            zero_init_gate=True,
+            use_triton=False,
+            tuple_output=False,
+        )
+        with torch.no_grad():
+            bp.q_proj.weight.copy_(base.q_proj.weight)
+            bp.k_proj.weight.copy_(base.k_proj.weight)
+            bp.v_proj.weight.copy_(base.v_proj.weight)
+            bp.out_proj.weight.copy_(base.out_proj.weight)
+            bp.out_proj.bias.copy_(base.out_proj.bias)
+        x = torch.randn(2, 20, 64)
+        assert float((base(x, rope=mrot) - bp(x, rope=mrot)).abs().max().item()) < 1e-6
+
+    # 2. Strict causal zero-leak gate for BAND_POLAR_DECOUPLED (pre, post, both, linear) and PHASE_ANCHORED_PROCRUSTES
+    Sc, t_cut = 48, 22
+    for mode, ex in (
+        (SVDAttentionMode.BAND_POLAR_DECOUPLED, {"band_polar_placement": "pre"}),
+        (SVDAttentionMode.BAND_POLAR_DECOUPLED, {"band_polar_placement": "post"}),
+        (SVDAttentionMode.BAND_POLAR_DECOUPLED, {"band_polar_placement": "both"}),
+        (SVDAttentionMode.BAND_POLAR_DECOUPLED, {"band_polar_placement": "pre", "band_linear_context": True}),
+        (SVDAttentionMode.PHASE_ANCHORED_PROCRUSTES, {}),
+    ):
+        mod = create_svd_attention(
+            f"c_{mode.value}",
+            dim=64,
+            num_heads=2,
+            mode=mode,
+            svd_rank=16,
+            block_size=16,
+            causal=True,
+            causal_chunk_size=16,
+            use_triton=False,
+            tuple_output=False,
+            **ex,
+        )
+        mod.eval()
+        xc = torch.randn((2, Sc, 64), requires_grad=True)
+        out = mod(xc, rope=mrot)
+        out[:, : t_cut + 1, :].sum().backward()
+        assert float(xc.grad[:, t_cut + 1 :, :].abs().max().item()) == 0.0, f"Causal leak in {mode.value} {ex}"
+
+    # 3. Degenerate tied singular values (s_i == s_j) + vmap safety on BAND_POLAR_DECOUPLED & PHASE_ANCHORED_PROCRUSTES
+    u_orth, _ = torch.linalg.qr(torch.randn(2, 64, 64))
+    x_deg = (u_orth * 2.0).detach().requires_grad_(True)
+    for mode in (SVDAttentionMode.BAND_POLAR_DECOUPLED, SVDAttentionMode.PHASE_ANCHORED_PROCRUSTES):
+        mod = create_svd_attention(
+            f"deg_{mode.value}", dim=64, num_heads=2, mode=mode, svd_rank=16, block_size=16, use_triton=False, tuple_output=False
+        )
+        xd = x_deg.detach().clone().requires_grad_(True)
+        y = mod(xd, rope=mrot)
+        (y * torch.randn_like(y)).sum().backward()
+        assert torch.isfinite(y).all() and torch.isfinite(xd.grad).all()
+
+    # vmap compatibility check
+    mrot_2d = make_decoupled_2d_multirotary(head_dim=32, grid_hw=(4, 4))
+    bp_vmap = create_svd_attention(
+        "bp_vmap", dim=64, num_heads=2, mode=SVDAttentionMode.BAND_POLAR_DECOUPLED, use_triton=False, tuple_output=False
+    )
+    xv = torch.randn(3, 2, 16, 64)
+    yv = torch.vmap(lambda t: bp_vmap(t, rope=mrot_2d))(xv)
+    y_loop = torch.stack([bp_vmap(xv[i], rope=mrot_2d) for i in range(3)], dim=0)
+    assert float((yv - y_loop).abs().max().item()) < 1e-4
+
+
+def test_phase_anchored_procrustes_recovers_shuffled_rotation_zeroshot():
+    """Verify PHASE_ANCHORED_PROCRUSTES recovers unknown Haar O(16) rotation on SHUFFLED distinct K/V streams zero-shot."""
+    from geofractal.router.components.multirotary_component import make_phase_procrustes_multirotary
+
+    torch.manual_seed(2026)
+    B, H, Hd = 8, 2, 16
+    D = H * Hd
+    A_shared, N_novel = 16, 20
+    N_tot = A_shared + N_novel
+
+    shared_k = torch.randn(B, A_shared, D)
+    shared_v = torch.randn(B, A_shared, D)
+    novel_k = torch.randn(B, N_novel, D)
+    novel_v = torch.randn(B, N_novel, D)
+    pick = torch.randint(0, N_novel, (B, N_novel))
+    q_nov = torch.gather(novel_k, 1, pick.unsqueeze(-1).expand(-1, -1, D)) + 0.05 * torch.randn(B, N_novel, D)
+    tgt_nov = torch.gather(novel_v, 1, pick.unsqueeze(-1).expand(-1, -1, D))
+
+    s_ids = torch.arange(A_shared).unsqueeze(0).expand(B, -1)
+    u_ids = torch.full((B, N_novel), -1, dtype=torch.long)
+
+    # Independent random permutations of Stream A and Stream B!
+    pq = torch.rand(B, N_tot).argsort(dim=-1)
+    pk = torch.rand(B, N_tot).argsort(dim=-1)
+
+    q_shuf = torch.gather(torch.cat((shared_k, q_nov), dim=1), 1, pq.unsqueeze(-1).expand(-1, -1, D))
+    q_ids = torch.gather(torch.cat((s_ids, u_ids), dim=1), 1, pq)
+    is_nov = torch.gather(
+        torch.cat((torch.zeros(B, A_shared, dtype=torch.bool), torch.ones(B, N_novel, dtype=torch.bool)), dim=1), 1, pq
+    )
+    tgt_shuf = torch.gather(torch.cat((shared_v, tgt_nov), dim=1), 1, pq.unsqueeze(-1).expand(-1, -1, D))
+
+    k_unrot = torch.gather(torch.cat((shared_k, novel_k), dim=1), 1, pk.unsqueeze(-1).expand(-1, -1, D))
+    v_unrot = torch.gather(torch.cat((shared_v, novel_v), dim=1), 1, pk.unsqueeze(-1).expand(-1, -1, D))
+    k_ids = torch.gather(torch.cat((s_ids, u_ids), dim=1), 1, pk)
+
+    # Exact Mezzadri Haar-uniform random orthogonal rotation R in O(16)
+    Q_raw, R_tri = torch.linalg.qr(torch.randn(B, H, Hd, Hd))
+    sgn = torch.sign(torch.diagonal(R_tri, dim1=-2, dim2=-1))
+    sgn = torch.where(sgn == 0, torch.ones_like(sgn), sgn)
+    R_orth = Q_raw * sgn.unsqueeze(-2)
+    k_rot = torch.matmul(k_unrot.view(B, N_tot, H, Hd).transpose(1, 2), R_orth).transpose(1, 2).reshape(B, N_tot, D)
+    v_rot = torch.matmul(v_unrot.view(B, N_tot, H, Hd).transpose(1, 2), R_orth).transpose(1, 2).reshape(B, N_tot, D)
+
+    def _make_id(mode: SVDAttentionMode, n_anc: int = 0):
+        m = create_svd_attention(
+            f"id_{mode.value}", dim=D, num_heads=H, mode=mode, block_size=Hd,
+            procrustes_anchor_tokens=n_anc, use_triton=False, tuple_output=False
+        )
+        with torch.no_grad():
+            eye = torch.eye(D)
+            m.q_proj.weight.copy_(eye)
+            m.k_proj.weight.copy_(eye)
+            m.v_proj.weight.copy_(eye)
+            m.out_proj.weight.copy_(eye)
+            m.out_proj.bias.zero_()
+            if hasattr(m, "svd_gate"):
+                m.svd_gate.fill_(5.0)
+        return m
+
+    soft = _make_id(SVDAttentionMode.SOFTMAX_QKNORM)
+    fixed_proc = _make_id(SVDAttentionMode.PROCRUSTES_CROSS, n_anc=A_shared)
+    phase_proc = _make_id(SVDAttentionMode.PHASE_ANCHORED_PROCRUSTES)
+    mrot = make_phase_procrustes_multirotary(head_dim=Hd, key_vocab=64)
+
+    mrot.set_streams(key_q={"key": q_ids}, key_k={"key": k_ids})
+    out_phase = phase_proc(q_shuf, context=k_rot, context_v=v_rot, rope=mrot)
+    mrot.clear_streams()
+
+    out_soft = soft(q_shuf, context=k_rot, context_v=v_rot)
+    out_fixed = fixed_proc(q_shuf, context=k_rot, context_v=v_rot)
+
+    mse_soft = float(((out_soft[is_nov] - tgt_shuf[is_nov]) ** 2).mean().item())
+    mse_fixed = float(((out_fixed[is_nov] - tgt_shuf[is_nov]) ** 2).mean().item())
+    mse_phase = float(((out_phase[is_nov] - tgt_shuf[is_nov]) ** 2).mean().item())
+    cos_phase = float(torch.nn.functional.cosine_similarity(out_phase[is_nov], tgt_shuf[is_nov], dim=-1).mean().item())
+    cos_soft = float(torch.nn.functional.cosine_similarity(out_soft[is_nov], tgt_shuf[is_nov], dim=-1).mean().item())
+    assert mse_phase < mse_soft / 3.0, f"Expected phase-anchored << softmax: phase={mse_phase:.4f}, soft={mse_soft:.4f}"
+    assert mse_phase < mse_fixed / 3.0, f"Expected phase-anchored << fixed-shuffled: phase={mse_phase:.4f}, fixed={mse_fixed:.4f}"
+    assert cos_phase > 0.90 and abs(cos_soft) < 0.15, f"cos_phase={cos_phase:.4f}, cos_soft={cos_soft:.4f}"
+
+
+def test_all_remaining_ropes_and_wave5_smoke_benchmarks(tmp_path: Path):
+    """Verify every newly wired RoPE family forwards/backwards cleanly and all Wave 5 CLI smoke tasks pass."""
+    from geofractal.router.components.svd_attention_bench import _build_rope_variant
+
+    new_ropes = [
+        "yarn", "partial", "dual_lerp", "dual_phase", "tri_bary", "tri_phase",
+        "quad_simplex", "golden_irrational", "residue", "axial2d_ntk",
+        "axial2d_golden", "prime_cantor", "multirotary_1d", "multirotary_2d",
+    ]
+    for rk in new_ropes:
+        rope = _build_rope_variant(rk, head_dim=16, seq_len=16)
+        mod = create_svd_attention(
+            f"r_{rk}", dim=64, num_heads=4, mode=SVDAttentionMode.BAND_POLAR_DECOUPLED, use_triton=False, tuple_output=False
+        )
+        x = torch.randn(2, 16, 64, requires_grad=True)
+        y = mod(x, rope=rope)
+        assert torch.isfinite(y).all(), f"Non-finite output for rope={rk}"
+        y.pow(2).mean().backward()
+        assert torch.isfinite(x.grad).all(), f"Non-finite grad for rope={rk}"
+
+    q_tasks = [
+        {"task_id": "w5_smoke_pa", "type": "w5_phase_anchored_procrustes_shuffled_frames", "params": {"smoke": True}},
+        {"task_id": "w5_smoke_mrot", "type": "w5_decoupled_multirotary_crucible", "params": {"smoke": True}},
+        {"task_id": "w5_smoke_2d", "type": "w5_band_split_2d_vision_and_scaling", "params": {"smoke": True}},
+        {"task_id": "w5_smoke_c10", "type": "w5_remaining_ropes_cifar10", "params": {"smoke": True}},
+    ]
+    q_file = tmp_path / "w5_smoke_queue.json"
+    q_file.write_text(json.dumps(q_tasks, indent=2), encoding="utf-8")
+    out_dir = tmp_path / "w5_runs"
+    rc = bench_cli_main(["--queue", str(q_file), "--output-dir", str(out_dir), "--no-hf"])
+    assert rc == 0
+    for t in q_tasks:
+        rec = json.loads((out_dir / f"{t['task_id']}.json").read_text(encoding="utf-8"))
+        assert rec["status"] == "ok", f"Task {t['task_id']} errored: {rec.get('error')}"
+        assert rec["output"]["passed"] is True
+
 

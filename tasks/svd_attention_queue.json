@@ -336,5 +336,98 @@
       "smoke": false,
       "seed": 42
     }
+  },
+  {
+    "task_id": "19_w5_phase_anchored_procrustes_shuffled_frames",
+    "type": "w5_phase_anchored_procrustes_shuffled_frames",
+    "enabled": true,
+    "description": "Wave 5 Headline: Zero-anchor Phase-Anchored Procrustes cross-sense alignment under SHUFFLED positions & unknown per-sample O(16) and O(32) rotations on completely novel un-keyed queries + fresh random phase swap.",
+    "params": {
+      "smoke": false,
+      "steps": 400,
+      "seed": 42
+    }
+  },
+  {
+    "task_id": "20_w5_decoupled_multirotary_crucible",
+    "type": "w5_decoupled_multirotary_crucible",
+    "enabled": true,
+    "description": "Wave 5 Headline: Decoupled MultiRotary (Relative|Content|4x4 Simplex Address|Shifted-Next FHRR Key) comparing Plain Softmax vs Polar vs Band-Polar (pre/post/both) with 5x distractor amplitude stress, band-off causal toggles, fresh phase swap, and exact Aleph abstention + .safetensors upload.",
+    "params": {
+      "smoke": false,
+      "steps": 700,
+      "n_rec": 16,
+      "seed": 42
+    }
+  },
+  {
+    "task_id": "21_w5_remaining_ropes_causal_mqar",
+    "type": "w3_causal_mqar_rope_x_svd",
+    "enabled": true,
+    "description": "Wave 5: All 10 remaining AbstractEyes RoPE families (YaRN, Partial, Dual lerp/phase, Tri bary/phase, Quad, Golden-Irrational, Residue, PrimeCantor) x softmax_qknorm / polar_spectral / band_polar_decoupled on verified Causal MQAR.",
+    "params": {
+      "smoke": false,
+      "steps": 700,
+      "n_pairs": 16,
+      "rope_kinds": [
+        "yarn",
+        "partial",
+        "dual_lerp",
+        "dual_phase",
+        "tri_bary",
+        "tri_phase",
+        "quad_simplex",
+        "golden_irrational",
+        "residue",
+        "prime_cantor"
+      ],
+      "modes": [
+        "softmax_qknorm",
+        "polar_spectral",
+        "band_polar_decoupled"
+      ],
+      "seed": 42
+    }
+  },
+  {
+    "task_id": "22_w5_band_split_2d_vision_and_scaling",
+    "type": "w5_band_split_2d_vision_and_scaling",
+    "enabled": true,
+    "description": "Wave 5: 2D DecoupledMultiRotary (Axial2D golden + Content + 4x4 spatial compartment simplex Address) on 1,024-token CIFAR-10 Pixel-ViT and 6L Transformer scaling (S=512..8,192) + .safetensors upload.",
+    "params": {
+      "smoke": false,
+      "pixel_steps": 600,
+      "seed": 42
+    }
+  },
+  {
+    "task_id": "23_w5_remaining_ropes_real_cifar10",
+    "type": "w5_remaining_ropes_cifar10",
+    "enabled": true,
+    "description": "Wave 5: Real CIFAR-10 Patch-4 ViT across all 8 remaining vision/2D/multirotary RoPE families (Partial, Dual lerp, Tri bary, Quad, Axial2D NTK/Golden, PrimeCantor, DecoupledMultiRotary-2D) x softmax_qknorm / polar_chordal / band_polar_decoupled + .safetensors upload.",
+    "params": {
+      "smoke": false,
+      "steps": 600,
+      "batch_size": 128,
+      "dim": 256,
+      "depth": 6,
+      "num_heads": 8,
+      "rope_kinds": [
+        "partial",
+        "dual_lerp",
+        "tri_bary",
+        "quad_simplex",
+        "axial2d_ntk",
+        "axial2d_golden",
+        "prime_cantor",
+        "multirotary_2d"
+      ],
+      "modes": [
+        "softmax_qknorm",
+        "polar_chordal",
+        "band_polar_decoupled"
+      ],
+      "seed": 42
+    }
   }
 ]

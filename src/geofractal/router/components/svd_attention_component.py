@@ -309,7 +309,7 @@ def _apply_rope_compat(rope: Any, q: Tensor, k: Tensor, seq_len_q: int, seq_len_
     """Apply any GeoFractal RoPE component or callable cleanly to (B, H, S, Hd)."""
     if rope is None:
         return q, k
-    if seq_len_q == seq_len_k:
+    if seq_len_q == seq_len_k or hasattr(rope, "band_pair_spans"):
         if hasattr(rope, "rotate"):
             try:
                 return rope.rotate(q, k, seq_len=seq_len_q)
@@ -366,6 +366,8 @@ class SVDAttentionMode(str, Enum):
     PROCRUSTES_CROSS = "procrustes_cross"
     HYBRID_SVD_SOFTMAX = "hybrid_svd_softmax"
     HYBRID_SVD_CHORDAL = "hybrid_svd_chordal"
+    BAND_POLAR_DECOUPLED = "band_polar_decoupled"
+    PHASE_ANCHORED_PROCRUSTES = "phase_anchored_procrustes"
     SOFTMAX_QKNORM = "softmax_qknorm"
     CHORDAL_QKNORM = "chordal_qknorm"
     RANDOM_BASIS_NULL = "random_basis_null"
@@ -397,6 +399,13 @@ class SVDAttentionConfig:
     zero_init_out: bool = False   # True -> exact 0.0 residual block birth (e.g. specialist)
     hybrid_init_svd_weight: float = 0.5
     procrustes_anchor_tokens: int = 0  # >0: pre-align K & V via shared anchor slots before SDPA
+    # Decoupled Multirotary + SVD options (`band_polar_decoupled`, `phase_anchored_procrustes`)
+    band_polar_placement: str = "pre"  # "pre" (before rotary), "post" (after rotary), or "both"
+    band_pair_unit_norm: bool = True   # Equalize 2D pair radii on routing bands (replaces manual rho hold!)
+    band_chordal: bool = False         # Use unit-sphere chordal differential on band_polar_decoupled
+    band_linear_context: bool = False  # Use linear O(S) spectral SVD after band Polar decoupling
+    phase_procrustes_temp: float = 12.0
+    phase_procrustes_conf_thresh: float = 0.25
     # Standard Transformer options
     qkv_bias: bool = False
     out_bias: bool = True
@@ -412,6 +421,8 @@ class SVDAttentionConfig:
             raise ValueError(f"svd_rank must be >= 2, got {self.svd_rank}")
         if self.block_size < 2 or self.block_size > 32:
             raise ValueError(f"block_size must be in [2, 32], got {self.block_size}")
+        if self.band_polar_placement not in ("pre", "post", "both"):
+            raise ValueError(f"band_polar_placement must be 'pre', 'post', or 'both', got {self.band_polar_placement!r}")
 
     @property
     def head_dim(self) -> int:
@@ -429,6 +440,7 @@ class SVDAttentionComponent(TorchComponent):
     Compatible with:
       - `geofractal.router.components.transformer_component` (`forward(x, mask=..., rope=..., return_info=...)`)
       - Cross-attention (`forward(x, context=ctx, mask=..., rope=...)`)
+      - `DecoupledMultiRotary` (automatic band-local Polar decoupling & Phase-Anchored Procrustes)
       - `torch.compile` (pure tensor path when `return_info=False`)
       - `WideRouter` (`vmap`-safe fallback when funcorch-wrapped)
     """
@@ -479,7 +491,7 @@ class SVDAttentionComponent(TorchComponent):
             SVDAttentionMode.HYBRID_SVD_SOFTMAX,
             SVDAttentionMode.HYBRID_SVD_CHORDAL,
             SVDAttentionMode.RANDOM_BASIS_NULL,
-        ):
+        ) or (self.mode == SVDAttentionMode.BAND_POLAR_DECOUPLED and config.band_linear_context):
             init_logit = math.log(max(config.spectral_alpha_init, 1e-4) / max(1.0 - config.spectral_alpha_init, 1e-4))
             self.spectral_alpha_logit = nn.Parameter(
                 torch.full((1, self.num_heads, 1), init_logit),
@@ -500,6 +512,8 @@ class SVDAttentionComponent(TorchComponent):
             SVDAttentionMode.PROCRUSTES_CROSS,
             SVDAttentionMode.HYBRID_SVD_SOFTMAX,
             SVDAttentionMode.HYBRID_SVD_CHORDAL,
+            SVDAttentionMode.BAND_POLAR_DECOUPLED,
+            SVDAttentionMode.PHASE_ANCHORED_PROCRUSTES,
         ):
             if config.zero_init_gate:
                 gate_val = 0.0
@@ -508,16 +522,30 @@ class SVDAttentionComponent(TorchComponent):
                 gate_val = math.atanh(w0)
             elif self.mode == SVDAttentionMode.PROCRUSTES_CROSS and config.procrustes_anchor_tokens > 0:
                 gate_val = 2.0  # tanh(2.0) ~ 0.964 -> load-bearing frame alignment from step 0
+            elif self.mode == SVDAttentionMode.PHASE_ANCHORED_PROCRUSTES:
+                gate_val = 2.5  # tanh(2.5) ~ 0.987 -> sharp zero-shot phase-anchored alignment
+            elif self.mode == SVDAttentionMode.BAND_POLAR_DECOUPLED:
+                gate_val = 2.0  # load-bearing per-band Polar decoupling from step 0
             else:
                 gate_val = 0.5
             self.svd_gate = nn.Parameter(torch.full((1, self.num_heads, 1, 1), float(gate_val)))
+
+        if self.mode == SVDAttentionMode.BAND_POLAR_DECOUPLED:
+            # Up to 8 disjoint bands; exp(0) = 1.0 at birth
+            self.band_log_gain = nn.Parameter(torch.zeros(1, self.num_heads, 8))
+
+        if self.mode == SVDAttentionMode.PHASE_ANCHORED_PROCRUSTES:
+            # Softplus inverse of phase_procrustes_temp so effective temperature starts at config value
+            t0 = max(float(config.phase_procrustes_temp), 0.5)
+            inv_sp = math.log(math.expm1(t0)) if t0 < 20.0 else t0
+            self.phase_temp_logit = nn.Parameter(torch.full((1, self.num_heads, 1, 1), inv_sp))
 
         if self.mode in (
             SVDAttentionMode.CHORDAL_QKNORM,
             SVDAttentionMode.POLAR_CHORDAL,
             SVDAttentionMode.SPECTRAL_CHORDAL,
             SVDAttentionMode.HYBRID_SVD_CHORDAL,
-        ):
+        ) or (self.mode == SVDAttentionMode.BAND_POLAR_DECOUPLED and config.band_chordal):
             self.chord_alpha = nn.Parameter(torch.ones(1, self.num_heads, 1, 1))
 
     # -------------------------------------------------------------------------
@@ -892,6 +920,330 @@ class SVDAttentionComponent(TorchComponent):
         return out.to(v_bar.dtype), None
 
     # -------------------------------------------------------------------------
+    # Mode 4: Band-Polar Decoupled Multirotary SVD Attention
+    # -------------------------------------------------------------------------
+
+    def _get_band_spans(self, rope: Optional[Any]) -> List[Tuple[str, int, int, str]]:
+        """Return disjoint rotate-half pair spans `[(name, st, ed, role), ...]` covering `[0, Hd // 2)`."""
+        if rope is not None and hasattr(rope, "band_pair_spans"):
+            spans = list(rope.band_pair_spans())
+            if spans:
+                return spans
+        P = self.head_dim // 2
+        step = max(2, min(self.config.block_size // 2, P))
+        out: List[Tuple[str, int, int, str]] = []
+        st = 0
+        idx = 0
+        while st < P:
+            ed = min(P, st + step)
+            # Avoid 1-pair tail if possible
+            if P - ed == 1:
+                ed = P
+            out.append((f"band_{idx}", st, ed, "context"))
+            st = ed
+            idx += 1
+        return out
+
+    def _polar_decouple_bands(
+        self,
+        x: Tensor,
+        spans: List[Tuple[str, int, int, str]],
+        *,
+        causal: bool,
+    ) -> Tensor:
+        """Apply RMS-matched per-band Triton Polar (`d_b <= 16` peak speed!) + routing pair unit-norm.
+
+        - Bidirectional (`causal=False`): per-head Polar over `(S, d_b)` orthogonalizes every band's
+          feature axes independently -> zero cross-band covariance bleed and uniform pair energy.
+        - Causal (`causal=True`): strictly per-token across-heads Polar `(H, d_b)` + per-pair unit
+          normalization on routing bands -> exact `0.0` future-token leak and zero manual `rho` hack!
+        """
+        B, H, S, Hd = x.shape
+        P = Hd // 2
+        with _fp32_guard(x.device):
+            xf = x.float()
+            first_chunks: List[Tensor] = []
+            second_chunks: List[Tensor] = []
+            gains = torch.exp(self.band_log_gain.float().clamp(min=-2.0, max=2.0))  # (1, H, 8)
+
+            for idx, (_, st, ed, role) in enumerate(spans):
+                pb = ed - st
+                db = 2 * pb
+                a_raw = xf[..., st:ed]
+                b_raw = xf[..., P + st : P + ed]
+                xb = torch.cat((a_raw, b_raw), dim=-1)  # (B, H, S, db)
+
+                if db >= 2:
+                    if causal:
+                        if H >= 2 and db <= 32:
+                            mat = xb.transpose(1, 2).contiguous().reshape(B * S, H, db)
+                            rms = mat.pow(2).mean(dim=(-2, -1), keepdim=True).clamp(min=1e-12).sqrt()
+                            pol = _safe_polar(
+                                mat, use_triton=self.config.use_triton, compute_dtype=self.config.compute_dtype
+                            )
+                            pol_rms = pol.pow(2).mean(dim=(-2, -1), keepdim=True).clamp(min=1e-12).sqrt()
+                            xb_pol = (pol * (rms / pol_rms)).view(B, S, H, db).transpose(1, 2)
+                        else:
+                            xb_pol = xb
+                    else:
+                        if db <= 32 and S >= 2:
+                            mat = xb.reshape(B * H, S, db)
+                            rms = mat.pow(2).mean(dim=(-2, -1), keepdim=True).clamp(min=1e-12).sqrt()
+                            pol = _safe_polar(
+                                mat, use_triton=self.config.use_triton, compute_dtype=self.config.compute_dtype
+                            )
+                            pol_rms = pol.pow(2).mean(dim=(-2, -1), keepdim=True).clamp(min=1e-12).sqrt()
+                            xb_pol = (pol * (rms / pol_rms)).view(B, H, S, db)
+                        else:
+                            xb_pol = xb
+                else:
+                    xb_pol = xb
+
+                a_dec = xb_pol[..., :pb]
+                b_dec = xb_pol[..., pb:]
+
+                # On discrete routing bands (`address`, `key_same`, `key_next`), equalize every 2D pair's
+                # radius differentiably so no competitor key can outvote exact phase cancellation by norm!
+                if self.config.band_pair_unit_norm and role == "routing":
+                    rad = (a_dec * a_dec + b_dec * b_dec + 1e-6).sqrt()
+                    # Match average pair norm of RMS-normalized head (~sqrt(2)) so routing band matches QK scale
+                    a_dec = (a_dec / rad) * math.sqrt(2.0)
+                    b_dec = (b_dec / rad) * math.sqrt(2.0)
+
+                g_b = gains[:, :, min(idx, 7)].unsqueeze(-1).unsqueeze(-1)  # (1, H, 1, 1)
+                first_chunks.append(a_dec * g_b)
+                second_chunks.append(b_dec * g_b)
+
+            x_dec = torch.cat(first_chunks + second_chunks, dim=-1)
+            gate = torch.tanh(self.svd_gate.float())  # exact 0.0 at zero_init_gate=True
+            out = xf + gate * (x_dec - xf)
+        return out.to(x.dtype)
+
+    def _band_polar_decoupled_forward(
+        self,
+        q_raw: Tensor,
+        k_raw: Tensor,
+        v: Tensor,
+        rope: Optional[Any],
+        bool_mask: Optional[Tensor],
+        Nq: int,
+        Nk: int,
+        *,
+        is_cross: bool = False,
+    ) -> Tuple[Tensor, Optional[Tensor]]:
+        """Per-band Polar decoupling around `DecoupledMultiRotary` (supports `pre`, `post`, `both`,
+        optional Chordal differential, and optional `O(S)` linear-time spectral readout).
+        """
+        spans = self._get_band_spans(rope)
+        placement = self.config.band_polar_placement
+        causal = self.config.causal
+
+        q, k = q_raw, k_raw
+        if placement in ("pre", "both"):
+            q = self._polar_decouple_bands(q, spans, causal=causal)
+            k = self._polar_decouple_bands(k, spans, causal=causal)
+
+        if rope is not None:
+            q, k = _apply_rope_compat(rope, q, k, Nq, Nk)
+
+        if placement == "post":
+            q = self._polar_decouple_bands(q, spans, causal=causal)
+            k = self._polar_decouple_bands(k, spans, causal=causal)
+
+        singular_vals: Optional[Tensor] = None
+        if self.config.band_linear_context:
+            with _fp32_guard(q.device):
+                v_use = F.normalize(v.float(), dim=-1, eps=1e-6) if self.config.band_chordal else v.float()
+                if causal and (not is_cross):
+                    u_out, singular_vals = self._spectral_basis_causal(q.float(), k.float(), v_use, bool_mask)
+                else:
+                    u_out, singular_vals = self._spectral_basis_bidirectional(
+                        q.float(), k.float(), v_use, bool_mask, random_null=False
+                    )
+                if self.config.band_chordal:
+                    ref_hat = v_use if Nq == Nk else F.normalize(q.float(), dim=-1, eps=1e-6)
+                    out = u_out - self.chord_alpha.float() * ref_hat
+                else:
+                    out = u_out
+                if placement == "both":
+                    pol_out = self._apply_polar_block(out)
+                    gate = torch.tanh(self.svd_gate.float())
+                    out = out + gate * (pol_out - out)
+            return out.to(q.dtype), singular_vals
+
+        if self.config.band_chordal:
+            with _fp32_guard(q.device):
+                v_hat = F.normalize(v.float(), dim=-1, eps=1e-6)
+                u_bar = self._sdpa(q.float(), k.float(), v_hat, bool_mask, causal=causal)
+                ref_hat = v_hat if Nq == Nk else F.normalize(q.float(), dim=-1, eps=1e-6)
+                out = u_bar - self.chord_alpha.float() * ref_hat
+                if placement == "both":
+                    pol_out = self._apply_polar_block(out)
+                    gate = torch.tanh(self.svd_gate.float())
+                    out = out + gate * (pol_out - out)
+            return out.to(q.dtype), None
+
+        out = self._sdpa(q, k, v, bool_mask, causal=causal)
+        if placement == "both":
+            with _fp32_guard(out.device):
+                xf = out.float()
+                pol_out = self._apply_polar_block(xf)
+                gate = torch.tanh(self.svd_gate.float())
+                out = (xf + gate * (pol_out - xf)).to(out.dtype)
+        return out, None
+
+    # -------------------------------------------------------------------------
+    # Mode 5: Phase-Anchored Procrustes Cross-Sense Alignment (Zero Fixed Anchors!)
+    # -------------------------------------------------------------------------
+
+    def _phase_anchored_procrustes_forward(
+        self,
+        q_raw: Tensor,
+        k_raw: Tensor,
+        v: Tensor,
+        rope: Optional[Any],
+        bool_mask: Optional[Tensor],
+        Nq: int,
+        Nk: int,
+    ) -> Tuple[Tensor, Optional[Tensor]]:
+        """Automatic zero-anchor Orthogonal Procrustes alignment driven by multirotary phase correspondence.
+
+        1. Uses the content-free multirotary routing band (`rope.compute_routing_carriers`) to compute
+           rotation-invariant phase correspondences `P_phase [B, H, Nq, Nk]` and match confidences
+           `w_conf [B, Nq]` — completely immune to unknown orthogonal rotations `R in O(d)` on `K, V`
+           and completely invariant to token shuffling!
+        2. Solves differentiable Triton Polar `R* = Polar(Q^T diag(w_conf) P_phase K / sum(w_conf) + eps I)`
+           over `block_size`-width feature blocks.
+        3. Aligns ALL keys and values (`K_al = K (R*)^T`, `V_al = V (R*)^T`) into Q's coordinate frame
+           so even completely novel, un-keyed queries retrieve accurately from the rotated stream!
+        """
+        B, H, _, Hd = q_raw.shape
+        b = min(self.config.block_size, Hd)
+        if Hd % b != 0 or b < 2:
+            q_rot, k_rot = _apply_rope_compat(rope, q_raw, k_raw, Nq, Nk) if rope is not None else (q_raw, k_raw)
+            return self._sdpa(q_rot, k_rot, v, bool_mask, causal=self.config.causal), None
+        n_blk = Hd // b
+
+        carriers = None
+        if rope is not None and hasattr(rope, "compute_routing_carriers"):
+            carriers = rope.compute_routing_carriers(B, Nq, Nk, q_raw.device)
+
+        with _fp32_guard(q_raw.device):
+            temp = F.softplus(self.phase_temp_logit.float()).clamp(min=0.5, max=40.0)  # (1, H, 1, 1)
+            qf_all = q_raw.float()
+            kf_all = k_raw.float()
+            vf_all = v.float()
+
+            if carriers is not None:
+                cq, ck, q_bound, k_bound = carriers
+                # (B, Nq, Nk) in [-1, 1], exact +1.0 on matching keys regardless of frame rotation!
+                cos_phase = torch.matmul(cq, ck.transpose(-1, -2))
+                logits_p = cos_phase[:, None, :, :] * temp  # (B, H, Nq, Nk)
+                k_allow = k_bound[:, None, None, :]  # (B, 1, 1, Nk)
+                if bool_mask is not None:
+                    k_allow = k_allow & bool_mask
+                if self.config.causal and Nq == Nk:
+                    tri = torch.tril(torch.ones((Nq, Nk), device=q_raw.device, dtype=torch.bool))[None, None]
+                    k_allow = k_allow & tri
+                row_any = k_allow.any(dim=-1, keepdim=True)
+                safe_allow = k_allow | (~row_any)
+                logits_p = logits_p.masked_fill(~safe_allow, -1e4)
+                P_phase = torch.softmax(logits_p, dim=-1) * row_any.float()
+
+                peak = cos_phase.masked_fill(~k_bound[:, None, :], -1.0).max(dim=-1).values  # (B, Nq)
+                w_conf = F.relu(peak - float(self.config.phase_procrustes_conf_thresh)).pow(2) * q_bound.float()
+                w_conf_h = w_conf[:, None, :, None]  # (B, 1, Nq, 1)
+            else:
+                # Fallback without explicit DecoupledMultiRotary streams: use second half of pairs as phase channel
+                P = Hd // 2
+                p_half = max(1, P // 2)
+                qp = torch.cat((qf_all[..., p_half:P], qf_all[..., P + p_half :]), dim=-1)
+                kp = torch.cat((kf_all[..., p_half:P], kf_all[..., P + p_half :]), dim=-1)
+                qp = F.normalize(qp, dim=-1, eps=1e-6)
+                kp = F.normalize(kp, dim=-1, eps=1e-6)
+                cos_phase = torch.matmul(qp, kp.transpose(-1, -2))  # (B, H, Nq, Nk)
+                logits_p = cos_phase * temp
+                if bool_mask is not None:
+                    row_any = bool_mask.any(dim=-1, keepdim=True)
+                    logits_p = logits_p.masked_fill(~(bool_mask | (~row_any)), -1e4)
+                if self.config.causal and Nq == Nk:
+                    tri = torch.tril(torch.ones((Nq, Nk), device=q_raw.device, dtype=torch.bool))[None, None]
+                    logits_p = logits_p.masked_fill(~tri, -1e4)
+                P_phase = torch.softmax(logits_p, dim=-1)
+                w_conf_h = torch.ones((B, H, Nq, 1), device=q_raw.device, dtype=torch.float32)
+
+            eye = torch.eye(b, device=q_raw.device, dtype=torch.float32).unsqueeze(0)
+            k_blk = kf_all.reshape(B * H, Nk, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, Nk, b)
+            v_blk = vf_all.reshape(B * H, Nk, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, Nk, b)
+
+            if self.config.causal and Nq == Nk:
+                # Strictly causal chunked prefix Procrustes (zero future leak!)
+                C_sz = max(16, int(self.config.causal_chunk_size))
+                n_chunks = (Nq + C_sz - 1) // C_sz
+                q_blk = qf_all.reshape(B * H, Nq, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, Nq, b)
+                # Matched keys at each query position (already strictly causal via P_phase)
+                k_matched = torch.matmul(P_phase, kf_all)
+                km_blk = k_matched.reshape(B * H, Nq, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, Nq, b)
+                w_blk = w_conf_h.expand(B, H, Nq, 1).reshape(B * H, Nq, 1).unsqueeze(1).expand(-1, n_blk, -1, -1).reshape(B * H * n_blk, Nq, 1)
+
+                cov_run = torch.zeros((B * H * n_blk, b, b), device=q_raw.device, dtype=torch.float32)
+                w_run = torch.zeros((B * H * n_blk, 1, 1), device=q_raw.device, dtype=torch.float32)
+                v_al_chunks: List[Tensor] = []
+                # Run causal SDPA first then align chunk-by-chunk with strictly past R*
+                q_rot, k_rot = _apply_rope_compat(rope, q_raw, k_raw, Nq, Nk) if rope is not None else (q_raw, k_raw)
+                v_bar = self._sdpa(q_rot.float(), k_rot.float(), vf_all, bool_mask, causal=True)
+                vb_blk = v_bar.reshape(B * H, Nq, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, Nq, b)
+                for ci in range(n_chunks):
+                    st = ci * C_sz
+                    ed = min(Nq, st + C_sz)
+                    if ci == 0:
+                        v_al_chunks.append(vb_blk[:, st:ed, :])
+                    else:
+                        C_past = cov_run / w_run.clamp(min=1e-4) + 1e-4 * eye
+                        R_past = _safe_polar(
+                            C_past, use_triton=self.config.use_triton, compute_dtype=self.config.compute_dtype
+                        )
+                        v_al_chunks.append(torch.matmul(vb_blk[:, st:ed, :], R_past.transpose(-2, -1)))
+                    qw = q_blk[:, st:ed, :] * w_blk[:, st:ed, :]
+                    cov_run = cov_run + torch.matmul(qw.transpose(-2, -1), km_blk[:, st:ed, :])
+                    w_run = w_run + w_blk[:, st:ed, :].sum(dim=1, keepdim=True)
+                v_aligned = torch.cat(v_al_chunks, dim=1).view(B, H, n_blk, Nq, b).transpose(2, 3).reshape(B, H, Nq, Hd)
+                gate = torch.tanh(self.svd_gate.float())
+                out = v_bar + gate * (v_aligned - v_bar)
+                return out.to(q_raw.dtype), None
+
+            # Bidirectional / Cross-Attention: recover global frame rotation R* BEFORE final SDPA!
+            k_matched = torch.matmul(P_phase, kf_all)  # (B, H, Nq, Hd)
+            qw_all = qf_all * w_conf_h  # (B, H, Nq, Hd)
+            qw_blk = qw_all.reshape(B * H, Nq, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, Nq, b)
+            km_blk = k_matched.reshape(B * H, Nq, n_blk, b).transpose(1, 2).reshape(B * H * n_blk, Nq, b)
+            w_sum = (
+                w_conf_h.expand(B, H, Nq, 1)
+                .sum(dim=2, keepdim=True)
+                .reshape(B * H, 1, 1, 1)
+                .expand(-1, n_blk, 1, 1)
+                .reshape(B * H * n_blk, 1, 1)
+                .clamp(min=1e-4)
+            )
+            C = torch.matmul(qw_blk.transpose(-2, -1), km_blk) / w_sum + 1e-4 * eye
+            R_star = _safe_polar(C, use_triton=self.config.use_triton, compute_dtype=self.config.compute_dtype)
+
+            k_al = torch.matmul(k_blk, R_star.transpose(-2, -1)).view(B, H, n_blk, Nk, b).transpose(2, 3).reshape(B, H, Nk, Hd)
+            v_al = torch.matmul(v_blk, R_star.transpose(-2, -1)).view(B, H, n_blk, Nk, b).transpose(2, 3).reshape(B, H, Nk, Hd)
+
+            gate = torch.tanh(self.svd_gate.float())  # exact 0.0 when zero_init_gate=True
+            k_eff = kf_all + gate * (k_al - kf_all)
+            v_eff = vf_all + gate * (v_al - vf_all)
+
+            if rope is not None:
+                q_fin, k_fin = _apply_rope_compat(rope, qf_all, k_eff, Nq, Nk)
+            else:
+                q_fin, k_fin = qf_all, k_eff
+
+            out = self._sdpa(q_fin, k_fin, v_eff, bool_mask, causal=False)
+        return out.to(q_raw.dtype), None
+
+    # -------------------------------------------------------------------------
     # Forward Dispatch
     # -------------------------------------------------------------------------
 
@@ -915,87 +1267,97 @@ class SVDAttentionComponent(TorchComponent):
         k = self.k_norm(self.k_proj(k_in).view(B, Nk, H, Hd).transpose(1, 2))
         v = self.v_proj(v_in).view(B, Nk, H, Hd).transpose(1, 2)
 
-        if rope is not None:
-            q, k = _apply_rope_compat(rope, q, k, Nq, Nk)
-
         bool_mask = _prepare_bool_mask(mask, B, Nq, Nk, x.device)
         singular_vals: Optional[Tensor] = None
 
-        if self.mode == SVDAttentionMode.SOFTMAX_QKNORM:
-            attn_out = self._sdpa(q, k, v, bool_mask, causal=self.config.causal)
-
-        elif self.mode == SVDAttentionMode.CHORDAL_QKNORM:
-            with _fp32_guard(x.device):
-                v_hat = F.normalize(v.float(), dim=-1, eps=1e-6)
-                u_bar = self._sdpa(q.float(), k.float(), v_hat, bool_mask, causal=self.config.causal)
-                ref_hat = v_hat if Nq == Nk else F.normalize(q.float(), dim=-1, eps=1e-6)
-                attn_out = (u_bar - self.chord_alpha.float() * ref_hat).to(x.dtype)
-
-        elif self.mode == SVDAttentionMode.SPECTRAL_BASIS:
-            if self.config.causal and context is None:
-                attn_out, singular_vals = self._spectral_basis_causal(q, k, v, bool_mask)
-            else:
-                attn_out, singular_vals = self._spectral_basis_bidirectional(
-                    q, k, v, bool_mask, random_null=False
-                )
-
-        elif self.mode == SVDAttentionMode.SPECTRAL_CHORDAL:
-            # Pure O(S * d * r) linear-time sign-invariant SVD attention + unit-sphere chordal differential
-            with _fp32_guard(x.device):
-                v_hat = F.normalize(v.float(), dim=-1, eps=1e-6)
-                if self.config.causal and context is None:
-                    u_svd, singular_vals = self._spectral_basis_causal(q.float(), k.float(), v_hat, bool_mask)
-                else:
-                    u_svd, singular_vals = self._spectral_basis_bidirectional(
-                        q.float(), k.float(), v_hat, bool_mask, random_null=False
-                    )
-                ref_hat = v_hat if Nq == Nk else F.normalize(q.float(), dim=-1, eps=1e-6)
-                attn_out = (u_svd - self.chord_alpha.float() * ref_hat).to(x.dtype)
-
-        elif self.mode == SVDAttentionMode.RANDOM_BASIS_NULL:
-            attn_out, singular_vals = self._spectral_basis_bidirectional(
-                q, k, v, bool_mask, random_null=True
+        # Modes that orchestrate rotary application around pre-rotary Polar / Procrustes alignment
+        if self.mode == SVDAttentionMode.BAND_POLAR_DECOUPLED:
+            attn_out, singular_vals = self._band_polar_decoupled_forward(
+                q, k, v, rope, bool_mask, Nq, Nk, is_cross=(context is not None)
             )
-
-        elif self.mode == SVDAttentionMode.POLAR_SPECTRAL:
-            attn_out, singular_vals = self._polar_spectral_forward(q, k, v, bool_mask)
-
-        elif self.mode == SVDAttentionMode.POLAR_CHORDAL:
-            attn_out, singular_vals = self._polar_chordal_forward(q, k, v, bool_mask)
-
-        elif self.mode == SVDAttentionMode.PROCRUSTES_CROSS:
-            attn_out, singular_vals = self._procrustes_cross_forward(
-                q, k, v, bool_mask, is_cross=(context is not None)
+        elif self.mode == SVDAttentionMode.PHASE_ANCHORED_PROCRUSTES:
+            attn_out, singular_vals = self._phase_anchored_procrustes_forward(
+                q, k, v, rope, bool_mask, Nq, Nk
             )
-
-        elif self.mode == SVDAttentionMode.HYBRID_SVD_SOFTMAX:
-            sdpa_out = self._sdpa(q, k, v, bool_mask, causal=self.config.causal)
-            if self.config.causal and context is None:
-                svd_out, singular_vals = self._spectral_basis_causal(q, k, v, bool_mask)
-            else:
-                svd_out, singular_vals = self._spectral_basis_bidirectional(
-                    q, k, v, bool_mask, random_null=False
-                )
-            w = torch.tanh(self.svd_gate.float()).to(sdpa_out.dtype)
-            attn_out = sdpa_out + w * (svd_out - sdpa_out)
-
-        elif self.mode == SVDAttentionMode.HYBRID_SVD_CHORDAL:
-            with _fp32_guard(x.device):
-                v_hat = F.normalize(v.float(), dim=-1, eps=1e-6)
-                u_bar = self._sdpa(q.float(), k.float(), v_hat, bool_mask, causal=self.config.causal)
-                if self.config.causal and context is None:
-                    u_svd, singular_vals = self._spectral_basis_causal(q.float(), k.float(), v_hat, bool_mask)
-                else:
-                    u_svd, singular_vals = self._spectral_basis_bidirectional(
-                        q.float(), k.float(), v_hat, bool_mask, random_null=False
-                    )
-                w = torch.tanh(self.svd_gate.float())
-                u_mix = u_bar + w * (u_svd - u_bar)
-                ref_hat = v_hat if Nq == Nk else F.normalize(q.float(), dim=-1, eps=1e-6)
-                attn_out = (u_mix - self.chord_alpha.float() * ref_hat).to(x.dtype)
-
         else:
-            raise ValueError(f"Unsupported SVDAttentionMode: {self.mode}")
+            if rope is not None:
+                q, k = _apply_rope_compat(rope, q, k, Nq, Nk)
+
+            if self.mode == SVDAttentionMode.SOFTMAX_QKNORM:
+                attn_out = self._sdpa(q, k, v, bool_mask, causal=self.config.causal)
+
+            elif self.mode == SVDAttentionMode.CHORDAL_QKNORM:
+                with _fp32_guard(x.device):
+                    v_hat = F.normalize(v.float(), dim=-1, eps=1e-6)
+                    u_bar = self._sdpa(q.float(), k.float(), v_hat, bool_mask, causal=self.config.causal)
+                    ref_hat = v_hat if Nq == Nk else F.normalize(q.float(), dim=-1, eps=1e-6)
+                    attn_out = (u_bar - self.chord_alpha.float() * ref_hat).to(x.dtype)
+
+            elif self.mode == SVDAttentionMode.SPECTRAL_BASIS:
+                if self.config.causal and context is None:
+                    attn_out, singular_vals = self._spectral_basis_causal(q, k, v, bool_mask)
+                else:
+                    attn_out, singular_vals = self._spectral_basis_bidirectional(
+                        q, k, v, bool_mask, random_null=False
+                    )
+
+            elif self.mode == SVDAttentionMode.SPECTRAL_CHORDAL:
+                # Pure O(S * d * r) linear-time sign-invariant SVD attention + unit-sphere chordal differential
+                with _fp32_guard(x.device):
+                    v_hat = F.normalize(v.float(), dim=-1, eps=1e-6)
+                    if self.config.causal and context is None:
+                        u_svd, singular_vals = self._spectral_basis_causal(q.float(), k.float(), v_hat, bool_mask)
+                    else:
+                        u_svd, singular_vals = self._spectral_basis_bidirectional(
+                            q.float(), k.float(), v_hat, bool_mask, random_null=False
+                        )
+                    ref_hat = v_hat if Nq == Nk else F.normalize(q.float(), dim=-1, eps=1e-6)
+                    attn_out = (u_svd - self.chord_alpha.float() * ref_hat).to(x.dtype)
+
+            elif self.mode == SVDAttentionMode.RANDOM_BASIS_NULL:
+                attn_out, singular_vals = self._spectral_basis_bidirectional(
+                    q, k, v, bool_mask, random_null=True
+                )
+
+            elif self.mode == SVDAttentionMode.POLAR_SPECTRAL:
+                attn_out, singular_vals = self._polar_spectral_forward(q, k, v, bool_mask)
+
+            elif self.mode == SVDAttentionMode.POLAR_CHORDAL:
+                attn_out, singular_vals = self._polar_chordal_forward(q, k, v, bool_mask)
+
+            elif self.mode == SVDAttentionMode.PROCRUSTES_CROSS:
+                attn_out, singular_vals = self._procrustes_cross_forward(
+                    q, k, v, bool_mask, is_cross=(context is not None)
+                )
+
+            elif self.mode == SVDAttentionMode.HYBRID_SVD_SOFTMAX:
+                sdpa_out = self._sdpa(q, k, v, bool_mask, causal=self.config.causal)
+                if self.config.causal and context is None:
+                    svd_out, singular_vals = self._spectral_basis_causal(q, k, v, bool_mask)
+                else:
+                    svd_out, singular_vals = self._spectral_basis_bidirectional(
+                        q, k, v, bool_mask, random_null=False
+                    )
+                w = torch.tanh(self.svd_gate.float()).to(sdpa_out.dtype)
+                attn_out = sdpa_out + w * (svd_out - sdpa_out)
+
+            elif self.mode == SVDAttentionMode.HYBRID_SVD_CHORDAL:
+                with _fp32_guard(x.device):
+                    v_hat = F.normalize(v.float(), dim=-1, eps=1e-6)
+                    u_bar = self._sdpa(q.float(), k.float(), v_hat, bool_mask, causal=self.config.causal)
+                    if self.config.causal and context is None:
+                        u_svd, singular_vals = self._spectral_basis_causal(q.float(), k.float(), v_hat, bool_mask)
+                    else:
+                        u_svd, singular_vals = self._spectral_basis_bidirectional(
+                            q.float(), k.float(), v_hat, bool_mask, random_null=False
+                        )
+                    w = torch.tanh(self.svd_gate.float())
+                    u_mix = u_bar + w * (u_svd - u_bar)
+                    ref_hat = v_hat if Nq == Nk else F.normalize(q.float(), dim=-1, eps=1e-6)
+                    attn_out = (u_mix - self.chord_alpha.float() * ref_hat).to(x.dtype)
+
+            else:
+                raise ValueError(f"Unsupported SVDAttentionMode: {self.mode}")
 
         out = self.out_proj(attn_out.transpose(1, 2).contiguous().view(B, Nq, self.dim))
 
