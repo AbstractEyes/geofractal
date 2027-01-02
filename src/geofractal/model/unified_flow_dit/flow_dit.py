@@ -598,6 +598,13 @@ class UnifiedFlowDiT(nn.Module):
         # Zero-born Anima-style bidirectional conditioning bridge + token-0 sink guard
         self.cond_bridge: Optional[AnimaCondBridge] = None
         self.cond_bridge_scale: float = 1.0
+        # Optional Dual-Patch (FlexiViT p=1) secondary boundary stems (+0.27% params; 100% p=2 backward-compatible)
+        self.patch_in_p1: Optional[nn.Linear] = None
+        self.patch_out_p1: Optional[nn.Linear] = None
+        self.axial_rope_p1: Optional[Axial2DRotaryEmbedding] = None
+        self.imprint3d_encoder_p1: Optional[CoreImprint3DEncoder] = None
+        self.imprint3d_subpredictor_p1: Optional[CoreSubPredictor3DHead] = None
+        self.dual_patch_latent_channels: int = 0
         self.gradient_checkpointing: bool = False
         self.gradient_checkpointing_every: int = 1
 
@@ -899,7 +906,7 @@ class UnifiedFlowDiT(nn.Module):
 
     def freeze_trunk(self) -> None:
         """Freeze base trunk weights while keeping attached specialists/sliders/scene modules trainable."""
-        trunk_modules = [
+        trunk_modules: List[nn.Module] = [
             self.patch_in,
             self.time_embed,
             self.blocks,
@@ -907,8 +914,211 @@ class UnifiedFlowDiT(nn.Module):
             self.final_ada,
             self.patch_out,
         ]
+        if self.patch_in_p1 is not None:
+            trunk_modules.append(self.patch_in_p1)
+        if self.patch_out_p1 is not None:
+            trunk_modules.append(self.patch_out_p1)
         for m in trunk_modules:
             freeze_module_parameters(m)
+
+    @property
+    def has_dual_patch_p1(self) -> bool:
+        """True when optional FlexiViT `p=1` secondary boundary stems are attached."""
+        return (
+            self.patch_in_p1 is not None
+            and self.patch_out_p1 is not None
+            and self.axial_rope_p1 is not None
+        )
+
+    def dual_patch_p1_modules(self) -> List[nn.Module]:
+        """Return all attached `p=1` secondary boundary modules (trainable parameters only)."""
+        mods: List[nn.Module] = []
+        for m in (
+            self.patch_in_p1,
+            self.patch_out_p1,
+            self.imprint3d_encoder_p1,
+            self.imprint3d_subpredictor_p1,
+        ):
+            if m is not None:
+                mods.append(m)
+        return mods
+
+    @torch.no_grad()
+    def attach_dual_patch_p1(
+        self,
+        *,
+        latent_channels: int = 32,
+        init_from_p2: bool = True,
+        patch_in_alpha: float = 0.85925,
+        calib_x0: Optional[torch.Tensor] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> Dict[str, Any]:
+        """Attach optional FlexiViT `p=1` secondary boundary stems alongside the primary `p=2` stems.
+
+        Preserves 100% of `p=2` state-dict keys untouched while enabling `patch_size=1` and hybrid
+        `p=2 -> p=1` coarse-to-fine ODE sampling on the exact same shared 28-block trunk.
+        """
+        c = int(latent_channels)
+        if int(self.config.patch_dim) != c * 4:
+            raise ValueError(
+                f"attach_dual_patch_p1 requires config.patch_dim == 4 * latent_channels "
+                f"(got patch_dim={self.config.patch_dim}, latent_channels={c})"
+            )
+        dev = self.patch_in.weight.device
+        in_dt = dtype if dtype is not None else self.patch_in.weight.dtype
+        out_dt = dtype if dtype is not None else self.patch_out.weight.dtype
+        D = int(self.config.hidden_dim)
+
+        self.patch_in_p1 = nn.Linear(c, D, bias=True).to(device=dev, dtype=in_dt)
+        self.patch_out_p1 = nn.Linear(D, c, bias=True).to(device=dev, dtype=out_dt)
+        self.axial_rope_p1 = Axial2DRotaryEmbedding(
+            head_dim=D // int(self.config.num_heads),
+            kind=self.config.rotary_kind,
+            theta=self.config.rotary_theta,
+        ).to(device=dev)
+        # Half-step RoPE frequencies preserve exact physical pixel wavelength (1 RoPE unit = 16 px)
+        self.axial_rope_p1.freqs.copy_(self.axial_rope.freqs.to(device=dev, dtype=self.axial_rope_p1.freqs.dtype) * 0.5)
+        self.axial_rope_p1._cs_cache.clear()
+        self.dual_patch_latent_channels = c
+
+        rms_p2 = 0.0
+        rms_p1_raw = 0.0
+        eff_alpha = float(patch_in_alpha)
+        if init_from_p2:
+            w_in2 = self.patch_in.weight.detach().float()
+            b_in2 = self.patch_in.bias.detach().float()
+            w_in1_sum = w_in2.reshape(D, c, 2, 2).sum(dim=(2, 3))
+            if calib_x0 is not None:
+                x0_c = calib_x0.to(device=dev, dtype=torch.float32)
+                g_cal = torch.Generator(device=dev).manual_seed(12345)
+                eps_c = torch.randn(x0_c.shape, generator=g_cal, device=dev, dtype=torch.float32)
+                xt_c = 0.5 * x0_c + 0.5 * eps_c
+                B_c, C_c, H_c, W_c = xt_c.shape
+                tok2 = xt_c.reshape(B_c, C_c, H_c // 2, 2, W_c // 2, 2).permute(0, 2, 4, 1, 3, 5).reshape(B_c, (H_c // 2) * (W_c // 2), C_c * 4)
+                tok1 = xt_c.permute(0, 2, 3, 1).reshape(B_c, H_c * W_c, C_c)
+                h2 = F.linear(tok2, w_in2, b_in2)
+                h1_raw = F.linear(tok1, w_in1_sum, b_in2)
+                rms_p2 = float(h2.std().item())
+                rms_p1_raw = float(h1_raw.std().item())
+                eff_alpha = rms_p2 / max(rms_p1_raw, 1e-6)
+            else:
+                rms_p2 = float(w_in2.norm().item())
+                rms_p1_raw = float(w_in1_sum.norm().item())
+            self.patch_in_p1.weight.copy_((w_in1_sum * eff_alpha).to(device=dev, dtype=in_dt))
+            self.patch_in_p1.bias.copy_(b_in2.to(device=dev, dtype=in_dt))
+
+            w_out2 = self.patch_out.weight.detach().float()
+            b_out2 = self.patch_out.bias.detach().float()
+            self.patch_out_p1.weight.copy_(w_out2.reshape(c, 2, 2, D).mean(dim=(1, 2)).to(device=dev, dtype=out_dt))
+            self.patch_out_p1.bias.copy_(b_out2.reshape(c, 2, 2).mean(dim=(1, 2)).to(device=dev, dtype=out_dt))
+        else:
+            nn.init.zeros_(self.patch_out_p1.weight)
+            nn.init.zeros_(self.patch_out_p1.bias)
+
+        # Optional 3D Imprint p=1 encoder & subpredictor (lossless sub-patch collapse from p=2)
+        if self.imprint3d_encoder is not None and self.imprint3d_config is not None:
+            cfg1 = copy.deepcopy(self.imprint3d_config)
+            cfg1.patch_size = 1
+            enc_dt = dtype if dtype is not None else self.imprint3d_encoder.in_proj.weight.dtype
+            enc1 = CoreImprint3DEncoder(cfg1).to(device=dev, dtype=enc_dt)
+            if init_from_p2:
+                sd_e2 = self.imprint3d_encoder.state_dict()
+                sd_e1 = enc1.state_dict()
+                ic = int(cfg1.in_channels)
+                imp_d = int(cfg1.inner_dim)
+                for k, v1 in sd_e1.items():
+                    if k == "in_norm.weight":
+                        v1.copy_(sd_e2[k].float().reshape(ic, 2, 2).mean(dim=(1, 2)).to(device=dev, dtype=v1.dtype))
+                    elif k == "in_proj.weight":
+                        v1.copy_((sd_e2[k].float().reshape(imp_d, ic, 2, 2).sum(dim=(2, 3)) * 0.5).to(device=dev, dtype=v1.dtype))
+                    elif k in sd_e2 and tuple(sd_e2[k].shape) == tuple(v1.shape):
+                        v1.copy_(sd_e2[k].to(device=dev, dtype=v1.dtype))
+            self.imprint3d_encoder_p1 = enc1
+        else:
+            self.imprint3d_encoder_p1 = None
+
+        if self.imprint3d_subpredictor is not None and self.imprint3d_config is not None:
+            sub_dt = self.imprint3d_subpredictor.in_proj.weight.dtype
+            sub1 = CoreSubPredictor3DHead(
+                hidden_dim=D,
+                inner_dim=int(self.imprint3d_config.inner_dim),
+                patch_size=1,
+            ).to(device=dev, dtype=sub_dt)
+            if init_from_p2:
+                sd_s2 = self.imprint3d_subpredictor.state_dict()
+                sd_s1 = sub1.state_dict()
+                up_ch = int(sub1.up_out_ch)
+                sub_in = int(sub1.inner_dim)
+                for k, v1 in sd_s1.items():
+                    if k == "mid_proj.weight":
+                        v1.copy_(sd_s2[k].float().reshape(up_ch, 2, 2, sub_in).mean(dim=(1, 2)).to(device=dev, dtype=v1.dtype))
+                    elif k in sd_s2 and tuple(sd_s2[k].shape) == tuple(v1.shape):
+                        v1.copy_(sd_s2[k].to(device=dev, dtype=v1.dtype))
+            self.imprint3d_subpredictor_p1 = sub1
+        else:
+            self.imprint3d_subpredictor_p1 = None
+
+        n_p1_params = sum(int(p.numel()) for m in self.dual_patch_p1_modules() for p in m.parameters())
+        return {
+            "latent_channels": c,
+            "p1_params": n_p1_params,
+            "patch_in_rms_p2": round(rms_p2, 5),
+            "patch_in_rms_p1_raw": round(rms_p1_raw, 5),
+            "patch_in_alpha_rms": round(eff_alpha, 5),
+            "rope_freq_scale": 0.5,
+            "has_imprint3d_encoder_p1": self.imprint3d_encoder_p1 is not None,
+            "has_imprint3d_subpredictor_p1": self.imprint3d_subpredictor_p1 is not None,
+        }
+
+    def freeze_all_except_dual_patch_p1(self, *, include_subpredictor: bool = False) -> int:
+        """Freeze the entire model except the attached `p=1` boundary stems (for Stage A warmup)."""
+        if not self.has_dual_patch_p1:
+            raise RuntimeError("Dual-Patch p=1 is not attached; call attach_dual_patch_p1() first.")
+        for p in self.parameters():
+            p.requires_grad = False
+        mods: List[nn.Module] = [self.patch_in_p1, self.patch_out_p1]  # type: ignore[list-item]
+        if self.imprint3d_encoder_p1 is not None:
+            mods.append(self.imprint3d_encoder_p1)
+        if include_subpredictor and self.imprint3d_subpredictor_p1 is not None:
+            mods.append(self.imprint3d_subpredictor_p1)
+        return unfreeze_modules(mods)
+
+    def _resolve_patch_boundary(
+        self,
+        patch_size: Optional[int],
+    ) -> Tuple[
+        int,
+        nn.Linear,
+        nn.Linear,
+        Axial2DRotaryEmbedding,
+        Optional[CoreImprint3DEncoder],
+        Optional[CoreSubPredictor3DHead],
+    ]:
+        """Resolve `(eff_p, patch_in, patch_out, axial_rope, i3d_enc, i3d_sub)` for `patch_size` (`None`->`2`)."""
+        if patch_size is None or int(patch_size) == 2:
+            return (
+                2,
+                self.patch_in,
+                self.patch_out,
+                self.axial_rope,
+                self.imprint3d_encoder,
+                self.imprint3d_subpredictor,
+            )
+        if int(patch_size) == 1:
+            if not self.has_dual_patch_p1:
+                raise RuntimeError(
+                    "patch_size=1 requested on a UnifiedFlowDiT without Dual-Patch p=1 attached. "
+                    "Call model.attach_dual_patch_p1() first."
+                )
+            return (
+                1,
+                self.patch_in_p1,  # type: ignore[return-value]
+                self.patch_out_p1,  # type: ignore[return-value]
+                self.axial_rope_p1,  # type: ignore[return-value]
+                self.imprint3d_encoder_p1,
+                self.imprint3d_subpredictor_p1,
+            )
+        raise ValueError(f"Unsupported Dual-Patch patch_size={patch_size!r}; expected None, 2, or 1.")
 
     def unfreeze_specialist(self, name: str) -> int:
         return unfreeze_modules([self.specialists[name]])
@@ -992,20 +1202,28 @@ class UnifiedFlowDiT(nn.Module):
         mods: List[nn.Module] = [self.imprint3d_injectors]
         if self.imprint3d_encoder is not None:
             mods.append(self.imprint3d_encoder)
+        if self.imprint3d_encoder_p1 is not None:
+            mods.append(self.imprint3d_encoder_p1)
         if self.imprint3d_looseness_embed is not None:
             mods.append(self.imprint3d_looseness_embed)
         if self.imprint3d_subpredictor is not None:
             mods.append(self.imprint3d_subpredictor)
+        if self.imprint3d_subpredictor_p1 is not None:
+            mods.append(self.imprint3d_subpredictor_p1)
         return unfreeze_modules(mods)
 
     def freeze_imprint3d(self) -> None:
         freeze_module_parameters(self.imprint3d_injectors)
         if self.imprint3d_encoder is not None:
             freeze_module_parameters(self.imprint3d_encoder)
+        if self.imprint3d_encoder_p1 is not None:
+            freeze_module_parameters(self.imprint3d_encoder_p1)
         if self.imprint3d_looseness_embed is not None:
             freeze_module_parameters(self.imprint3d_looseness_embed)
         if self.imprint3d_subpredictor is not None:
             freeze_module_parameters(self.imprint3d_subpredictor)
+        if self.imprint3d_subpredictor_p1 is not None:
+            freeze_module_parameters(self.imprint3d_subpredictor_p1)
 
     @property
     def has_scene_blob_bridge(self) -> bool:
@@ -1159,9 +1377,11 @@ class UnifiedFlowDiT(nn.Module):
         imprint3d_token_cluster_map: Optional[torch.Tensor] = None,
         scene_blob_assign_mask: Optional[torch.Tensor] = None,
         scene_blob_coop_scale: Optional[float] = None,
+        patch_size: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Run all step-invariant conditioning encoders/bridges ONCE for a single CFG branch."""
         B = int(batch_size)
+        eff_p, _, _, _, i3d_enc, _ = self._resolve_patch_boundary(patch_size)
 
         def _expand_b(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
             if t is None:
@@ -1188,7 +1408,7 @@ class UnifiedFlowDiT(nn.Module):
         eff_i3d_scale = self.imprint3d_scale if imprint3d_scale is None else float(imprint3d_scale)
         eff_coop_scale = self.scene_blob_coop_scale if scene_blob_coop_scale is None else float(scene_blob_coop_scale)
 
-        use_i3d = self.has_imprint3d and (imprint3d_undertone is not None) and (eff_i3d_scale != 0.0)
+        use_i3d = (i3d_enc is not None) and (len(self.imprint3d_injectors) > 0) and (imprint3d_undertone is not None) and (eff_i3d_scale != 0.0)
         feat_3d: Optional[torch.Tensor] = None
         looseness_emb: Optional[torch.Tensor] = None
         eff_loose: Any = self.imprint3d_looseness if imprint3d_looseness is None else imprint3d_looseness
@@ -1200,7 +1420,7 @@ class UnifiedFlowDiT(nn.Module):
         )
 
         if use_i3d:
-            feat_3d = self.imprint3d_encoder(imprint3d_undertone, height, width, looseness=eff_loose)
+            feat_3d = i3d_enc(imprint3d_undertone, height, width, looseness=eff_loose)
             if feat_3d.shape[0] == 1 and B > 1:
                 feat_3d = feat_3d.expand(B, -1, -1)
 
@@ -1276,6 +1496,7 @@ class UnifiedFlowDiT(nn.Module):
             "batch_size": B,
             "height": int(height),
             "width": int(width),
+            "patch_size": int(eff_p),
             "device": device,
             "x_dtype": x_dtype,
             "cond": cond,
@@ -1308,10 +1529,12 @@ class UnifiedFlowDiT(nn.Module):
         """Precompute per-layer FIND & Scene cross-attention KV caches + 2D RoPE from a prepared branch dict."""
         height = int(br["height"])
         width = int(br["width"])
+        eff_p = int(br.get("patch_size", 2))
+        _, _, _, rope_mod, _, _ = self._resolve_patch_boundary(eff_p)
         device = br["device"]
         x_dtype = br["x_dtype"]
 
-        rope_cs = self.axial_rope.cos_sin_2d(height, width, device)
+        rope_cs = rope_mod.cos_sin_2d(height, width, device)
         find_kv_cache: Dict[int, dict] = {}
         cond = br["cond"]
         if cond is not None:
@@ -1370,6 +1593,7 @@ class UnifiedFlowDiT(nn.Module):
             scene_kv_cache=scene_kv_cache,
             scene_active_end=br.get("scene_active_end"),
             i3d_active_end=br.get("i3d_active_end"),
+            patch_size=eff_p,
         )
 
     @torch.no_grad()
@@ -1604,6 +1828,7 @@ class UnifiedFlowDiT(nn.Module):
             "batch_size": K * B,
             "height": height,
             "width": width,
+            "patch_size": int(b0.get("patch_size", 2)),
             "device": device,
             "x_dtype": x_dtype,
             "cond": packed_cond,
@@ -1644,7 +1869,8 @@ class UnifiedFlowDiT(nn.Module):
         return_imprint3d_pred: bool = False,
     ) -> Tuple[torch.Tensor, Optional[Dict[str, torch.Tensor]]]:
         """Fast ODE-step forward reusing `StaticConditioningCache` (bit-exact with `forward()`, skips all bridges & K/V)."""
-        h = self.patch_in(x_t)
+        _, patch_in_mod, patch_out_mod, rope_mod, _, i3d_sub = self._resolve_patch_boundary(cache.patch_size)
+        h = patch_in_mod(x_t)
         t_emb = self.time_embed(t)
 
         cond_t_i3d: Optional[torch.Tensor] = None
@@ -1718,7 +1944,7 @@ class UnifiedFlowDiT(nn.Module):
             h, _ = blk(
                 h,
                 t_emb,
-                self.axial_rope,
+                rope_mod,
                 cache.height,
                 cache.width,
                 cond=cache.cond,
@@ -1755,7 +1981,7 @@ class UnifiedFlowDiT(nn.Module):
                         cached_kv=cache.scene_kv_cache.get(sidx),
                     )
 
-            if idx == self.imprint3d_mid_layer_idx and return_imprint3d_pred and self.imprint3d_subpredictor is not None:
+            if idx == self.imprint3d_mid_layer_idx and return_imprint3d_pred and i3d_sub is not None:
                 h_mid_for_3d = h
 
             if cache.use_i3d and sidx in self.imprint3d_injectors:
@@ -1845,11 +2071,11 @@ class UnifiedFlowDiT(nn.Module):
             tf = t_emb.to(dtype=w_dt)
             shift_f, scale_f = self.final_ada(F.silu(tf)).chunk(2, dim=-1)
             hf = self.final_norm(hf) * (1.0 + scale_f[:, None, :]) + shift_f[:, None, :]
-            v_pred = self.patch_out(hf.to(dtype=self.patch_out.weight.dtype))
+            v_pred = patch_out_mod(hf.to(dtype=patch_out_mod.weight.dtype))
 
         pred_3d: Optional[Dict[str, torch.Tensor]] = None
-        if return_imprint3d_pred and self.imprint3d_subpredictor is not None and h_mid_for_3d is not None:
-            pred_3d = self.imprint3d_subpredictor(h_mid_for_3d, cache.height, cache.width)
+        if return_imprint3d_pred and i3d_sub is not None and h_mid_for_3d is not None:
+            pred_3d = i3d_sub(h_mid_for_3d, cache.height, cache.width)
         return v_pred, pred_3d
 
     def _forward_core(
@@ -1887,12 +2113,14 @@ class UnifiedFlowDiT(nn.Module):
         return_imprint3d_pred: bool = False,
         return_imprint3d_writes: bool = False,
         token_indices: Optional[torch.Tensor] = None,
+        patch_size: Optional[int] = None,
     ) -> Tuple[
         torch.Tensor,
         Dict[int, torch.Tensor],
         Optional[Dict[str, torch.Tensor]],
         Dict[str, Tuple[torch.Tensor, torch.Tensor]],
     ]:
+        _, patch_in_mod, patch_out_mod, rope_mod, i3d_enc, i3d_sub = self._resolve_patch_boundary(patch_size)
         full_tokens = int(height) * int(width)
         if token_indices is None:
             if x_t.shape[1] != full_tokens:
@@ -1908,9 +2136,9 @@ class UnifiedFlowDiT(nn.Module):
             query_phases = self._gather_spatial_tokens(query_phases, token_indices, full_tokens)
             query_bound_mask = self._gather_spatial_tokens(query_bound_mask, token_indices, full_tokens)
 
-        h = self.patch_in(x_t)
+        h = patch_in_mod(x_t)
         t_emb = self.time_embed(t)
-        rope_cs = self.axial_rope.cos_sin_2d(height, width, x_t.device, token_indices=token_indices)
+        rope_cs = rope_mod.cos_sin_2d(height, width, x_t.device, token_indices=token_indices)
 
         eff_scene_scale = self.scene_scale if scene_scale is None else float(scene_scale)
         eff_fusion_scale = eff_scene_scale if scene_fusion_scale is None else float(scene_fusion_scale)
@@ -1920,7 +2148,8 @@ class UnifiedFlowDiT(nn.Module):
 
         # Permanent Core 3D Imprint shared encoding (bit-exact early skip when absent or scale == 0.0)
         use_i3d = (
-            self.has_imprint3d
+            (i3d_enc is not None)
+            and (len(self.imprint3d_injectors) > 0)
             and (imprint3d_undertone is not None)
             and (eff_i3d_scale != 0.0)
         )
@@ -1932,7 +2161,7 @@ class UnifiedFlowDiT(nn.Module):
         if use_i3d:
             B = x_t.shape[0]
             eff_loose = self.imprint3d_looseness if imprint3d_looseness is None else imprint3d_looseness
-            feat_3d = self.imprint3d_encoder(imprint3d_undertone, height, width, looseness=eff_loose)
+            feat_3d = i3d_enc(imprint3d_undertone, height, width, looseness=eff_loose)
             if feat_3d.shape[0] == 1 and B > 1:
                 feat_3d = feat_3d.expand(B, -1, -1)
 
@@ -2085,7 +2314,7 @@ class UnifiedFlowDiT(nn.Module):
                     out_h, _ = _blk(
                         h_in,
                         t_in,
-                        self.axial_rope,
+                        rope_mod,
                         height,
                         width,
                         cond=c_in,
@@ -2131,7 +2360,7 @@ class UnifiedFlowDiT(nn.Module):
                 h, fa = blk(
                     h,
                     t_emb,
-                    self.axial_rope,
+                    rope_mod,
                     height,
                     width,
                     cond=cond,
@@ -2161,7 +2390,7 @@ class UnifiedFlowDiT(nn.Module):
                 is_full_grid
                 and idx == self.imprint3d_mid_layer_idx
                 and return_imprint3d_pred
-                and self.imprint3d_subpredictor is not None
+                and i3d_sub is not None
             ):
                 h_mid_for_3d = h
 
@@ -2252,11 +2481,11 @@ class UnifiedFlowDiT(nn.Module):
             tf = t_emb.to(dtype=w_dt)
             shift_f, scale_f = self.final_ada(F.silu(tf)).chunk(2, dim=-1)
             hf = self.final_norm(hf) * (1.0 + scale_f[:, None, :]) + shift_f[:, None, :]
-            v_pred = self.patch_out(hf.to(dtype=self.patch_out.weight.dtype))
+            v_pred = patch_out_mod(hf.to(dtype=patch_out_mod.weight.dtype))
 
         pred_3d: Optional[Dict[str, torch.Tensor]] = None
-        if is_full_grid and return_imprint3d_pred and self.imprint3d_subpredictor is not None and h_mid_for_3d is not None:
-            pred_3d = self.imprint3d_subpredictor(h_mid_for_3d, height, width)
+        if is_full_grid and return_imprint3d_pred and i3d_sub is not None and h_mid_for_3d is not None:
+            pred_3d = i3d_sub(h_mid_for_3d, height, width)
         return v_pred, find_attns, pred_3d, writes_3d
 
     def forward(
@@ -2292,6 +2521,7 @@ class UnifiedFlowDiT(nn.Module):
         scene_blob_assign_mask: Optional[torch.Tensor] = None,
         scene_blob_coop_scale: Optional[float] = None,
         token_indices: Optional[torch.Tensor] = None,
+        patch_size: Optional[int] = None,
     ) -> Tuple[torch.Tensor, Dict[int, torch.Tensor]]:
         """Predict Rectified Flow velocity v(x_t, t) with shape (B, N_tokens, patch_dim)."""
         v_pred, find_attns, _, _ = self._forward_core(
@@ -2328,6 +2558,7 @@ class UnifiedFlowDiT(nn.Module):
             return_imprint3d_pred=False,
             return_imprint3d_writes=False,
             token_indices=token_indices,
+            patch_size=patch_size,
         )
         return v_pred, find_attns
 
@@ -2362,6 +2593,7 @@ class UnifiedFlowDiT(nn.Module):
         cond_bridge_scale: Optional[float] = None,
         scene_fusion_scale: Optional[float] = None,
         token_indices: Optional[torch.Tensor] = None,
+        patch_size: Optional[int] = None,
     ) -> Tuple[
         torch.Tensor,
         Optional[Dict[str, torch.Tensor]],
@@ -2397,6 +2629,7 @@ class UnifiedFlowDiT(nn.Module):
             return_imprint3d_pred=return_imprint3d_pred,
             return_imprint3d_writes=return_imprint3d_writes,
             token_indices=token_indices,
+            patch_size=patch_size,
         )
         return v_pred, pred_3d, writes_3d
 
@@ -2463,6 +2696,7 @@ class UnifiedFlowDiT(nn.Module):
                 x_t_eval = x_t_f
                 v_tgt_eval = v_target
 
+        fwd_p = 1 if (int(patch_size) == 1 and self.has_dual_patch_p1) else None
         v_pred, _ = self.forward(
             x_t_eval.to(x0.dtype),
             t,
@@ -2485,6 +2719,7 @@ class UnifiedFlowDiT(nn.Module):
             domain_masks=domain_masks,
             active_mask_experts=active_mask_experts,
             token_indices=token_indices,
+            patch_size=fwd_p,
         )
         with fp32_guard(x0.device):
             vp_f = v_pred.float()
@@ -2574,14 +2809,28 @@ class UnifiedFlowDiT(nn.Module):
         # Fast Inference Engine toggles (bit-exact with legacy serial uncached mode!)
         batch_cfg: bool = True,
         use_static_cache: bool = True,
+        # Optional Dual-Patch (FlexiViT) controls: pure `patch_size=1|2`, or hybrid `p=2 -> p=1` when `p1_switch_t` is set
+        patch_size: Optional[int] = None,
+        p1_switch_t: Optional[float] = None,
     ) -> torch.Tensor:
         """Rectified Flow ODE sampler supporting Euler, Midpoint, 1-NFE `dpm2m`, Heun, batched CFG,
-        static KV/bridge caching, CoreImprint3D, and calibrated decoupled negative guidance (`x0`-space RMS-`APG` + `CFG-Zero*` + `Interval-CFG`).
+        static KV/bridge caching, CoreImprint3D, calibrated decoupled negative guidance (`x0`-space RMS-`APG` + `CFG-Zero*` + `Interval-CFG`),
+        and optional Dual-Patch `p=1` / hybrid `p=2 -> p=1` coarse-to-fine switching (`p1_switch_t`).
         """
         x = noise.float().clone()
         B = x.shape[0]
         dev = x.device
         x_dt = noise.dtype
+
+        cur_p = 1 if (patch_size is not None and int(patch_size) == 1) else 2
+        if cur_p == 1 or p1_switch_t is not None:
+            if not self.has_dual_patch_p1:
+                raise RuntimeError("Dual-Patch p=1 sampling requested without attach_dual_patch_p1().")
+        cur_h = int(height)
+        cur_w = int(width)
+        can_hybrid_switch = (p1_switch_t is not None) and (cur_p == 2)
+        c_lat = int(x.shape[-1] // 4) if can_hybrid_switch else int(x.shape[-1])
+        switched_to_p1 = False
 
         eff_shift = float(self.config.flow_shift if flow_shift is None else flow_shift)
         eff_uncond_masks = domain_masks if uncond_domain_masks is None else uncond_domain_masks
@@ -2623,6 +2872,7 @@ class UnifiedFlowDiT(nn.Module):
             imprint3d_token_cluster_map=imprint3d_token_cluster_map,
             scene_blob_assign_mask=scene_blob_assign_mask,
             scene_blob_coop_scale=scene_blob_coop_scale,
+            patch_size=cur_p,
         )
         unc_kw: Optional[Dict[str, Any]] = None
         if use_cfg_unc:
@@ -2646,6 +2896,7 @@ class UnifiedFlowDiT(nn.Module):
                 imprint3d_undertone=None,
                 imprint3d_scale=0.0,
                 scene_blob_coop_scale=0.0,
+                patch_size=cur_p,
             )
         neg_kw: Optional[Dict[str, Any]] = None
         if has_neg_decoupled or has_neg_replace:
@@ -2670,6 +2921,7 @@ class UnifiedFlowDiT(nn.Module):
                 imprint3d_undertone=None,
                 imprint3d_scale=0.0,
                 scene_blob_coop_scale=0.0,
+                patch_size=cur_p,
             )
 
         # Build static caches ONCE before step 0 when enabled
@@ -2680,25 +2932,35 @@ class UnifiedFlowDiT(nn.Module):
             branch_kws.append(neg_kw)
         num_branches = len(branch_kws)
 
-        packed_cache: Optional[StaticConditioningCache] = None
-        pos_cache: Optional[StaticConditioningCache] = None
-        serial_caches: Optional[List[StaticConditioningCache]] = None
-        if use_static_cache:
+        def _build_caches_for_grid(
+            gh: int, gw: int, bkws: List[Dict[str, Any]]
+        ) -> Tuple[Optional[StaticConditioningCache], Optional[StaticConditioningCache], Optional[List[StaticConditioningCache]]]:
+            if not use_static_cache:
+                return None, None, None
             cache_x_dt = (
                 torch.get_autocast_dtype("cuda")
                 if (dev.type == "cuda" and torch.is_autocast_enabled("cuda"))
                 else x_dt
             )
-            branch_dicts = [
-                self._prepare_branch_conditioning(B, height, width, dev, cache_x_dt, **bkw) for bkw in branch_kws
-            ]
+            b_dicts = [self._prepare_branch_conditioning(B, gh, gw, dev, cache_x_dt, **bkw) for bkw in bkws]
             if batch_cfg and num_branches > 1:
-                packed_cache = self._pack_branch_dicts(branch_dicts)
-                pos_cache = packed_cache.slice_batch(0, B)
-            else:
-                serial_caches = [self._build_static_cache_from_branch_dict(bd) for bd in branch_dicts]
-                pos_cache = serial_caches[0]
+                pc = self._pack_branch_dicts(b_dicts)
+                return pc, pc.slice_batch(0, B), None
+            sc = [self._build_static_cache_from_branch_dict(bd) for bd in b_dicts]
+            return None, sc[0], sc
 
+        def _upsample_2x_spatial_if_match(t: Optional[torch.Tensor], h2: int, w2: int) -> Optional[torch.Tensor]:
+            if t is None:
+                return None
+            if t.ndim == 2 and t.shape[1] == h2 * w2:
+                return t.reshape(t.shape[0], h2, w2).repeat_interleave(2, dim=1).repeat_interleave(2, dim=2).reshape(t.shape[0], 4 * h2 * w2)
+            if t.ndim == 3 and t.shape[1] == h2 * w2:
+                return t.reshape(t.shape[0], h2, w2, t.shape[2]).repeat_interleave(2, dim=1).repeat_interleave(2, dim=2).reshape(t.shape[0], 4 * h2 * w2, t.shape[2])
+            if t.ndim == 3 and t.shape[1] == h2 and t.shape[2] == w2:
+                return t.repeat_interleave(2, dim=1).repeat_interleave(2, dim=2)
+            return t
+
+        packed_cache, pos_cache, serial_caches = _build_caches_for_grid(cur_h, cur_w, branch_kws)
         mom_state: Dict[str, Optional[torch.Tensor]] = {"pos": None, "neg": None}
 
         def _in_guidance_window(t_scalar: float) -> bool:
@@ -2717,7 +2979,7 @@ class UnifiedFlowDiT(nn.Module):
             if pos_cache is not None:
                 v_c, _ = self.forward_cached(x_in.to(x_dt), tb, pos_cache)
             else:
-                v_c, _ = self.forward(x_in.to(x_dt), tb, height, width, **pos_kw)
+                v_c, _ = self.forward(x_in.to(x_dt), tb, cur_h, cur_w, **branch_kws[0])
             return v_c.float()
 
         def _vel(x_in: torch.Tensor, t_scalar: float) -> torch.Tensor:
@@ -2736,7 +2998,7 @@ class UnifiedFlowDiT(nn.Module):
             else:
                 tb = torch.full((B,), t_scalar, device=dev, dtype=torch.float32)
                 x_cast = x_in.to(x_dt)
-                chunks = tuple(self.forward(x_cast, tb, height, width, **bkw)[0].float() for bkw in branch_kws)
+                chunks = tuple(self.forward(x_cast, tb, cur_h, cur_w, **bkw)[0].float() for bkw in branch_kws)
 
             v_pos = chunks[0]
             if has_neg_decoupled:
@@ -2782,6 +3044,29 @@ class UnifiedFlowDiT(nn.Module):
             t0 = float(ts[k])
             t1 = float(ts[k + 1])
             dt = t1 - t0  # negative
+            if can_hybrid_switch and (not switched_to_p1) and (t0 <= float(p1_switch_t)):
+                # Lossless p=2 [B, H2*W2, 4*C] -> p=1 [B, (2*H2)*(2*W2), C] token re-layout
+                x = x.reshape(B, height, width, c_lat, 2, 2).permute(0, 1, 4, 2, 5, 3).reshape(B, 4 * height * width, c_lat)
+                cur_p = 1
+                cur_h = int(height) * 2
+                cur_w = int(width) * 2
+                new_bkws: List[Dict[str, Any]] = []
+                for bkw in branch_kws:
+                    nb = dict(bkw)
+                    nb["patch_size"] = 1
+                    nb["query_phases"] = _upsample_2x_spatial_if_match(nb.get("query_phases"), height, width)
+                    nb["query_bound_mask"] = _upsample_2x_spatial_if_match(nb.get("query_bound_mask"), height, width)
+                    nb["imprint3d_token_cluster_map"] = _upsample_2x_spatial_if_match(
+                        nb.get("imprint3d_token_cluster_map"), height, width
+                    )
+                    new_bkws.append(nb)
+                branch_kws = new_bkws
+                packed_cache, pos_cache, serial_caches = _build_caches_for_grid(cur_h, cur_w, branch_kws)
+                prev_v = None
+                prev_dt = None
+                mom_state = {"pos": None, "neg": None}
+                switched_to_p1 = True
+
             in_win = _in_guidance_window(t0)
             if prev_in_win is not None and in_win != prev_in_win:
                 # Avoid differentiating across a CFG on/off discontinuity in multistep dpm2m
@@ -2818,6 +3103,10 @@ class UnifiedFlowDiT(nn.Module):
                 with fp32_guard(dev):
                     x = x + dt * v0
             prev_in_win = in_win
+
+        if switched_to_p1:
+            # Exact inverse re-layout p=1 [B, 4*H2*W2, C] -> p=2 [B, H2*W2, 4*C] matching noise.shape
+            x = x.reshape(B, height, 2, width, 2, c_lat).permute(0, 1, 3, 5, 2, 4).reshape(B, height * width, 4 * c_lat)
         return x.to(x_dt)
 
     @torch.no_grad()
@@ -2893,6 +3182,7 @@ class StaticConditioningCache:
     scene_kv_cache: Dict[str, dict]
     scene_active_end: Optional[int] = None
     i3d_active_end: Optional[int] = None
+    patch_size: int = 2
 
     def slice_batch(self, start: int, end: int) -> "StaticConditioningCache":
         """Zero-copy batch slice `[start:end]` for single-branch steps outside `cfg_interval`."""
@@ -2966,6 +3256,7 @@ class StaticConditioningCache:
             ),
             scene_active_end=new_sc_end,
             i3d_active_end=new_i3_end,
+            patch_size=self.patch_size,
         )
 
 

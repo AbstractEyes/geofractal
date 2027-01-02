@@ -464,8 +464,10 @@ def build_core_imprint3d_param_groups(
     """
     imprint_prefixes = (
         "imprint3d_encoder.",
+        "imprint3d_encoder_p1.",
         "imprint3d_injectors.",
         "imprint3d_subpredictor.",
+        "imprint3d_subpredictor_p1.",
         "imprint3d_looseness_embed.",
     )
     coop_prefixes = ("scene_blob_bridge.",)
@@ -542,8 +544,10 @@ def build_core_imprint3d_param_groups(
             is_trunk_readout = (
                 low.endswith(".out_proj.weight")
                 or low.startswith("patch_out.")
+                or low.startswith("patch_out_p1.")
                 or low.startswith("final_ada.")
                 or low.startswith("patch_in.")
+                or low.startswith("patch_in_p1.")
                 or ".time_embed." in low
             )
             use_muon = (p.ndim == 2) and (not is_trunk_readout) and (not any(k in low for k in no_muon_kw))
